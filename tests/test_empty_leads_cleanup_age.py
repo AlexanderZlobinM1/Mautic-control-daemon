@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from mcd_agent.daemon import (
     _empty_leads_cleanup_effective_setting,
     _migrate_empty_leads_cleanup_runtime,
@@ -11,8 +13,10 @@ from mcd_agent.models import DBConfig
 
 
 class _Cursor:
-    def __init__(self) -> None:
+    def __init__(self, rows=None, delete_result=None) -> None:
         self.calls = []
+        self.rows = list(rows or [{"id": 1}])
+        self.delete_result = delete_result
 
     def __enter__(self):
         return self
@@ -22,12 +26,19 @@ class _Cursor:
 
     def execute(self, sql, params):
         self.calls.append((str(sql), tuple(params)))
-        return 1
+        if self.delete_result is not None and str(sql).lstrip().upper().startswith("DELETE"):
+            return self.delete_result
+        return len(self.rows)
+
+    def fetchall(self):
+        return list(self.rows)
 
 
 class _Connection:
-    def __init__(self) -> None:
-        self.cursor_value = _Cursor()
+    def __init__(self, rows=None, delete_result=None) -> None:
+        self.cursor_value = _Cursor(rows, delete_result=delete_result)
+        self.commits = 0
+        self.rollbacks = 0
 
     def __enter__(self):
         return self
@@ -37,6 +48,15 @@ class _Connection:
 
     def cursor(self):
         return self.cursor_value
+
+    def begin(self):
+        return None
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
 
 def _cleanup_config(**overrides):
@@ -141,7 +161,12 @@ def test_delete_sql_excludes_fresh_empty_contacts_with_strict_cutoff():
     sql, params = connection.cursor_value.calls[0]
     assert "`date_added` < %s" in sql
     assert params == ("2026-11-20 00:00:00", 5000)
+    assert "FOR UPDATE" in sql
     assert result["cutoff_utc"] == "2026-11-20 00:00:00"
+    assert result["selected_total"] == 1
+    assert result["last_selected"] == 1
+    assert connection.commits == 1
+    assert connection.rollbacks == 0
 
 
 def test_delete_sql_omits_age_predicate_when_cutoff_is_disabled():
@@ -163,3 +188,46 @@ def test_delete_sql_omits_age_predicate_when_cutoff_is_disabled():
     assert params == (5000,)
     assert result["cutoff_utc"] is None
     assert result["age_filter_enabled"] is False
+
+
+def test_delete_batch_tracks_all_selected_ids_without_self_subquery():
+    db = MauticDB(
+        DBConfig(host="localhost", port=3306, name="baza_ss", user="u", password="p", table_prefix="ss_")
+    )
+    connection = _Connection(rows=[{"id": i} for i in range(1, 5001)])
+    db._connect = lambda: connection  # type: ignore[method-assign]
+
+    result = db.delete_empty_leads(
+        mode="both_null",
+        batch_size=5000,
+        max_batches=1,
+        cutoff_utc="2026-11-20 00:00:00",
+    )
+
+    assert result["selected_total"] == 5000
+    assert result["last_selected"] == 5000
+    assert result["total_deleted"] == 5000
+    assert result["last_deleted"] == 5000
+    assert len(connection.cursor_value.calls) == 2
+    assert "SELECT `id`" in connection.cursor_value.calls[0][0]
+    assert "DELETE FROM `ss_leads` WHERE `id` IN (" in connection.cursor_value.calls[1][0]
+    assert "SELECT doomed.id" not in connection.cursor_value.calls[1][0]
+
+
+def test_delete_batch_rolls_back_on_underfill():
+    db = MauticDB(
+        DBConfig(host="localhost", port=3306, name="baza_ss", user="u", password="p", table_prefix="ss_")
+    )
+    connection = _Connection(rows=[{"id": i} for i in range(1, 5001)], delete_result=4)
+    db._connect = lambda: connection  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="empty_leads_cleanup_delete_underfill:selected=5000:deleted=4"):
+        db.delete_empty_leads(
+            mode="both_null",
+            batch_size=5000,
+            max_batches=1,
+            cutoff_utc="2026-11-20 00:00:00",
+        )
+
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
