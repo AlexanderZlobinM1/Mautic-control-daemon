@@ -40,7 +40,6 @@ def _inst(root):
 def _maps():
     return {
         "empty_leads_cleanup_state_cache": {},
-        "last_empty_leads_cleanup_ts": {},
         "empty_leads_cleanup_window_counts": {},
         "empty_leads_cleanup_window_keys": {},
         "empty_leads_cleanup_done_window_keys": {},
@@ -187,11 +186,6 @@ def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_bat
             now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
             ring_position=0,
             empty_leads_cleanup_state_cache=maps["empty_leads_cleanup_state_cache"],
-            last_empty_leads_cleanup_ts=maps["last_empty_leads_cleanup_ts"],
-            last_empty_leads_cleanup_idle_ts={},
-            empty_leads_cleanup_window_counts=maps["empty_leads_cleanup_window_counts"],
-            empty_leads_cleanup_window_keys=maps["empty_leads_cleanup_window_keys"],
-            empty_leads_cleanup_done_window_keys=maps["empty_leads_cleanup_done_window_keys"],
         )
 
     key = daemon._maintenance_cleanup_receipt_key("/var/www/a", "empty_leads_cleanup")
@@ -202,7 +196,32 @@ def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_bat
     assert receipt["min_contact_age_days"] == 7
     assert receipt["cutoff_utc"] == "2026-11-20 00:00:00"
     assert receipt["effective_settings"]["batch_size"] == 5000
+    assert receipt["schedule_occurrence"] == "ring"
+    assert "interval_sec" not in receipt["effective_settings"]
+    assert "schedule_type" not in receipt["effective_settings"]
+    assert "cron_expr" not in receipt["effective_settings"]
+    assert "max_runs_per_window" not in receipt["effective_settings"]
     assert list(ring) == [("/var/www/a", "empty_leads_cleanup")]
+
+
+def test_page_hits_ring_ignores_legacy_schedule_fields():
+    config = _config(
+        enable_page_hits_orphan_cleanup=True,
+        page_hits_orphan_cleanup_interval_sec=1,
+        page_hits_orphan_cleanup_instance_settings={
+            "a": {
+                "enabled": True,
+                "interval_sec": 1,
+                "schedule_type": "cron",
+                "cron_expr": "0 2 * * *",
+                "max_runs_per_window": 1,
+                "batch_size": 123,
+            }
+        },
+    )
+    setting = daemon._page_hits_orphan_cleanup_effective_setting(config, _inst("/var/www/a"))
+    assert setting[0] is True
+    assert setting[4] == 123
 
 
 def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
@@ -225,11 +244,6 @@ def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
             now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
             ring_position=0,
             empty_leads_cleanup_state_cache=maps["empty_leads_cleanup_state_cache"],
-            last_empty_leads_cleanup_ts=maps["last_empty_leads_cleanup_ts"],
-            last_empty_leads_cleanup_idle_ts={},
-            empty_leads_cleanup_window_counts=maps["empty_leads_cleanup_window_counts"],
-            empty_leads_cleanup_window_keys=maps["empty_leads_cleanup_window_keys"],
-            empty_leads_cleanup_done_window_keys=maps["empty_leads_cleanup_done_window_keys"],
         )
 
     receipt = store.values[daemon._maintenance_cleanup_receipt_key("/var/www/a", "empty_leads_cleanup")]
@@ -263,11 +277,6 @@ def test_zero_age_cleanup_passes_no_cutoff_but_receipts_current_cutoff():
             now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
             ring_position=0,
             empty_leads_cleanup_state_cache=maps["empty_leads_cleanup_state_cache"],
-            last_empty_leads_cleanup_ts=maps["last_empty_leads_cleanup_ts"],
-            last_empty_leads_cleanup_idle_ts={},
-            empty_leads_cleanup_window_counts=maps["empty_leads_cleanup_window_counts"],
-            empty_leads_cleanup_window_keys=maps["empty_leads_cleanup_window_keys"],
-            empty_leads_cleanup_done_window_keys=maps["empty_leads_cleanup_done_window_keys"],
         )
 
     assert delete.call_args.kwargs["cutoff_utc"] is None
