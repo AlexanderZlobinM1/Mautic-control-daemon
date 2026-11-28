@@ -90,7 +90,7 @@ def test_config_default_and_runtime_override_are_seven_and_operator_selected(tmp
 def test_default_age_is_seven_days_and_instance_override_is_preserved():
     inst = SimpleNamespace(instance_uid="instance-a", root="/var/www/a", name="a")
     default = _empty_leads_cleanup_effective_setting(_cleanup_config(), inst)
-    assert default[6] == 7
+    assert default[3] == 7
 
     configured = _cleanup_config(
         empty_leads_cleanup_instance_settings={
@@ -103,8 +103,8 @@ def test_default_age_is_seven_days_and_instance_override_is_preserved():
         }
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective[5] == 123
-    assert effective[6] == 14
+    assert effective[2] == 123
+    assert effective[3] == 14
 
 
 def test_zero_age_is_preserved_and_disables_age_filter():
@@ -115,7 +115,28 @@ def test_zero_age_is_preserved_and_disables_age_filter():
         }
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective[6] == 0
+    assert effective[3] == 0
+
+
+def test_legacy_ring_schedule_fields_are_ignored():
+    inst = SimpleNamespace(instance_uid="instance-a", root="/var/www/a", name="a")
+    configured = _cleanup_config(
+        empty_leads_cleanup_interval_sec=1,
+        empty_leads_cleanup_max_runs_per_window=1,
+        empty_leads_cleanup_instance_settings={
+            "instance-a": {
+                "enabled": True,
+                "interval_sec": 1,
+                "schedule_type": "cron",
+                "cron_expr": "0 2 * * *",
+                "max_runs_per_window": 1,
+                "batch_size": 123,
+                "min_contact_age_days": 14,
+            }
+        },
+    )
+    effective = _empty_leads_cleanup_effective_setting(configured, inst)
+    assert effective == (True, "both_null", 123, 14, 660, "22:00", "09:00")
 
 
 def test_legacy_instance_settings_gain_age_without_losing_other_fields():

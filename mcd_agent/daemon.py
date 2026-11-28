@@ -69,10 +69,6 @@ from mcd_agent.cluster_routing import (
     cluster_route_allows,
     cluster_route_authority_status,
 )
-from mcd_agent.cleanup_schedule import (
-    cleanup_session_key as _cleanup_session_key,
-    window_minutes as _window_minutes,
-)
 from mcd_agent.cluster_assets import guard_cluster_assets
 from mcd_agent.custom_scripts import cached_custom_manifest_keys, cleanup_custom_cache, fetch_custom_manifest
 from mcd_agent.commercial_detector import PORTAL_LOCAL_FACTS_CAPABILITIES, build_applicability_facts_snapshot, read_normalized_local_facts
@@ -8371,22 +8367,15 @@ def _run_page_hits_cleanup_ring_item(
     now: float,
     now_utc: datetime,
     ring_position: int,
-    page_hits_orphan_cleanup_active: dict[str, bool],
-    page_hits_orphan_cleanup_window_counts: dict[str, int],
-    page_hits_orphan_cleanup_done_window_keys: dict[str, str],
 ) -> None:
     """Run one page-hit cleanup item without entering ordinary dispatch."""
     root = str(getattr(inst, "root", "") or "").strip()
     (
         enabled,
-        interval,
-        schedule_type,
-        cron_expr,
         window_min,
         window_start,
         window_end,
         batch_size,
-        batches,
         sleep_sec,
         grace_min,
         max_run_sec,
@@ -8394,26 +8383,13 @@ def _run_page_hits_cleanup_ring_item(
     previous = _maintenance_cleanup_receipt_load(store, root, "page_hits_orphan_cleanup")
     previous_finished_at = float(previous.get("finished_at") or 0.0)
     cutoff_utc = (now_utc - timedelta(minutes=grace_min)).strftime("%Y-%m-%d %H:%M:%S")
-    _in_window, schedule_occurrence = _cleanup_session_key(
-        schedule_type=schedule_type,
-        now_local=datetime.now(),
-        now_epoch=now,
-        interval_sec=interval,
-        cron_expr=cron_expr,
-        window_min=window_min,
-        window_start=window_start,
-        window_end=window_end,
-    )
+    schedule_occurrence = "ring"
     effective_settings = {
         "enabled": bool(enabled),
-        "interval_sec": int(interval),
-        "schedule_type": str(schedule_type),
-        "cron_expr": str(cron_expr),
         "window_min": int(window_min),
         "window_start": str(window_start),
         "window_end": str(window_end),
         "batch_size": int(batch_size),
-        "batches_per_run": int(batches),
         "sleep_sec": float(sleep_sec),
         "grace_min": int(grace_min),
         "max_run_sec": int(max_run_sec),
@@ -8443,10 +8419,6 @@ def _run_page_hits_cleanup_ring_item(
     lock = None
     try:
         if not db.orphan_page_hits_cleanup_index_ready():
-            if schedule_occurrence:
-                page_hits_orphan_cleanup_done_window_keys[root] = schedule_occurrence
-                page_hits_orphan_cleanup_window_counts[root] = page_hits_orphan_cleanup_window_counts.get(root, 0) + 1
-            page_hits_orphan_cleanup_active[root] = False
             _maintenance_cleanup_receipt_save(
                 store,
                 root,
@@ -8475,11 +8447,6 @@ def _run_page_hits_cleanup_ring_item(
             batch_size=batch_size,
         )
         message_deleted = int(message_result.get("deleted", 0) or 0)
-        requeue = bool(enabled)
-        page_hits_orphan_cleanup_active[root] = bool(enabled)
-        if schedule_occurrence and not enabled:
-            page_hits_orphan_cleanup_done_window_keys[root] = schedule_occurrence
-            page_hits_orphan_cleanup_window_counts[root] = page_hits_orphan_cleanup_window_counts.get(root, 0) + 1
         receipt = {
             **base_receipt,
             "event": "delete" if total_deleted or message_deleted else "idle",
@@ -8561,54 +8528,32 @@ def _run_empty_leads_cleanup_ring_item(
     now_utc: datetime,
     ring_position: int,
     empty_leads_cleanup_state_cache: dict[str, dict[str, Any]],
-    last_empty_leads_cleanup_ts: dict[str, float],
-    last_empty_leads_cleanup_idle_ts: dict[str, float],
-    empty_leads_cleanup_window_counts: dict[str, int],
-    empty_leads_cleanup_window_keys: dict[str, str],
-    empty_leads_cleanup_done_window_keys: dict[str, str],
 ) -> None:
     """Run one independent empty-contact service-ring item."""
     root = str(getattr(inst, "root", "") or "").strip()
     (
         enabled,
-        interval,
         mode,
-        schedule_type,
-        cron_expr,
         batch_size,
         min_contact_age_days,
         window_min,
         window_start,
         window_end,
-        max_runs_per_window,
     ) = _empty_leads_cleanup_effective_setting(config, inst)
     previous_state = dict(empty_leads_cleanup_state_cache.get(root) or {})
     previous_finished_at = float(previous_state.get("finished_at") or 0.0)
     started_at = float(now)
     cutoff_utc = (now_utc - timedelta(days=min_contact_age_days)).strftime("%Y-%m-%d %H:%M:%S")
     query_cutoff_utc = cutoff_utc if min_contact_age_days > 0 else None
-    _in_window, schedule_occurrence = _cleanup_session_key(
-        schedule_type=schedule_type,
-        now_local=datetime.now(),
-        now_epoch=now,
-        interval_sec=interval,
-        cron_expr=cron_expr,
-        window_min=window_min,
-        window_start=window_start,
-        window_end=window_end,
-    )
+    schedule_occurrence = "ring"
     effective_settings = {
         "enabled": bool(enabled),
-        "interval_sec": int(interval),
         "mode": str(mode),
         "batch_size": int(batch_size),
         "min_contact_age_days": int(min_contact_age_days),
-        "schedule_type": str(schedule_type),
-        "cron_expr": str(cron_expr),
         "window_min": int(window_min),
         "window_start": str(window_start),
         "window_end": str(window_end),
-        "max_runs_per_window": int(max_runs_per_window),
     }
     base_receipt = {
         "root": root,
@@ -8681,10 +8626,6 @@ def _run_empty_leads_cleanup_ring_item(
             receipt=receipt,
         )
         _maintenance_cleanup_receipt_save(store, root, "empty_leads_cleanup", receipt, finished_at=now)
-        last_empty_leads_cleanup_ts[root] = now
-        last_empty_leads_cleanup_idle_ts[root] = 0.0 if deleted > 0 else now
-        if schedule_occurrence and not enabled:
-            empty_leads_cleanup_done_window_keys[root] = schedule_occurrence
         logging.info(
             "[%s] empty_leads_cleanup ring %s age_days=%s cutoff_utc=%s deleted=%s next_due=%s ring_position=%s",
             root,
@@ -8738,37 +8679,21 @@ def _run_empty_leads_cleanup_ring_item(
 def _empty_leads_cleanup_effective_setting(
     config: AgentConfig,
     inst: object,
-) -> tuple[bool, int, str, str, str, int, int, int, str, str, int]:
+) -> tuple[bool, str, int, int, int, str, str]:
     enabled = bool(getattr(config, "empty_leads_cleanup_enabled", False))
-    interval = max(60, int(getattr(config, "empty_leads_cleanup_interval_sec", 900) or 900))
     batch_size = max(1, int(getattr(config, "empty_leads_cleanup_batch_size", 5000) or 5000))
     raw_min_contact_age_days = getattr(config, "empty_leads_cleanup_min_contact_age_days", 7)
     try:
         min_contact_age_days = max(0, int(7 if raw_min_contact_age_days is None else raw_min_contact_age_days))
     except (TypeError, ValueError):
         min_contact_age_days = 7
-    max_runs_per_window = max(0, int(getattr(config, "empty_leads_cleanup_max_runs_per_window", 0) or 0))
     window_start = "22:00"
     window_end = "09:00"
     window_min = max(1, min(1440, int(getattr(config, "empty_leads_cleanup_quiet_window_min", 660) or 660)))
     mode = "both_null"
-    schedule_type = "interval"
-    cron_expr = ""
     settings = getattr(config, "empty_leads_cleanup_instance_settings", {})
     if not isinstance(settings, dict):
-        return (
-            enabled,
-            interval,
-            mode,
-            schedule_type,
-            cron_expr,
-            batch_size,
-            min_contact_age_days,
-            window_min,
-            window_start,
-            window_end,
-            max_runs_per_window,
-        )
+        return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
     for key in _instance_setting_keys(inst) + ["default"]:
         if key not in settings:
             continue
@@ -8776,11 +8701,6 @@ def _empty_leads_cleanup_effective_setting(
         if isinstance(raw, dict):
             if "enabled" in raw:
                 enabled = _to_boolish(raw.get("enabled"), enabled)
-            if "interval_sec" in raw:
-                try:
-                    interval = max(60, int(raw.get("interval_sec") or interval))
-                except Exception:
-                    pass
             if "batch_size" in raw:
                 try:
                     batch_size = max(1, int(raw.get("batch_size") or batch_size))
@@ -8789,11 +8709,6 @@ def _empty_leads_cleanup_effective_setting(
             if "min_contact_age_days" in raw:
                 try:
                     min_contact_age_days = max(0, int(raw.get("min_contact_age_days")))
-                except Exception:
-                    pass
-            if "max_runs_per_window" in raw:
-                try:
-                    max_runs_per_window = max(0, int(raw.get("max_runs_per_window") or 0))
                 except Exception:
                     pass
             if "window_start" in raw:
@@ -8805,83 +8720,28 @@ def _empty_leads_cleanup_effective_setting(
                     window_min = max(1, min(1440, int(raw.get("window_min", raw.get("quiet_window_min")) or window_min)))
                 except Exception:
                     pass
-            raw_schedule_type = str(raw.get("schedule_type", schedule_type) or schedule_type).strip().lower()
-            raw_cron_expr = str(raw.get("cron_expr", cron_expr) or "").strip()
-            if raw_schedule_type in {"nightly", "nightly_window", "window"}:
-                schedule_type = "nightly_window"
-                cron_expr = ""
-                window_min = _window_minutes(window_start, window_end)
-            elif raw_schedule_type == "cron_window" and raw_cron_expr:
-                schedule_type = "cron"
-                cron_expr = raw_cron_expr
-            if raw_schedule_type == "cron" and raw_cron_expr:
-                schedule_type = "cron"
-                cron_expr = raw_cron_expr
-            elif schedule_type not in {"nightly_window", "cron"}:
-                schedule_type = "interval"
-                cron_expr = ""
             raw_mode = str(raw.get("mode", mode) or mode).strip().lower()
             if raw_mode == "email_or_mobile_null":
                 raw_mode = "both_null"
             if raw_mode in {"both_null", "email_null", "mobile_null"}:
                 mode = raw_mode
-            return (
-                enabled,
-                interval,
-                mode,
-                schedule_type,
-                cron_expr,
-                batch_size,
-                min_contact_age_days,
-                window_min,
-                window_start,
-                window_end,
-                max_runs_per_window,
-            )
+            return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
         if isinstance(raw, bool):
-            return (
-                bool(raw),
-                interval,
-                mode,
-                schedule_type,
-                cron_expr,
-                batch_size,
-                min_contact_age_days,
-                window_min,
-                window_start,
-                window_end,
-                max_runs_per_window,
-            )
-    return (
-        enabled,
-        interval,
-        mode,
-        schedule_type,
-        cron_expr,
-        batch_size,
-        min_contact_age_days,
-        window_min,
-        window_start,
-        window_end,
-        max_runs_per_window,
-    )
+            return bool(raw), mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+    return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
 
 
 def _page_hits_orphan_cleanup_effective_setting(
     config: AgentConfig,
     inst: object,
-) -> tuple[bool, int, str, str, int, str, str, int, int, float, int, int]:
+) -> tuple[bool, int, str, str, int, float, int, int]:
     enabled = bool(getattr(config, "enable_page_hits_orphan_cleanup", False))
-    interval = max(60, int(getattr(config, "page_hits_orphan_cleanup_interval_sec", 3600) or 3600))
     quiet_hour = max(0, min(23, int(getattr(config, "page_hits_orphan_cleanup_quiet_hour", 2) or 2)))
     window_min = max(1, min(720, int(getattr(config, "page_hits_orphan_cleanup_quiet_window_min", 180) or 180)))
     window_start = f"{quiet_hour:02d}:00"
     end_min = quiet_hour * 60 + window_min
     window_end = f"{(end_min // 60) % 24:02d}:{end_min % 60:02d}"
-    schedule_type = "nightly_window"
-    cron_expr = ""
     batch_size = max(100, int(getattr(config, "page_hits_orphan_cleanup_batch_size", 5000) or 5000))
-    batches = max(1, int(getattr(config, "page_hits_orphan_cleanup_batches_per_run", 12) or 12))
     sleep_sec = max(0.0, float(getattr(config, "page_hits_orphan_cleanup_sleep_sec", 0.2) or 0.2))
     grace_min = max(
         5,
@@ -8897,7 +8757,7 @@ def _page_hits_orphan_cleanup_effective_setting(
     max_run_sec = max(30, int(getattr(config, "page_hits_orphan_cleanup_max_run_sec", 180) or 180))
     settings = getattr(config, "page_hits_orphan_cleanup_instance_settings", {})
     if not isinstance(settings, dict):
-        return enabled, interval, schedule_type, cron_expr, window_min, window_start, window_end, batch_size, batches, sleep_sec, grace_min, max_run_sec
+        return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
     for key in _instance_setting_keys(inst) + ["default"]:
         if key not in settings:
             continue
@@ -8906,11 +8766,9 @@ def _page_hits_orphan_cleanup_effective_setting(
             if "enabled" in raw:
                 enabled = _to_boolish(raw.get("enabled"), enabled)
             for field, assign in (
-                ("interval_sec", "interval"),
                 ("quiet_hour", "quiet_hour"),
                 ("quiet_window_min", "window_min"),
                 ("batch_size", "batch_size"),
-                ("batches_per_run", "batches"),
             ):
                 if field not in raw:
                     continue
@@ -8918,41 +8776,20 @@ def _page_hits_orphan_cleanup_effective_setting(
                     value = int(raw.get(field))
                 except Exception:
                     continue
-                if assign == "interval":
-                    interval = max(60, value)
-                elif assign == "quiet_hour":
+                if assign == "quiet_hour":
                     quiet_hour = max(0, min(23, value))
                 elif assign == "window_min":
                     window_min = max(1, min(720, value))
                 elif assign == "batch_size":
                     batch_size = max(100, value)
-                elif assign == "batches":
-                    batches = max(1, value)
-            if "max_runs_per_window" in raw:
-                try:
-                    batches = max(0, int(raw.get("max_runs_per_window") or 0))
-                except Exception:
-                    pass
-            raw_schedule_type = str(raw.get("schedule_type", schedule_type) or schedule_type).strip().lower()
-            raw_cron_expr = str(raw.get("cron_expr", "") or "").strip()
             if "window_start" in raw:
                 window_start = str(raw.get("window_start") or window_start).strip() or window_start
             if "window_end" in raw:
                 window_end = str(raw.get("window_end") or window_end).strip() or window_end
-            if raw_schedule_type in {"nightly", "nightly_window", "window"}:
-                schedule_type = "nightly_window"
-                cron_expr = ""
-                window_min = _window_minutes(window_start, window_end)
-            elif raw_schedule_type == "cron" and raw_cron_expr:
-                schedule_type = "cron"
-                cron_expr = raw_cron_expr
-            else:
-                schedule_type = "interval"
-                cron_expr = ""
-            return enabled, interval, schedule_type, cron_expr, window_min, window_start, window_end, batch_size, batches, sleep_sec, grace_min, max_run_sec
+            return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
         if isinstance(raw, bool):
-            return bool(raw), interval, schedule_type, cron_expr, window_min, window_start, window_end, batch_size, batches, sleep_sec, grace_min, max_run_sec
-    return enabled, interval, schedule_type, cron_expr, window_min, window_start, window_end, batch_size, batches, sleep_sec, grace_min, max_run_sec
+            return bool(raw), window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
+    return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
 
 
 def _migrate_empty_leads_cleanup_runtime(config: AgentConfig, lines: list[str]) -> bool:
@@ -20630,21 +20467,9 @@ def run_loop(
     campaign_pressure_at_plan: dict[str, bool] = {}
     last_cleanup_ts: dict[str, float] = {}
     last_mautic_lock_cleanup_ts: dict[str, float] = {}
-    last_page_hits_orphan_cleanup_ts: dict[str, float] = {}
-    page_hits_orphan_cleanup_active: dict[str, bool] = {}
-    page_hits_orphan_cleanup_window_counts: dict[str, int] = {}
-    page_hits_orphan_cleanup_window_keys: dict[str, str] = {}
-    page_hits_orphan_cleanup_done_window_keys: dict[str, str] = {}
-    last_empty_leads_cleanup_ts: dict[str, float] = {}
-    last_empty_leads_cleanup_idle_ts: dict[str, float] = {}
-    last_empty_leads_cleanup_skip_ts: dict[str, float] = {}
     last_campaign_trigger_audit_ts: dict[str, float] = {}
     campaign_trigger_audit_ids_by_root: dict[str, list[int]] = {}
     campaign_trigger_plan_started_at_by_root: dict[str, dict[int, float]] = {}
-    last_empty_leads_cleanup_cron_minute: dict[str, str] = {}
-    empty_leads_cleanup_window_counts: dict[str, int] = {}
-    empty_leads_cleanup_window_keys: dict[str, str] = {}
-    empty_leads_cleanup_done_window_keys: dict[str, str] = {}
     empty_leads_cleanup_state_cache: dict[str, dict[str, Any]] = {}
     # One host-wide service lane. Entries are (root, service_name); it never
     # consumes ordinary/priority/super-priority scheduler slots.
@@ -23817,11 +23642,6 @@ def run_loop(
                         now_utc=datetime.now(timezone.utc),
                         ring_position=0,
                         empty_leads_cleanup_state_cache=empty_leads_cleanup_state_cache,
-                        last_empty_leads_cleanup_ts=last_empty_leads_cleanup_ts,
-                        last_empty_leads_cleanup_idle_ts=last_empty_leads_cleanup_idle_ts,
-                        empty_leads_cleanup_window_counts=empty_leads_cleanup_window_counts,
-                        empty_leads_cleanup_window_keys=empty_leads_cleanup_window_keys,
-                        empty_leads_cleanup_done_window_keys=empty_leads_cleanup_done_window_keys,
                     )
                 elif queued_service == "page_hits_orphan_cleanup":
                     _run_page_hits_cleanup_ring_item(
@@ -23832,9 +23652,6 @@ def run_loop(
                         now=worker_now,
                         now_utc=datetime.now(timezone.utc),
                         ring_position=0,
-                        page_hits_orphan_cleanup_active=page_hits_orphan_cleanup_active,
-                        page_hits_orphan_cleanup_window_counts=page_hits_orphan_cleanup_window_counts,
-                        page_hits_orphan_cleanup_done_window_keys=page_hits_orphan_cleanup_done_window_keys,
                     )
                 else:
                     logging.warning("[%s] unknown maintenance cleanup service: %s", queued_root, queued_service)
@@ -24433,16 +24250,6 @@ def run_loop(
                         # tick. Drop per-process cleanup cursors so newly
                         # enabled/changed service cleanups do not wait for an
                         # old interval/window key or a previous idle marker.
-                        last_page_hits_orphan_cleanup_ts.clear()
-                        page_hits_orphan_cleanup_window_counts.clear()
-                        page_hits_orphan_cleanup_window_keys.clear()
-                        page_hits_orphan_cleanup_done_window_keys.clear()
-                        last_empty_leads_cleanup_ts.clear()
-                        last_empty_leads_cleanup_idle_ts.clear()
-                        last_empty_leads_cleanup_skip_ts.clear()
-                        empty_leads_cleanup_window_counts.clear()
-                        empty_leads_cleanup_window_keys.clear()
-                        empty_leads_cleanup_done_window_keys.clear()
                         last_monitored_email_parser_ts.clear()
                         maintenance_cleanup_wakeup.set()
                         logging.info(
