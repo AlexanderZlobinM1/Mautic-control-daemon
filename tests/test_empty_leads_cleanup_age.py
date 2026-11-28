@@ -90,7 +90,7 @@ def test_config_default_and_runtime_override_are_seven_and_operator_selected(tmp
 def test_default_age_is_seven_days_and_instance_override_is_preserved():
     inst = SimpleNamespace(instance_uid="instance-a", root="/var/www/a", name="a")
     default = _empty_leads_cleanup_effective_setting(_cleanup_config(), inst)
-    assert default[3] == 7
+    assert default[4] == 7
 
     configured = _cleanup_config(
         empty_leads_cleanup_instance_settings={
@@ -103,8 +103,8 @@ def test_default_age_is_seven_days_and_instance_override_is_preserved():
         }
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective[2] == 123
-    assert effective[3] == 14
+    assert effective[3] == 123
+    assert effective[4] == 14
 
 
 def test_zero_age_is_preserved_and_disables_age_filter():
@@ -115,7 +115,7 @@ def test_zero_age_is_preserved_and_disables_age_filter():
         }
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective[3] == 0
+    assert effective[4] == 0
 
 
 def test_legacy_ring_schedule_fields_are_ignored():
@@ -136,7 +136,26 @@ def test_legacy_ring_schedule_fields_are_ignored():
         },
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective == (True, "both_null", 123, 14, 660, "22:00", "09:00")
+    assert effective == (True, "continuous_ring", "both_null", 123, 14, 660, "22:00", "09:00")
+
+
+def test_schedule_mode_is_explicit_and_legacy_planner_fields_remain_ignored():
+    inst = SimpleNamespace(instance_uid="instance-a", root="/var/www/a", name="a")
+    configured = _cleanup_config(
+        empty_leads_cleanup_instance_settings={
+            "instance-a": {
+                "enabled": True,
+                "schedule_mode": "nightly_window",
+                "window_start": "22:00",
+                "window_end": "09:00",
+                "interval_sec": 1,
+                "cron_expr": "* * * * *",
+                "max_runs_per_window": 1,
+            }
+        }
+    )
+    effective = _empty_leads_cleanup_effective_setting(configured, inst)
+    assert effective[1] == "nightly_window"
 
 
 def test_legacy_instance_settings_gain_age_without_losing_other_fields():
