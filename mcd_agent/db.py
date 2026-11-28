@@ -1195,6 +1195,10 @@ class MauticDB:
         """
         Delete contacts that are unusable for import/matching.
 
+        Select the bounded ID set inside a short transaction and delete that
+        exact set.  Avoid a self-referencing DELETE subquery: the selected
+        count must be the deleted count, or the transaction is rolled back.
+
         Supported modes are intentionally narrow and mirror MCC UI choices.
         Empty means NULL or an empty string; Mautic installations commonly use
         both representations for unusable contact values.
@@ -1222,31 +1226,57 @@ class MauticDB:
         limit = max(1, int(batch_size))
         batches_left = max(1, int(max_batches))
         age_clause = " AND `date_added` < %s" if cutoff is not None else ""
-        delete_sql = (
-            f"DELETE FROM `{table}` "
-            "WHERE `id` IN ("
-            "  SELECT doomed.id FROM ("
-            f"    SELECT `id` FROM `{table}` "
-            f"    WHERE {predicate}{age_clause} "
-            "    ORDER BY `id` ASC "
-            "    LIMIT %s"
-            "  ) doomed"
-            ")"
+        select_sql = (
+            f"SELECT `id` FROM `{table}` "
+            f"WHERE {predicate}{age_clause} "
+            "ORDER BY `id` ASC "
+            "LIMIT %s FOR UPDATE"
         )
         started = time.monotonic()
         total_deleted = 0
         batches_run = 0
         last_deleted = 0
         stop_reason = "empty"
+        selected_total = 0
+        last_selected = 0
         with self._connect() as conn:
             while batches_run < batches_left:
-                with conn.cursor() as cur:
-                    params = (cutoff, limit) if cutoff is not None else (limit,)
-                    affected = int(cur.execute(delete_sql, params) or 0)
+                conn.begin()
+                try:
+                    with conn.cursor() as cur:
+                        params = (cutoff, limit) if cutoff is not None else (limit,)
+                        cur.execute(select_sql, params)
+                        rows = cur.fetchall() or []
+                    selected_ids: list[int] = []
+                    for row in rows:
+                        value = row.get("id") if isinstance(row, dict) else (row[0] if row else None)
+                        try:
+                            lead_id = int(value)
+                        except (TypeError, ValueError):
+                            continue
+                        if lead_id > 0:
+                            selected_ids.append(lead_id)
+                    selected_ids = list(dict.fromkeys(selected_ids))
+                    last_selected = len(selected_ids)
+                    selected_total += last_selected
+                    if not selected_ids:
+                        conn.commit()
+                        stop_reason = "empty"
+                        break
+                    placeholders = ",".join(["%s"] * len(selected_ids))
+                    delete_sql = f"DELETE FROM `{table}` WHERE `id` IN ({placeholders})"
+                    with conn.cursor() as cur:
+                        affected = int(cur.execute(delete_sql, tuple(selected_ids)) or 0)
+                    if affected != len(selected_ids):
+                        raise RuntimeError(
+                            "empty_leads_cleanup_delete_underfill:"
+                            f"selected={len(selected_ids)}:deleted={affected}"
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
                 last_deleted = affected
-                if affected <= 0:
-                    stop_reason = "empty"
-                    break
                 total_deleted += affected
                 batches_run += 1
                 if batches_run >= batches_left:
@@ -1262,6 +1292,8 @@ class MauticDB:
             "batch_size": limit,
             "cutoff_utc": cutoff,
             "age_filter_enabled": cutoff is not None,
+            "selected_total": selected_total,
+            "last_selected": last_selected,
         }
 
     def add_dnc_for_emails(
