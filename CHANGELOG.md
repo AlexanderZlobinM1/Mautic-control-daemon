@@ -1,3 +1,9 @@
+## 1.6.163 - 2026-11-28
+
+- Remove legacy interval/cron/max-run scheduling from the dedicated cleanup
+  service-ring path; enabled tiles now advance directly through the durable
+  ring.
+
 ## 1.6.162 - 2026-11-28
 
 - Make empty-leads cleanup select and delete one exact bounded ID batch in a
