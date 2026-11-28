@@ -1,3 +1,9 @@
+## 1.6.161 - 2026-11-28
+
+- Make the maintenance cleanup ring self-admit from the dedicated worker.
+  Ordinary scheduler state no longer delays or overwrites the durable cleanup
+  queue; the worker refreshes current cleanup tiles before each next item.
+
 ## 1.6.160 - 2026-11-28
 
 - Simplify the host-wide maintenance cleanup ring: enabled cleanup tiles stay in a durable FIFO, completed items return to the tail immediately, and maintenance/backup pause only the next start.

@@ -78,6 +78,29 @@ def test_admission_reads_all_live_instances_and_round_robins_without_dispatch_ro
     assert ring[0] == (installs[1].root, "empty_leads_cleanup")
 
 
+def test_service_ring_admission_is_independent_of_scheduler_root_gate():
+    store = _Store()
+    ring = deque()
+    inst = SimpleNamespace(
+        root="/var/www/registered-instance",
+        instance_uid="registered-instance",
+        db=object(),
+        runtime="host",
+        console_path="/var/www/registered-instance/bin/console",
+    )
+
+    live = daemon._maintenance_cleanup_ring_admit(
+        _config(),
+        [inst],
+        store,
+        ring,
+        now=1000.0,
+    )
+
+    assert live[inst.root] is inst
+    assert list(ring) == [(inst.root, "empty_leads_cleanup")]
+
+
 def test_ring_survives_restart_and_runtime_sync_does_not_clear_it():
     store = _Store()
     original = deque([("/var/www/a", "empty_leads_cleanup"), ("/var/www/b", "page_hits_orphan_cleanup")])
