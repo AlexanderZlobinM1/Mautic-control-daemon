@@ -1,3 +1,9 @@
+## 1.7.53 - 2026-11-28
+
+- Make empty-leads cleanup select and delete one exact bounded ID batch in a
+  short transaction, rolling back and reporting an underfill instead of
+  silently deleting fewer contacts than selected.
+
 ## 1.7.52 - 2026-11-28
 
 - Make the maintenance cleanup ring self-admit from the dedicated worker.
