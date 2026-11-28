@@ -196,6 +196,7 @@ def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_bat
     assert receipt["min_contact_age_days"] == 7
     assert receipt["cutoff_utc"] == "2026-11-20 00:00:00"
     assert receipt["effective_settings"]["batch_size"] == 5000
+    assert receipt["effective_settings"]["schedule_mode"] == "continuous_ring"
     assert receipt["schedule_occurrence"] == "ring"
     assert "interval_sec" not in receipt["effective_settings"]
     assert "schedule_type" not in receipt["effective_settings"]
@@ -221,7 +222,40 @@ def test_page_hits_ring_ignores_legacy_schedule_fields():
     )
     setting = daemon._page_hits_orphan_cleanup_effective_setting(config, _inst("/var/www/a"))
     assert setting[0] is True
-    assert setting[4] == 123
+    assert setting[1] == "continuous_ring"
+    assert setting[5] == 123
+
+
+def test_nightly_window_admission_supports_overnight_boundaries_and_continuous_ring():
+    store = _Store()
+    inst = _inst("/var/www/a")
+    config = _config(
+        enable_page_hits_orphan_cleanup=True,
+        empty_leads_cleanup_instance_settings={
+            "a": {
+                "schedule_mode": "nightly_window",
+                "window_start": "22:00",
+                "window_end": "09:00",
+            }
+        },
+        page_hits_orphan_cleanup_instance_settings={
+            "a": {
+                "schedule_mode": "continuous_ring",
+            }
+        },
+    )
+    at_start = daemon.datetime(2026, 11, 28, 22, 0, tzinfo=daemon.timezone.utc).timestamp()
+    ring = deque()
+    daemon._maintenance_cleanup_ring_admit(config, [inst], store, ring, now=at_start)
+    assert list(ring) == [
+        (inst.root, "empty_leads_cleanup"),
+        (inst.root, "page_hits_orphan_cleanup"),
+    ]
+
+    at_end = daemon.datetime(2026, 11, 29, 9, 0, tzinfo=daemon.timezone.utc).timestamp()
+    ring.clear()
+    daemon._maintenance_cleanup_ring_admit(config, [inst], store, ring, now=at_end)
+    assert list(ring) == [(inst.root, "page_hits_orphan_cleanup")]
 
 
 def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():

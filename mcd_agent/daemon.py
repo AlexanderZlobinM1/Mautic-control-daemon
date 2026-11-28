@@ -77,6 +77,7 @@ from mcd_agent.email_counters import repair_campaign_email_counters
 from mcd_agent.executor import render_mautic_command
 from mcd_agent.native_comparator import shared_root_fence_path
 from mcd_agent.empty_leads_cleanup import CleanupBusy, delete_empty_leads_safely
+from mcd_agent.cleanup_schedule import in_hhmm_window as _in_hhmm_window
 from mcd_agent.fail2ban_guard import ensure_nginx_4xx_scan_safety
 from mcd_agent.security_blocklist import sync_security_blocklist_once
 from mcd_agent.web_ingress_firewall import ensure_managed_web_firewall_loopback
@@ -8258,18 +8259,35 @@ def _maintenance_cleanup_ring_save(
 def _maintenance_cleanup_enabled_items(
     config: AgentConfig,
     installs: Sequence[object],
+    *,
+    now: float | None = None,
 ) -> list[tuple[str, str]]:
     """Return the current tile-enabled cleanup items in stable host order."""
     result: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    admission_now = time.time() if now is None else float(now)
     for inst in installs:
         root = str(getattr(inst, "root", "") or "").strip()
         if str(getattr(inst, "source", "") or "").strip().lower() == "artifact":
             continue
         if not root or not getattr(inst, "db", None):
             continue
-        empty_enabled = bool(_empty_leads_cleanup_effective_setting(config, inst)[0])
-        page_enabled = bool(_page_hits_orphan_cleanup_effective_setting(config, inst)[0])
+        empty_setting = _empty_leads_cleanup_effective_setting(config, inst)
+        page_setting = _page_hits_orphan_cleanup_effective_setting(config, inst)
+        empty_enabled = bool(empty_setting[0]) and _maintenance_cleanup_schedule_active(
+            empty_setting[1],
+            admission_now,
+            inst,
+            empty_setting[6],
+            empty_setting[7],
+        )
+        page_enabled = bool(page_setting[0]) and _maintenance_cleanup_schedule_active(
+            page_setting[1],
+            admission_now,
+            inst,
+            page_setting[3],
+            page_setting[4],
+        )
         for service, enabled in (
             ("empty_leads_cleanup", empty_enabled),
             ("page_hits_orphan_cleanup", page_enabled),
@@ -8281,15 +8299,34 @@ def _maintenance_cleanup_enabled_items(
     return result
 
 
+def _cleanup_schedule_mode(value: object) -> str:
+    return "nightly_window" if str(value or "").strip().lower() == "nightly_window" else "continuous_ring"
+
+
+def _maintenance_cleanup_schedule_active(
+    schedule_mode: object,
+    now_ts: float,
+    inst: object,
+    window_start: object,
+    window_end: object,
+) -> bool:
+    if _cleanup_schedule_mode(schedule_mode) == "continuous_ring":
+        return True
+    now_utc = datetime.fromtimestamp(float(now_ts), tz=timezone.utc)
+    now_local = mautic_local_datetime(now_utc, getattr(inst, "mautic_timezone", None))
+    return _in_hhmm_window(now_local, window_start, window_end)
+
+
 def _maintenance_cleanup_ring_reconcile(
     config: AgentConfig,
     ring: deque[tuple[str, str]],
     installs: Sequence[object],
     *,
     completed_item: tuple[str, str] | None = None,
+    now: float | None = None,
 ) -> None:
     """Rebuild the service circle from current tile state without waiting for due."""
-    enabled_items = _maintenance_cleanup_enabled_items(config, installs)
+    enabled_items = _maintenance_cleanup_enabled_items(config, installs, now=now)
     enabled = set(enabled_items)
     kept: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -8376,6 +8413,7 @@ def _run_page_hits_cleanup_ring_item(
     root = str(getattr(inst, "root", "") or "").strip()
     (
         enabled,
+        schedule_mode,
         window_min,
         window_start,
         window_end,
@@ -8390,6 +8428,7 @@ def _run_page_hits_cleanup_ring_item(
     schedule_occurrence = "ring"
     effective_settings = {
         "enabled": bool(enabled),
+        "schedule_mode": str(schedule_mode),
         "window_min": int(window_min),
         "window_start": str(window_start),
         "window_end": str(window_end),
@@ -8517,7 +8556,7 @@ def _maintenance_cleanup_ring_admit(
         and str(getattr(inst, "source", "") or "").strip().lower() != "artifact"
         and getattr(inst, "db", None)
     }
-    _maintenance_cleanup_ring_reconcile(config, ring, list(live_by_root.values()))
+    _maintenance_cleanup_ring_reconcile(config, ring, list(live_by_root.values()), now=now)
     _maintenance_cleanup_ring_save(store, ring, now_ts=now)
     return live_by_root
 def _run_empty_leads_cleanup_ring_item(
@@ -8535,6 +8574,7 @@ def _run_empty_leads_cleanup_ring_item(
     root = str(getattr(inst, "root", "") or "").strip()
     (
         enabled,
+        schedule_mode,
         mode,
         batch_size,
         min_contact_age_days,
@@ -8550,6 +8590,7 @@ def _run_empty_leads_cleanup_ring_item(
     schedule_occurrence = "ring"
     effective_settings = {
         "enabled": bool(enabled),
+        "schedule_mode": str(schedule_mode),
         "mode": str(mode),
         "batch_size": int(batch_size),
         "min_contact_age_days": int(min_contact_age_days),
@@ -8681,7 +8722,7 @@ def _run_empty_leads_cleanup_ring_item(
 def _empty_leads_cleanup_effective_setting(
     config: AgentConfig,
     inst: object,
-) -> tuple[bool, str, int, int, int, str, str]:
+) -> tuple[bool, str, str, int, int, int, str, str]:
     enabled = bool(getattr(config, "empty_leads_cleanup_enabled", False))
     batch_size = max(1, int(getattr(config, "empty_leads_cleanup_batch_size", 5000) or 5000))
     raw_min_contact_age_days = getattr(config, "empty_leads_cleanup_min_contact_age_days", 7)
@@ -8693,9 +8734,10 @@ def _empty_leads_cleanup_effective_setting(
     window_end = "09:00"
     window_min = max(1, min(1440, int(getattr(config, "empty_leads_cleanup_quiet_window_min", 660) or 660)))
     mode = "both_null"
+    schedule_mode = "continuous_ring"
     settings = getattr(config, "empty_leads_cleanup_instance_settings", {})
     if not isinstance(settings, dict):
-        return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+        return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
     for key in _instance_setting_keys(inst) + ["default"]:
         if key not in settings:
             continue
@@ -8703,6 +8745,7 @@ def _empty_leads_cleanup_effective_setting(
         if isinstance(raw, dict):
             if "enabled" in raw:
                 enabled = _to_boolish(raw.get("enabled"), enabled)
+            schedule_mode = _cleanup_schedule_mode(raw.get("schedule_mode", schedule_mode))
             if "batch_size" in raw:
                 try:
                     batch_size = max(1, int(raw.get("batch_size") or batch_size))
@@ -8727,16 +8770,16 @@ def _empty_leads_cleanup_effective_setting(
                 raw_mode = "both_null"
             if raw_mode in {"both_null", "email_null", "mobile_null"}:
                 mode = raw_mode
-            return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+            return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
         if isinstance(raw, bool):
-            return bool(raw), mode, batch_size, min_contact_age_days, window_min, window_start, window_end
-    return enabled, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+            return bool(raw), schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+    return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
 
 
 def _page_hits_orphan_cleanup_effective_setting(
     config: AgentConfig,
     inst: object,
-) -> tuple[bool, int, str, str, int, float, int, int]:
+) -> tuple[bool, str, int, str, str, int, float, int, int]:
     enabled = bool(getattr(config, "enable_page_hits_orphan_cleanup", False))
     quiet_hour = max(0, min(23, int(getattr(config, "page_hits_orphan_cleanup_quiet_hour", 2) or 2)))
     window_min = max(1, min(720, int(getattr(config, "page_hits_orphan_cleanup_quiet_window_min", 180) or 180)))
@@ -8757,9 +8800,10 @@ def _page_hits_orphan_cleanup_effective_setting(
         ),
     )
     max_run_sec = max(30, int(getattr(config, "page_hits_orphan_cleanup_max_run_sec", 180) or 180))
+    schedule_mode = "continuous_ring"
     settings = getattr(config, "page_hits_orphan_cleanup_instance_settings", {})
     if not isinstance(settings, dict):
-        return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
+        return enabled, schedule_mode, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
     for key in _instance_setting_keys(inst) + ["default"]:
         if key not in settings:
             continue
@@ -8767,6 +8811,7 @@ def _page_hits_orphan_cleanup_effective_setting(
         if isinstance(raw, dict):
             if "enabled" in raw:
                 enabled = _to_boolish(raw.get("enabled"), enabled)
+            schedule_mode = _cleanup_schedule_mode(raw.get("schedule_mode", schedule_mode))
             for field, assign in (
                 ("quiet_hour", "quiet_hour"),
                 ("quiet_window_min", "window_min"),
@@ -8788,10 +8833,10 @@ def _page_hits_orphan_cleanup_effective_setting(
                 window_start = str(raw.get("window_start") or window_start).strip() or window_start
             if "window_end" in raw:
                 window_end = str(raw.get("window_end") or window_end).strip() or window_end
-            return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
+            return enabled, schedule_mode, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
         if isinstance(raw, bool):
-            return bool(raw), window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
-    return enabled, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
+            return bool(raw), schedule_mode, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
+    return enabled, schedule_mode, window_min, window_start, window_end, batch_size, sleep_sec, grace_min, max_run_sec
 
 
 def _migrate_empty_leads_cleanup_runtime(config: AgentConfig, lines: list[str]) -> bool:

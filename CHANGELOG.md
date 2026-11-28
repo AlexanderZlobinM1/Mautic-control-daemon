@@ -1,3 +1,8 @@
+## 1.6.164 - 2026-11-28
+
+- Add explicit continuous-ring and nightly-window admission modes for maintenance cleanup.
+- Keep legacy interval, cron, and max-run planner fields out of the service-ring contract.
+
 ## 1.6.163 - 2026-11-28
 
 - Remove legacy interval/cron/max-run scheduling from the dedicated cleanup
