@@ -8264,7 +8264,9 @@ def _maintenance_cleanup_enabled_items(
     seen: set[tuple[str, str]] = set()
     for inst in installs:
         root = str(getattr(inst, "root", "") or "").strip()
-        if not root or not getattr(inst, "db", None) or not _scheduler_install_is_runnable(inst):
+        if str(getattr(inst, "source", "") or "").strip().lower() == "artifact":
+            continue
+        if not root or not getattr(inst, "db", None):
             continue
         empty_enabled = bool(_empty_leads_cleanup_effective_setting(config, inst)[0])
         page_enabled = bool(_page_hits_orphan_cleanup_effective_setting(config, inst)[0])
@@ -8541,8 +8543,8 @@ def _maintenance_cleanup_ring_admit(
         str(getattr(inst, "root", "") or "").strip(): inst
         for inst in installs
         if str(getattr(inst, "root", "") or "").strip()
+        and str(getattr(inst, "source", "") or "").strip().lower() != "artifact"
         and getattr(inst, "db", None)
-        and _scheduler_install_is_runnable(inst)
     }
     _maintenance_cleanup_ring_reconcile(config, ring, list(live_by_root.values()))
     _maintenance_cleanup_ring_save(store, ring, now_ts=now)
@@ -23771,7 +23773,22 @@ def run_loop(
             maintenance_cleanup_wakeup.wait(timeout=1.0)
             maintenance_cleanup_wakeup.clear()
             while not maintenance_cleanup_stop.is_set():
+                try:
+                    cleanup_installs = inventory.list_instances()
+                except Exception as exc:
+                    logging.warning("maintenance cleanup inventory refresh failed: %s", exc)
+                    with maintenance_cleanup_lock:
+                        cleanup_installs = list(maintenance_cleanup_installs_by_root.values())
                 with maintenance_cleanup_lock:
+                    admitted_maintenance_installs = _maintenance_cleanup_ring_admit(
+                        config,
+                        cleanup_installs,
+                        store,
+                        maintenance_cleanup_ring,
+                        now=time.time(),
+                    )
+                    maintenance_cleanup_installs_by_root.clear()
+                    maintenance_cleanup_installs_by_root.update(admitted_maintenance_installs)
                     if not maintenance_cleanup_ring:
                         queued_item = None
                     elif _maintenance_cleanup_ring_paused(
@@ -24427,8 +24444,7 @@ def run_loop(
                         empty_leads_cleanup_window_keys.clear()
                         empty_leads_cleanup_done_window_keys.clear()
                         last_monitored_email_parser_ts.clear()
-                        with maintenance_cleanup_lock:
-                            _maintenance_cleanup_ring_save(store, maintenance_cleanup_ring, now_ts=now)
+                        maintenance_cleanup_wakeup.set()
                         logging.info(
                             "runtime-overrides cleanup schedules refreshed for next independent ring admission"
                         )
@@ -26963,16 +26979,6 @@ def run_loop(
             running=running,
             enabled=cluster_cron_allowed,
         )
-        with maintenance_cleanup_lock:
-            admitted_maintenance_installs = _maintenance_cleanup_ring_admit(
-                config,
-                installs,
-                store,
-                maintenance_cleanup_ring,
-                now=now,
-            )
-            maintenance_cleanup_installs_by_root.clear()
-            maintenance_cleanup_installs_by_root.update(admitted_maintenance_installs)
         maintenance_cleanup_wakeup.set()
         for inst in _iter_instances_with_root_dispatch_gate(
             dispatch_installs,
@@ -29271,8 +29277,6 @@ def run_loop(
                 ):
                     jobs_last_run[(root, job.name)] = time.time()
 
-        with maintenance_cleanup_lock:
-            _maintenance_cleanup_ring_save(store, maintenance_cleanup_ring, now_ts=now)
         if pusher.enabled():
             try:
                 monitor_signals = collect_monitor_signals(

@@ -1,3 +1,9 @@
+## 1.7.52 - 2026-11-28
+
+- Make the maintenance cleanup ring self-admit from the dedicated worker.
+  Ordinary scheduler state no longer delays or overwrites the durable cleanup
+  queue; the worker refreshes current cleanup tiles before each next item.
+
 ## 1.7.51 - 2026-11-28
 
 - Give every direct upgrade command a deterministic `HOME` and
