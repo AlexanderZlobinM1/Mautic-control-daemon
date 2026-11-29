@@ -143,6 +143,9 @@ def _materialize_standalone_catalog(
     files = manifest.get("files")
     if not isinstance(entrypoint, Mapping) or not isinstance(files, list) or not files:
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_closure_invalid")
+    entrypoint_rel = str(entrypoint.get("path") or "")
+    if not entrypoint_rel:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_entrypoint_missing")
     stage = tempfile.TemporaryDirectory(prefix="mcd-standalone-scenario-")
     root = Path(stage.name)
     def source_for(relative: str) -> str:
@@ -167,9 +170,11 @@ def _materialize_standalone_catalog(
             destination = root / path
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             destination.write_bytes(raw)
-            os.chmod(destination, 0o700 if item.get("executable") is True else 0o600)
+            executable = item.get("executable") is True or (
+                relative == entrypoint_rel and entrypoint.get("executable") is True
+            )
+            os.chmod(destination, 0o700 if executable else 0o600)
             materialized[relative] = destination
-        entrypoint_rel = str(entrypoint.get("path") or "")
         entrypoint_path = materialized.get(entrypoint_rel)
         if entrypoint_path is None:
             raise MauticUpgradeScenarioError("mautic_upgrade_scenario_entrypoint_missing")

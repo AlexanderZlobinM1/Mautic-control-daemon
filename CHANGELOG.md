@@ -1,3 +1,9 @@
+## 1.7.58 - 2026-11-29
+
+- Preserve the published standalone entrypoint executable bit while MCD
+  materializes a verified scenario catalog closure.
+- Keep UID-only dispatch and bounded terminal receipts unchanged.
+
 ## 1.7.57 - 2026-11-29
 
 - Preserve actionable standalone CLI failure fields (`error_code`,

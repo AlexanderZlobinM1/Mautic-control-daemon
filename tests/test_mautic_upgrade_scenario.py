@@ -183,6 +183,56 @@ def test_execute_surfaces_bounded_unexpected_scenario_failure(monkeypatch):
     }
 
 
+def test_standalone_entrypoint_uses_manifest_executable_flag(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+
+    entrypoint = b"#!/bin/sh\nexit 0\n"
+    patch_catalog = b"{}"
+    manifest = {
+        "schema": "mcc-standalone-scenario-manifest-v1",
+        "publication": {"status": "published"},
+        "entrypoint": {
+            "path": "scenarios/mautic-upgrade.sh",
+            "executable": True,
+        },
+        "files": [
+            {
+                "path": "scenarios/mautic-upgrade.sh",
+                "sha256": hashlib.sha256(entrypoint).hexdigest(),
+                "size": len(entrypoint),
+            },
+            {
+                "path": "patch-catalog.json",
+                "sha256": hashlib.sha256(patch_catalog).hexdigest(),
+                "size": len(patch_catalog),
+            },
+        ],
+        "patch_catalog": {"path": "patch-catalog.json"},
+    }
+    manifest_raw = json.dumps(manifest, sort_keys=True).encode()
+    monkeypatch.setattr(
+        scenario,
+        "_standalone_catalog_values",
+        lambda _pin, _config: ("manifest", None, "patch", None, None, None),
+    )
+    monkeypatch.setattr(
+        scenario,
+        "_read_standalone_ref",
+        lambda _config, reference, _cache, label: (
+            (manifest_raw, "https://example.test/manifest") if reference == "manifest" else
+            (entrypoint, "https://example.test/scenarios/mautic-upgrade.sh") if reference.endswith("scenarios/mautic-upgrade.sh") else
+            (patch_catalog, "https://example.test/patch-catalog.json")
+        ),
+    )
+    stage, entrypoint_path, _scenario_catalog, _patch_path, _zip_path = scenario._materialize_standalone_catalog(
+        object(), pin={}, install_type="composer"
+    )
+    try:
+        assert entrypoint_path.stat().st_mode & 0o700 == 0o700
+    finally:
+        stage.cleanup()
+
+
 def test_parameter_projection_contains_scenario_and_artifact_bindings():
     from mcd_agent.mautic_upgrade_scenario import _safe_projection
 
