@@ -28,7 +28,7 @@
     ],
     "source_of_upgrade_parameters": "MCD-resolved scenario artifact",
     "public_command": "The caller sends instance_uid and may send one exact stable target to the standard mautic_upgrade/apply command; this document is an internal MCD scenario contract, not a second advertised capability.",
-    "target_semantics": "Without target, MCD resolves the latest published available newer version on the observed same line. With target, MCD requires a published stable available same-line version strictly newer than the observed version and binds requested_target/resolved_target in the receipt before execution.",
+    "target_semantics": "Without target, MCD first resolves the latest published available newer version on the observed same line. If that line is already latest, MCD may resolve the next published compatible line only when the active standalone scenario is published, upgrade_transition carries an active compatibility matrix edge and a source/target-bound successful preflight, and the target asset is available. Any missing or blocked evidence fails with a typed reason before materialization or runner start. With target, MCD requires a published stable available same-line version strictly newer than the observed version and binds requested_target/resolved_target in the receipt before execution.",
     "command_payload_forbids": [
       "scenario_id",
       "scenario_revision",
@@ -113,5 +113,5 @@
       "inventory_rescan"
     ]
   },
-  "minimum_mcd_version": "1.7.59"
+  "minimum_mcd_version": "1.7.60"
 }

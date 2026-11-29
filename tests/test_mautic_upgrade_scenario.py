@@ -268,6 +268,116 @@ def test_standalone_target_selection_binds_omitted_and_explicit_targets(monkeypa
     ) == "7.2.3"
 
 
+def _cross_line_pin(**transition):
+    digest = "sha256:" + "a" * 64
+    return {
+        "artifact_digest": digest,
+        "trusted_catalog": {
+            "source": "mcc",
+            "transport": "mcc_authenticated_api",
+            "status": "active",
+            "revision": "upgrade-r1",
+            "artifact_digest": digest,
+            "execution_contract": "standalone-cli-v1",
+            "upgrade_transition": transition,
+        },
+    }
+
+
+def test_omitted_target_prefers_latest_same_line_before_cross_line(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+
+    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: "7.2.3")
+    assert scenario._resolve_standalone_target(
+        SimpleNamespace(),
+        pin={},
+        source_version="7.2.2",
+        requested_target="",
+    ) == "7.2.3"
+
+
+def test_omitted_target_selects_cross_line_only_with_matrix_and_preflight(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    monkeypatch.setattr(
+        scenario,
+        "_latest_upgrade_target",
+        lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")),
+    )
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {
+        "7.3.0": "https://mcc.example.test/releases/7.3.0.zip",
+    })
+    pin = _cross_line_pin(
+        matrix={
+            "status": "active",
+            "source_line": "7.2",
+            "targets": {"7.3.0": {"status": "compatible", "asset": {"status": "published"}}},
+        },
+        preflight={"status": "ready", "source_version": "7.2.3", "target_version": "7.3.0"},
+    )
+    assert scenario._resolve_standalone_target(
+        SimpleNamespace(), pin=pin, source_version="7.2.3", requested_target=""
+    ) == "7.3.0"
+
+
+def test_cross_line_missing_scenario_fails_before_materialize(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
+    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
+    monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
+    result = scenario._run_standalone_cli_scenario(
+        config=SimpleNamespace(command_timeout_sec=60),
+        install=SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login"),
+        instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
+        pin={"artifact_digest": "sha256:" + "a" * 64}, source_version="7.2.3",
+        job={"input": {"instance_uid": "instance-1"}},
+    )
+    assert result["reason"] == "mautic_upgrade_scenario_standalone_scenario_unavailable"
+
+
+def test_cross_line_missing_matrix_fails_before_materialize(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
+    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
+    monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
+    pin = _cross_line_pin(preflight={"status": "ready", "source_version": "7.2.3", "target_version": "8.0.0"})
+    result = scenario._run_standalone_cli_scenario(
+        config=SimpleNamespace(command_timeout_sec=60),
+        install=SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login"),
+        instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
+        pin=pin, source_version="7.2.3", job={"input": {"instance_uid": "instance-1"}},
+    )
+    assert result["reason"] == "mautic_upgrade_scenario_compatibility_matrix_missing"
+
+
+def test_cross_line_blocked_preflight_fails_before_materialize(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
+    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
+    monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
+    pin = _cross_line_pin(
+        matrix={"status": "active", "source_line": "7.2", "targets": {"8.0.0": {"status": "compatible"}}},
+        preflight={"status": "blocked", "source_version": "7.2.3", "target_version": "8.0.0"},
+    )
+    result = scenario._run_standalone_cli_scenario(
+        config=SimpleNamespace(command_timeout_sec=60),
+        install=SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login"),
+        instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
+        pin=pin, source_version="7.2.3", job={"input": {"instance_uid": "instance-1"}},
+    )
+    assert result["reason"] == "mautic_upgrade_scenario_preflight_blocked"
+
+
 def test_standalone_equal_or_lower_target_fails_before_materialize(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
 

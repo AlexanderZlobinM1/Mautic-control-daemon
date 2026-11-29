@@ -1,3 +1,12 @@
+## 1.7.60 - 2026-11-29
+
+- When no newer same-line release exists, select the next published compatible
+  target only from an active standalone scenario transition record with a
+  bound compatibility-matrix edge, available asset and successful preflight.
+- Reject missing or blocked transition evidence before materializing the
+  scenario or starting its runner, while preserving explicit-target semantics
+  and `requested_target`/`resolved_target` receipt bindings.
+
 ## 1.7.59 - 2026-11-29
 
 - Keep CLI and generic API UID-only upgrade dispatch aligned: an optional exact

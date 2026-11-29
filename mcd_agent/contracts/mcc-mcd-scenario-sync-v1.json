@@ -33,7 +33,8 @@
       "patch_catalog",
       "patch_cache",
       "zip_artifact_catalog",
-      "zip_artifact_cache"
+      "zip_artifact_cache",
+      "upgrade_transition"
     ],
     "package_fields": ["file", "sha256", "size"],
     "download": "MCD accepts only the configured MCC HTTPS origin and the canonical scenario artifact route; it fetches only missing or corrupt required bytes.",
@@ -58,6 +59,7 @@
     ],
     "optional_argv": ["--scenario-cache", "--patch-cache", "--composer-bin", "--zip-artifact-catalog", "--zip-artifact-cache", "--run-id"],
     "source_of_parameters": "MCD observed instance UID/root/source version/install type/runtime user/PHP and the MCC-published catalog references; the standalone artifact owns target selection, upgrade ordering, patch selection, cache clear and verification.",
+    "cross_line_selector": "When no newer same-line target exists, MCD may select only the first newer published target whose active standalone scenario pin carries upgrade_transition.matrix compatibility and a source/target-bound successful preflight. Missing or blocked scenario, matrix, asset or preflight fails before materialization or runner start.",
     "receipt": "One stdout JSON object with schema mcd-self-hosted-terminal-receipt-v2; exit 0 and status=succeeded are required.",
     "post_steps": "MCD only bounds the process and forwards the validated terminal receipt; it does not duplicate scenario steps or invoke a second executor."
   },

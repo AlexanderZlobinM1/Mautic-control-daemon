@@ -111,6 +111,7 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             "id", "version", "entrypoint", "package", "dependencies", "download_url",
             "execution_contract", "scenario_catalog", "scenario_cache",
             "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache",
+            "upgrade_transition",
         }
         if not set(raw).issubset(allowed) or not {"id", "version", "entrypoint", "package", "dependencies", "download_url"}.issubset(raw):
             raise ScenarioSyncError("scenario_sync_scenario_fields_invalid")
@@ -168,6 +169,11 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             if not key.endswith("_cache") and not (value.startswith("https://") or Path(value).is_absolute()):
                 raise ScenarioSyncError("scenario_sync_reference_invalid")
             row[key] = value.strip()
+        if "upgrade_transition" in raw:
+            transition = raw["upgrade_transition"]
+            if not isinstance(transition, Mapping):
+                raise ScenarioSyncError("scenario_sync_upgrade_transition_invalid")
+            row["upgrade_transition"] = dict(transition)
         if "execution_contract" in row and row["execution_contract"] != "standalone-cli-v1":
             raise ScenarioSyncError("scenario_sync_execution_contract_invalid")
         rows.append(row)
@@ -190,7 +196,7 @@ def _manifest_projection(*, family: str, rows: list[dict[str, Any]]) -> dict[str
                     "size": row["package"]["size"],
                 },
                 "dependencies": row["dependencies"],
-                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache") if key in row},
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition") if key in row},
             }
             for row in rows
         ],
@@ -296,7 +302,7 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
                     "revision": revision,
                     "artifact_digest": digest,
                 },
-                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache") if key in row},
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition") if key in row},
             },
         }
     return None
