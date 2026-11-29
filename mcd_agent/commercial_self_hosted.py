@@ -288,6 +288,45 @@ def _bounded_result(value: object) -> object:
     return safe
 
 
+_TYPED_FAILURE_FIELDS = ("error_code", "failed_stage", "error_type", "reason")
+
+
+def _bounded_typed_failure(receipt: Mapping[str, Any]) -> dict[str, str]:
+    """Project a failed standalone receipt without carrying its diagnostics."""
+    candidates: list[Mapping[str, Any]] = [receipt]
+    pending: list[Mapping[str, Any]] = [receipt]
+    while pending and len(candidates) < 8:
+        current = pending.pop(0)
+        for key in ("error", "result"):
+            nested = current.get(key)
+            if isinstance(nested, Mapping):
+                candidates.append(nested)
+                pending.append(nested)
+
+    projected: dict[str, str] = {}
+    for field in _TYPED_FAILURE_FIELDS:
+        for candidate in reversed(candidates):
+            value = candidate.get(field)
+            if not isinstance(value, str):
+                continue
+            value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
+            value = re.sub(
+                r"(?i)(password|token|secret|private|credential|authorization)\s*[:=]\s*\S+",
+                r"\1=<redacted>",
+                value,
+            )
+            value = " ".join(value.split())[:256]
+            if not value:
+                continue
+            if field != "reason" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value):
+                continue
+            projected[field] = value
+            break
+    projected.setdefault("error_code", "self_hosted_mcd_typed_scenario_failed")
+    projected.setdefault("error_type", "standalone_cli_failure")
+    return projected
+
+
 def _error_code(error: BaseException) -> str:
     # Preserve bounded contract error codes in terminal evidence.  The
     # verifier raises typed ValueError messages for operation-level failures;
@@ -612,10 +651,11 @@ class ExternalProcessPolicy:
         result = _bounded_result(dict(receipt))
         status = str(receipt.get("status") or "")
         if completed.returncode != 0 or status != "succeeded":
+            failure = _bounded_typed_failure(receipt)
             raise RunnerExecutionError(
-                str(receipt.get("error_code") or "self_hosted_mcd_typed_scenario_failed"),
-                evidence={**evidence, "admission_stage": "typed_receipt_result", "runner_result": result},
-                result=result if isinstance(result, Mapping) else None,
+                failure["error_code"],
+                evidence={**evidence, "admission_stage": "typed_receipt_result", "runner_result": failure},
+                result=failure,
             )
         return {
             "status": "succeeded",

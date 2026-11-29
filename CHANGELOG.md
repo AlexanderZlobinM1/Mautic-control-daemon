@@ -1,3 +1,10 @@
+## 1.7.57 - 2026-11-29
+
+- Preserve actionable standalone CLI failure fields (`error_code`,
+  `failed_stage`, `error_type`, and `reason`) through the UID-only MCD route.
+- Keep the terminal receipt single and bounded; never forward raw stdout,
+  stderr, or secret-shaped diagnostics.
+
 ## 1.7.56 - 2026-11-29
 
 - Adapt MCD 1.7 to the published standalone Mautic upgrade CLI contract.

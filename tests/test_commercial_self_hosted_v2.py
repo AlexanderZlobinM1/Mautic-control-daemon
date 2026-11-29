@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -1321,3 +1322,41 @@ def test_typed_cli_runner_accepts_standalone_terminal_receipt(tmp_path: Path):
     )
     assert result["status"] == "succeeded"
     assert result["runner"]["target_version"] == "7.2.3"
+
+
+def test_typed_cli_runner_projects_only_bounded_failure_fields(tmp_path: Path):
+    artifact = tmp_path / "scenario.sh"
+    receipt = {
+        "schema": "mcd-self-hosted-terminal-receipt-v2",
+        "status": "failed",
+        "error": {
+            "error_code": "assetmapper_failed",
+            "failed_stage": "assetmapper_verification",
+            "error_type": "RunnerExecutionError",
+            "reason": "manifest_http_unavailable",
+            "stdout": "secret stdout must not escape",
+            "stderr": "token=do-not-persist",
+        },
+    }
+    artifact.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' " + repr(json.dumps(receipt, separators=(",", ":"))) + "\n"
+        "exit 70\n",
+        encoding="utf-8",
+    )
+    artifact.chmod(0o700)
+    with pytest.raises(RunnerExecutionError) as raised:
+        ExternalProcessPolicy([], timeout_sec=10).run_typed_cli(
+            argv=[str(artifact), "--root", str(tmp_path)],
+            cwd=str(tmp_path),
+        )
+    assert raised.value.code == "assetmapper_failed"
+    assert raised.value.result == {
+        "error_code": "assetmapper_failed",
+        "failed_stage": "assetmapper_verification",
+        "error_type": "RunnerExecutionError",
+        "reason": "manifest_http_unavailable",
+    }
+    assert "stdout" not in raised.value.result
+    assert "stderr" not in raised.value.result
+    assert raised.value.evidence["runner_result"] == raised.value.result

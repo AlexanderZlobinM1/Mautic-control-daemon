@@ -189,6 +189,13 @@ cache-clear result и inventory-rescan result. Mautic 6 этот capability не
 receipt не переносятся. Ошибка сценария не должна схлопываться в общий статус,
 по которому невозможно отличить Composer, patch, cache и rescan этапы.
 
+Для `standalone-cli-v1` процесс по-прежнему печатает ровно один bounded JSON
+`mcd-self-hosted-terminal-receipt-v2`. При ненулевом exit code или
+`status=failed` MCD передаёт наружу только ограниченные строковые поля
+`error_code`, `failed_stage`, `error_type` и `reason` (с безопасным fallback
+`self_hosted_mcd_typed_scenario_failed`); исходные stdout/stderr, пути,
+секреты и полный диагностический объект не копируются в scenario result.
+
 Канонический прямой `mcd-cli mautic-upgrade apply`, который вызывает сценарий,
 сам всегда завершает выполнение marker-ом
 `MCD_MAUTIC_UPGRADE_RECEIPT`. При успехе marker фиксирует terminal success и

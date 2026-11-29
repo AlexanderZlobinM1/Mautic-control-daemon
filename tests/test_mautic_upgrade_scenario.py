@@ -148,6 +148,41 @@ def test_standard_upgrade_command_rejects_scenario_parameters_from_caller(monkey
     assert called == []
 
 
+def test_execute_surfaces_bounded_unexpected_scenario_failure(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+
+    monkeypatch.setattr(scenario, "_install_for_uid", lambda _config, _uid: SimpleNamespace(root="/var/www/example"))
+    monkeypatch.setattr(
+        scenario,
+        "_resolve_scenario",
+        lambda *_args, **_kwargs: (
+            "mautic-upgrade",
+            "1.0.0",
+            {"artifact_media_type": "application/x-sh", "artifact_digest": "sha256:" + "a" * 64},
+            "7.2.2",
+        ),
+    )
+    monkeypatch.setattr(
+        scenario,
+        "_run_external_scenario",
+        lambda **_kwargs: (_ for _ in ()).throw(FileNotFoundError("/secret/path")),
+    )
+    result = scenario.execute(
+        {"input": {"instance_uid": "instance-1"}},
+        config=object(),
+        scenario_downloader=None,
+        scenario_resolver=None,
+        inventory_rescan=None,
+    )
+    assert result == {
+        "status": "failed",
+        "error_code": "FileNotFoundError",
+        "error_type": "FileNotFoundError",
+        "failed_stage": "scenario_execution",
+        "reason": "FileNotFoundError",
+    }
+
+
 def test_parameter_projection_contains_scenario_and_artifact_bindings():
     from mcd_agent.mautic_upgrade_scenario import _safe_projection
 

@@ -44,6 +44,24 @@ class MauticUpgradeScenarioError(ValueError):
     """Bounded, secret-free scenario admission failure."""
 
 
+def _bounded_exception_diagnostic(error: BaseException, *, failed_stage: str) -> dict[str, str]:
+    """Expose only a stable, non-secret diagnostic at the scenario boundary."""
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,127}", code):
+        message = str(error).strip()
+        code = message if (
+            isinstance(error, ValueError)
+            and (message.startswith("self_hosted_mcd_") or message.startswith("mautic_upgrade_"))
+            and re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{1,127}", message)
+        ) else type(error).__name__
+    return {
+        "error_code": code[:128],
+        "error_type": type(error).__name__[:128],
+        "failed_stage": failed_stage,
+        "reason": code[:512],
+    }
+
+
 def _standalone_ref(value: Any, code: str) -> tuple[str, str | None]:
     """Normalize a standalone catalog reference and its exact local cache."""
     if isinstance(value, Mapping):
@@ -508,11 +526,23 @@ def _run_standalone_cli_scenario(
         try:
             runner_result = runner.run_typed_cli(argv=argv, cwd=str(install.root))
         except (RunnerExecutionError, RunnerTimeoutError) as exc:
-            failure: dict[str, Any] = {"status": "failed", "error_code": str(getattr(exc, "code", "mautic_upgrade_scenario_runner_failed"))}
+            failure: dict[str, Any] = {"status": "failed"}
             if isinstance(getattr(exc, "result", None), Mapping):
-                failure["receipt"] = dict(exc.result)
-            if isinstance(getattr(exc, "evidence", None), Mapping):
-                failure["evidence"] = dict(exc.evidence)
+                failure.update({
+                    key: str(value)[:256]
+                    for key, value in exc.result.items()
+                    if key in {"error_code", "failed_stage", "error_type", "reason"} and isinstance(value, str)
+                })
+            failure.setdefault("error_code", str(getattr(exc, "code", "mautic_upgrade_scenario_runner_failed"))[:128])
+            failure.setdefault("error_type", "standalone_cli_failure")
+            return {
+                "status": "failed",
+                "reason": failure.get("reason") or failure["error_code"],
+                "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
+                "runner": failure,
+            }
+        except Exception as exc:
+            failure = {"status": "failed", **_bounded_exception_diagnostic(exc, failed_stage="standalone_runner")}
             return {
                 "status": "failed",
                 "reason": failure["error_code"],
@@ -1193,8 +1223,8 @@ def execute(
         }
     except MauticUpgradeScenarioError as exc:
         return {"status": "failed", "reason": str(exc)}
-    except Exception:
-        return {"status": "failed", "reason": "mautic_upgrade_scenario_execution_failed"}
+    except Exception as exc:
+        return {"status": "failed", **_bounded_exception_diagnostic(exc, failed_stage="scenario_execution")}
 
 
 def execute_local_file(
