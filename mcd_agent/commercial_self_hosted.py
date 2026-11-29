@@ -560,6 +560,69 @@ class ExternalProcessPolicy:
             "runner_evidence": evidence,
         }
 
+    def run_typed_cli(
+        self,
+        *,
+        argv: list[str] | tuple[str, ...],
+        cwd: str | Path,
+        environment: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Run a standalone scenario with its published typed CLI contract.
+
+        This uses the same bounded process supervisor as the framed runner,
+        but deliberately does not add a second scenario protocol.  The
+        standalone artifact owns its argv contract and emits one terminal
+        JSON receipt on stdout.
+        """
+        command = [str(item) for item in argv]
+        if not command or any(not item or "\x00" in item for item in command):
+            raise ValueError("self_hosted_mcd_typed_argv_invalid")
+        executable = Path(command[0])
+        if not executable.is_absolute() or not executable.is_file() or executable.is_symlink() or not os.access(executable, os.X_OK):
+            raise ValueError("self_hosted_mcd_typed_entrypoint_invalid")
+        env = {
+            "PATH": os.path.dirname(os.path.abspath(sys.executable)) + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL": "C",
+            "LANG": "C",
+        }
+        if environment:
+            env.update({str(key): str(value) for key, value in environment.items()})
+        completed = self._run_bounded(command, b"", env, cwd=cwd)
+        stdout = completed.stdout or b""
+        stderr = completed.stderr or b""
+        evidence = _runner_evidence(
+            stdout=stdout,
+            stderr=stderr,
+            admission_stage="typed_cli_completed",
+            exit_code=completed.returncode,
+        )
+        try:
+            text = stdout.decode("utf-8").strip()
+            receipt = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RunnerExecutionError(
+                "self_hosted_mcd_typed_receipt_invalid",
+                evidence={**evidence, "admission_stage": "typed_receipt_decode"},
+            ) from exc
+        if not isinstance(receipt, Mapping) or receipt.get("schema") != "mcd-self-hosted-terminal-receipt-v2":
+            raise RunnerExecutionError(
+                "self_hosted_mcd_typed_receipt_schema_invalid",
+                evidence={**evidence, "admission_stage": "typed_receipt_schema"},
+            )
+        result = _bounded_result(dict(receipt))
+        status = str(receipt.get("status") or "")
+        if completed.returncode != 0 or status != "succeeded":
+            raise RunnerExecutionError(
+                str(receipt.get("error_code") or "self_hosted_mcd_typed_scenario_failed"),
+                evidence={**evidence, "admission_stage": "typed_receipt_result", "runner_result": result},
+                result=result if isinstance(result, Mapping) else None,
+            )
+        return {
+            "status": "succeeded",
+            "runner": result,
+            "runner_evidence": evidence,
+        }
+
     @staticmethod
     def _child_error_code(stdout: bytes) -> str | None:
         try:

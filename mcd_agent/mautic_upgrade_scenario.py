@@ -1,10 +1,10 @@
-"""MCD-owned typed Mautic upgrade scenario adapter.
+"""MCD-owned Mautic upgrade scenario adapter.
 
-The scenario is external data, while execution remains the existing MCD
-``mautic-upgrade`` operation.  This module only verifies the immutable
-scenario/patch bindings, materialises short-lived typed context files when
-needed, and calls the same ``run_upgrade_apply`` implementation used by the
-CLI.  It is intentionally limited to the 1.7 commercial capability.
+The standalone scenario is external executable data. MCD verifies and stages
+its immutable catalog closure, projects the observed instance facts into the
+published typed CLI contract, supervises one process, and forwards its bounded
+terminal receipt. Legacy JSON scenarios remain supported for compatibility;
+the standalone path does not duplicate their upgrade implementation.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import os
 import re
 import shutil
 import tempfile
+from urllib.parse import urljoin, urlsplit
+from urllib import request as url_request
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -25,6 +27,7 @@ from mcd_agent.inventory import InstanceInventory
 from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
 from mcd_agent.scenario_artifact_store import ScenarioArtifactStore
 from mcd_agent.scenario_sync import local_scenario
+from mcd_agent.mcc_transport import mcc_request
 
 
 SCENARIO_SCHEMA = "mcd-mautic-upgrade-scenario-v1"
@@ -39,6 +42,149 @@ _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 
 class MauticUpgradeScenarioError(ValueError):
     """Bounded, secret-free scenario admission failure."""
+
+
+def _standalone_ref(value: Any, code: str) -> tuple[str, str | None]:
+    """Normalize a standalone catalog reference and its exact local cache."""
+    if isinstance(value, Mapping):
+        reference = value.get("reference") or value.get("url") or value.get("path")
+        cache = value.get("cache_reference") or value.get("cache")
+    else:
+        reference = value
+        cache = None
+    reference = _text(reference, code, 4096)
+    if "\x00" in reference or (not Path(reference).is_absolute() and not reference.startswith("https://")):
+        raise MauticUpgradeScenarioError(code)
+    if cache is not None:
+        cache = _text(cache, code, 4096)
+        if not Path(cache).is_absolute() or Path(cache).is_symlink():
+            raise MauticUpgradeScenarioError(code)
+    return reference, cache
+
+
+def _read_standalone_ref(config: Any, reference: str, cache: str | None, *, label: str) -> tuple[bytes, str]:
+    """Read one local or MCC-origin catalog object, with an exact cache fallback."""
+    def read_one(value: str) -> tuple[bytes, str]:
+        if value.startswith("https://"):
+            configured = str(getattr(config, "mcc_url", "") or "").rstrip("/")
+            if not configured or (urlsplit(value).scheme, urlsplit(value).netloc) != (urlsplit(configured).scheme, urlsplit(configured).netloc):
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_origin_invalid")
+            req = mcc_request(value, headers={"Accept": "application/json,application/octet-stream", "Authorization": "Bearer " + str(getattr(config, "mcc_token", "") or "")})
+            try:
+                with url_request.urlopen(req, timeout=60) as response:
+                    return response.read(16 * 1024 * 1024 + 1), value
+            except Exception as exc:
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_fetch_failed") from exc
+        path = Path(value).expanduser()
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_missing")
+        try:
+            return path.read_bytes(), str(path)
+        except OSError as exc:
+            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_read_failed") from exc
+
+    try:
+        return read_one(reference)
+    except MauticUpgradeScenarioError:
+        if cache:
+            return read_one(cache)
+        raise
+
+
+def _standalone_catalog_values(pin: Mapping[str, Any], config: Any) -> tuple[str, str | None, str | None, str | None, str | None, str | None]:
+    catalog = pin.get("trusted_catalog") if isinstance(pin.get("trusted_catalog"), Mapping) else {}
+    def value(name: str) -> Any:
+        return pin.get(name) or catalog.get(name) or getattr(config, "standalone_" + name, None)
+    scenario_ref, scenario_cache = _standalone_ref(value("scenario_catalog"), "mautic_upgrade_scenario_catalog_reference_invalid")
+    patch_ref, patch_cache = _standalone_ref(value("patch_catalog"), "mautic_upgrade_patch_catalog_reference_invalid")
+    zip_value = value("zip_artifact_catalog")
+    if zip_value is None:
+        return scenario_ref, scenario_cache, patch_ref, patch_cache, None, None
+    zip_ref, zip_cache = _standalone_ref(zip_value, "mautic_upgrade_zip_catalog_reference_invalid")
+    return scenario_ref, scenario_cache, patch_ref, patch_cache, zip_ref, zip_cache
+
+
+def _materialize_standalone_catalog(
+    config: Any,
+    *,
+    pin: Mapping[str, Any],
+    install_type: str,
+) -> tuple[tempfile.TemporaryDirectory[str], Path, Path, Path, Path | None]:
+    """Materialize the verified standalone closure for one direct invocation."""
+    scenario_ref, scenario_cache, patch_ref, patch_cache, zip_ref, zip_cache = _standalone_catalog_values(pin, config)
+    manifest_raw, manifest_source = _read_standalone_ref(config, scenario_ref, scenario_cache, label="scenario catalog")
+    if len(manifest_raw) > 16 * 1024 * 1024:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_size_invalid")
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_invalid") from exc
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != "mcc-standalone-scenario-manifest-v1" or manifest.get("publication", {}).get("status") != "published":
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_invalid")
+    entrypoint = manifest.get("entrypoint")
+    files = manifest.get("files")
+    if not isinstance(entrypoint, Mapping) or not isinstance(files, list) or not files:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_closure_invalid")
+    stage = tempfile.TemporaryDirectory(prefix="mcd-standalone-scenario-")
+    root = Path(stage.name)
+    def source_for(relative: str) -> str:
+        return urljoin(manifest_source.rsplit("/", 1)[0] + "/", relative) if manifest_source.startswith("https://") else str((Path(manifest_source).parent / relative).resolve())
+    entrypoint_path: Path | None = None
+    materialized: dict[str, Path] = {}
+    try:
+        for item in files:
+            if not isinstance(item, Mapping):
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_file_invalid")
+            relative = str(item.get("path") or "")
+            path = Path(relative)
+            if not relative or path.is_absolute() or ".." in path.parts or len(relative) > 512:
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_file_invalid")
+            expected_sha = str(item.get("sha256") or "").lower()
+            expected_size = item.get("size")
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or type(expected_size) is not int or expected_size < 1 or expected_size > 16 * 1024 * 1024:
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_file_invalid")
+            raw, _ = _read_standalone_ref(config, source_for(relative), None, label="scenario catalog file")
+            if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_file_integrity_invalid")
+            destination = root / path
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            destination.write_bytes(raw)
+            os.chmod(destination, 0o700 if item.get("executable") is True else 0o600)
+            materialized[relative] = destination
+        entrypoint_rel = str(entrypoint.get("path") or "")
+        entrypoint_path = materialized.get(entrypoint_rel)
+        if entrypoint_path is None:
+            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_entrypoint_missing")
+        pin_path = Path(str(pin.get("artifact_path") or ""))
+        if pin_path.is_file() and not pin_path.is_symlink():
+            raw_pin = pin_path.read_bytes()
+            if raw_pin != entrypoint_path.read_bytes():
+                raise MauticUpgradeScenarioError("mautic_upgrade_scenario_entrypoint_binding_mismatch")
+        patch_expectation = manifest.get("patch_catalog")
+        patch_rel = str(patch_expectation.get("path") or "") if isinstance(patch_expectation, Mapping) else ""
+        patch_path = materialized.get(patch_rel)
+        if patch_path is None:
+            patch_raw, _ = _read_standalone_ref(config, patch_ref, patch_cache, label="patch catalog")
+            patch_path = root / "patch-catalog.json"
+            patch_path.write_bytes(patch_raw)
+            os.chmod(patch_path, 0o600)
+        zip_path = None
+        if install_type == "zip":
+            if zip_ref:
+                zip_raw, _ = _read_standalone_ref(config, zip_ref, zip_cache, label="ZIP artifact catalog")
+                zip_path = root / "zip-artifact-catalog.json"
+                zip_path.write_bytes(zip_raw)
+                os.chmod(zip_path, 0o600)
+            else:
+                candidates = [path for name, path in materialized.items() if name.endswith("zip-artifact-catalog.json")]
+                zip_path = candidates[0] if candidates else None
+        scenario_path = root / "scenario-catalog.json"
+        scenario_path.write_bytes(manifest_raw)
+        os.chmod(scenario_path, 0o600)
+        return stage, entrypoint_path, scenario_path, patch_path, zip_path
+    except Exception:
+        stage.cleanup()
+        raise
 
 
 def _text(value: Any, code: str, maximum: int = 512) -> str:
@@ -100,7 +246,7 @@ def _artifact_pin(value: Any, *, allow_local: bool = False) -> dict[str, Any]:
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_artifact_invalid")
     if type(pin["artifact_size_bytes"]) is not int or not 1 <= pin["artifact_size_bytes"] <= 16 * 1024 * 1024:
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_artifact_invalid")
-    if pin["artifact_media_type"] != "application/json":
+    if pin["artifact_media_type"] not in {"application/json", "application/x-sh", "application/x-elf"}:
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_artifact_media_type_invalid")
     revision = _identifier(pin["artifact_revision"], "mautic_upgrade_scenario_artifact_invalid")
     local_pin = pin["artifact_trust_mode"] == "local_file" and pin["artifact_transport"] == "local_file"
@@ -109,8 +255,11 @@ def _artifact_pin(value: Any, *, allow_local: bool = False) -> dict[str, Any]:
     if not local_pin and (pin["artifact_trust_mode"] != "mcc_catalog_sha256" or pin["artifact_transport"] != "mcc_authenticated_api"):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_artifact_transport_invalid")
     catalog = _mapping(pin["trusted_catalog"], "mautic_upgrade_scenario_catalog_invalid")
+    required_catalog = {"source", "transport", "status", "revision", "artifact_digest"}
+    optional_catalog = {"execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "target_version"}
     if (
-        set(catalog) != {"source", "transport", "status", "revision", "artifact_digest"}
+        not required_catalog.issubset(catalog)
+        or set(catalog) - required_catalog - optional_catalog
         or catalog["source"] != ("local" if local_pin else "mcc")
         or catalog["transport"] != ("local_file" if local_pin else "mcc_authenticated_api")
         or catalog["status"] != "active"
@@ -118,6 +267,11 @@ def _artifact_pin(value: Any, *, allow_local: bool = False) -> dict[str, Any]:
         or catalog["artifact_digest"] != digest
     ):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_invalid")
+    if catalog.get("execution_contract") is not None and catalog.get("execution_contract") != "standalone-cli-v1":
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_catalog_invalid")
+    for key in optional_catalog - {"execution_contract", "target_version"}:
+        if key in catalog:
+            _standalone_ref(catalog[key], "mautic_upgrade_scenario_catalog_reference_invalid")
     return {
         **pin,
         "artifact_digest": digest,
@@ -256,6 +410,136 @@ def _latest_upgrade_target(config: Any, source_version: str) -> str:
     return str(target)
 
 
+def _standalone_contract_enabled(pin: Mapping[str, Any], config: Any) -> bool:
+    catalog = pin.get("trusted_catalog") if isinstance(pin.get("trusted_catalog"), Mapping) else {}
+    return str(pin.get("execution_contract") or catalog.get("execution_contract") or getattr(config, "standalone_scenario_contract", "") or "") == "standalone-cli-v1"
+
+
+def _standalone_health_url(config: Any, install: Any) -> str:
+    value = str(getattr(install, "health_url", "") or getattr(config, "standalone_health_url", "") or "").strip()
+    if value:
+        return value
+    domain = str(getattr(install, "primary_domain", "") or "").strip()
+    if domain:
+        return "https://" + domain.rstrip("/") + "/s/login"
+    raise MauticUpgradeScenarioError("mautic_upgrade_scenario_health_url_unavailable")
+
+
+def _standalone_cli_argv(
+    *,
+    entrypoint: Path,
+    install: Any,
+    source_version: str,
+    target_version: str,
+    scenario_catalog: Path,
+    patch_catalog: Path,
+    run_as_user: str,
+    php_bin: str,
+    composer_bin: str,
+    health_url: str,
+    run_id: str,
+    zip_artifact_catalog: Path | None,
+) -> list[str]:
+    argv = [
+        str(entrypoint),
+        "--root", str(install.root),
+        "--source-version", source_version,
+        "--target-version", target_version,
+        "--scenario-catalog", str(scenario_catalog),
+        "--patch-catalog", str(patch_catalog),
+        "--run-as-user", run_as_user,
+        "--php-bin", php_bin,
+        "--health-url", health_url,
+        "--run-id", run_id,
+    ]
+    if composer_bin:
+        argv.extend(["--composer-bin", composer_bin])
+    if zip_artifact_catalog is not None:
+        argv.extend(["--zip-artifact-catalog", str(zip_artifact_catalog)])
+    return argv
+
+
+def _run_standalone_cli_scenario(
+    *,
+    config: Any,
+    install: Any,
+    instance_uid: str,
+    scenario_id: str,
+    scenario_revision: str,
+    pin: Mapping[str, Any],
+    source_version: str,
+    job: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Adapt MCD's observed instance facts to the standalone CLI contract."""
+    from mcd_agent.install_type import detect_install_type
+    from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, RunnerExecutionError, RunnerTimeoutError
+
+    install_type = detect_install_type(str(install.root))
+    target_version = ""
+    try:
+        target_version = _latest_upgrade_target(config, source_version)
+    except MauticUpgradeScenarioError:
+        catalog = pin.get("trusted_catalog") if isinstance(pin.get("trusted_catalog"), Mapping) else {}
+        target_version = str(pin.get("target_version") or catalog.get("target_version") or "")
+    if not target_version:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
+    php_bin = str(getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php")
+    run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
+    composer_bin = str(getattr(install, "composer_bin", "") or getattr(config, "composer_bin", "") or shutil.which("composer") or "")
+    run_id = str(job.get("job_id") or job.get("command_id") or "scenario")
+    health_url = _standalone_health_url(config, install)
+    stage, entrypoint, scenario_catalog, patch_catalog, zip_artifact_catalog = _materialize_standalone_catalog(config, pin=pin, install_type=install_type)
+    try:
+        argv = _standalone_cli_argv(
+            entrypoint=entrypoint,
+            install=install,
+            source_version=source_version,
+            target_version=target_version,
+            scenario_catalog=scenario_catalog,
+            patch_catalog=patch_catalog,
+            run_as_user=run_as_user,
+            php_bin=php_bin,
+            composer_bin=composer_bin if install_type == "composer" else "",
+            health_url=health_url,
+            run_id=run_id,
+            zip_artifact_catalog=zip_artifact_catalog if install_type == "zip" else None,
+        )
+        runner = ExternalProcessPolicy([], timeout_sec=int(getattr(config, "command_timeout_sec", 1800) or 1800))
+        try:
+            runner_result = runner.run_typed_cli(argv=argv, cwd=str(install.root))
+        except (RunnerExecutionError, RunnerTimeoutError) as exc:
+            failure: dict[str, Any] = {"status": "failed", "error_code": str(getattr(exc, "code", "mautic_upgrade_scenario_runner_failed"))}
+            if isinstance(getattr(exc, "result", None), Mapping):
+                failure["receipt"] = dict(exc.result)
+            if isinstance(getattr(exc, "evidence", None), Mapping):
+                failure["evidence"] = dict(exc.evidence)
+            return {
+                "status": "failed",
+                "reason": failure["error_code"],
+                "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
+                "runner": failure,
+            }
+        receipt = runner_result.get("runner") if isinstance(runner_result, Mapping) else {}
+        return {
+            "status": "succeeded",
+            "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
+            "instance_uid": instance_uid,
+            "application_root": str(install.root),
+            "runner": runner_result,
+            "standalone_receipt": receipt,
+            "patch": {
+                "status": "scenario_owned",
+                "selected": receipt.get("selected_patches", []) if isinstance(receipt, Mapping) else [],
+                "outcomes": receipt.get("patch_outcomes", []) if isinstance(receipt, Mapping) else [],
+            },
+            "cache_clear": receipt.get("cache_clear", {"status": "scenario_owned"}) if isinstance(receipt, Mapping) else {"status": "scenario_owned"},
+            "final_version": {"version": receipt.get("target_version"), "source": "standalone_receipt"} if isinstance(receipt, Mapping) else {},
+            "inventory_rescan": receipt.get("inventory_rescan", {"status": "not_applicable", "reason": "standalone_executor"}) if isinstance(receipt, Mapping) else {"status": "not_applicable", "reason": "standalone_executor"},
+        }
+    finally:
+        stage.cleanup()
+
+
 def _external_scenario_context(
     *,
     config: Any,
@@ -343,6 +627,17 @@ def _run_external_scenario(
     inventory_rescan: Callable[[], Any] | None,
 ) -> Mapping[str, Any]:
     """Run an MCC-delivered executable scenario through the shared MCD runner."""
+    if _standalone_contract_enabled(pin, config):
+        return _run_standalone_cli_scenario(
+            config=config,
+            install=install,
+            instance_uid=instance_uid,
+            scenario_id=scenario_id,
+            scenario_revision=scenario_revision,
+            pin=pin,
+            source_version=source_version,
+            job=job,
+        )
     # The executable scenario is authoritative for its own upgrade steps.  A
     # target is needed only to resolve the optional MCC patch plan; a missing
     # MCC connection/catalog must not prevent a verified local scenario from

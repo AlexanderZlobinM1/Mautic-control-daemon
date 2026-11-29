@@ -107,8 +107,12 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     for raw in raw_rows:
         if not isinstance(raw, Mapping):
             raise ScenarioSyncError("scenario_sync_scenario_invalid")
-        allowed = {"id", "version", "entrypoint", "package", "dependencies", "download_url"}
-        if set(raw) != allowed:
+        allowed = {
+            "id", "version", "entrypoint", "package", "dependencies", "download_url",
+            "execution_contract", "scenario_catalog", "scenario_cache",
+            "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache",
+        }
+        if not set(raw).issubset(allowed) or not {"id", "version", "entrypoint", "package", "dependencies", "download_url"}.issubset(raw):
             raise ScenarioSyncError("scenario_sync_scenario_fields_invalid")
         scenario_id = _safe_name(raw.get("id"), "scenario_sync_id_invalid")
         version = _safe_version(raw.get("version"))
@@ -140,14 +144,33 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment or parsed.username or parsed.password:
             raise ScenarioSyncError("scenario_sync_download_url_invalid")
-        rows.append({
+        row = {
             "id": scenario_id,
             "version": version,
             "entrypoint": entrypoint,
             "package": {"file": package_file, "sha256": package_sha, "size": size},
             "dependencies": normalized_dependencies,
             "download_url": url,
-        })
+        }
+        for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache"):
+            if key not in raw:
+                continue
+            value = raw[key]
+            if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                raise ScenarioSyncError("scenario_sync_reference_invalid")
+            if key == "execution_contract":
+                if value != "standalone-cli-v1":
+                    raise ScenarioSyncError("scenario_sync_execution_contract_invalid")
+                row[key] = value
+                continue
+            if key.endswith("_cache") and (not Path(value).is_absolute() or Path(value).is_symlink()):
+                raise ScenarioSyncError("scenario_sync_cache_reference_invalid")
+            if not key.endswith("_cache") and not (value.startswith("https://") or Path(value).is_absolute()):
+                raise ScenarioSyncError("scenario_sync_reference_invalid")
+            row[key] = value.strip()
+        if "execution_contract" in row and row["execution_contract"] != "standalone-cli-v1":
+            raise ScenarioSyncError("scenario_sync_execution_contract_invalid")
+        rows.append(row)
     return rows
 
 
@@ -167,6 +190,7 @@ def _manifest_projection(*, family: str, rows: list[dict[str, Any]]) -> dict[str
                     "size": row["package"]["size"],
                 },
                 "dependencies": row["dependencies"],
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache") if key in row},
             }
             for row in rows
         ],
@@ -272,6 +296,7 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
                     "revision": revision,
                     "artifact_digest": digest,
                 },
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache") if key in row},
             },
         }
     return None

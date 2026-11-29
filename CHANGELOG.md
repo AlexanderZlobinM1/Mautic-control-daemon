@@ -1,3 +1,10 @@
+## 1.7.56 - 2026-11-29
+
+- Adapt MCD 1.7 to the published standalone Mautic upgrade CLI contract.
+- Stage and verify the standalone scenario catalog closure, pass typed
+  arguments, and forward its bounded terminal receipt through the existing
+  UID-only upgrade command.
+
 ## 1.7.55 - 2026-11-28
 
 - Add explicit continuous-ring and nightly-window admission modes for maintenance cleanup.

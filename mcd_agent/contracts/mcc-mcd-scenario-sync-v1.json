@@ -26,7 +26,14 @@
       "entrypoint",
       "package",
       "dependencies",
-      "download_url"
+      "download_url",
+      "execution_contract",
+      "scenario_catalog",
+      "scenario_cache",
+      "patch_catalog",
+      "patch_cache",
+      "zip_artifact_catalog",
+      "zip_artifact_cache"
     ],
     "package_fields": ["file", "sha256", "size"],
     "download": "MCD accepts only the configured MCC HTTPS origin and the canonical scenario artifact route; it fetches only missing or corrupt required bytes.",
@@ -36,10 +43,23 @@
   },
   "execution": {
     "owner": "MCD",
-    "runner": "mcd-scenario-runner",
-    "context_schema": "mcd-scenario-executable-context-v1",
-    "source_of_parameters": "MCD observed instance UID/root/version/install type and host applicability facts; scenario policy and upgrade steps remain in the selected artifact.",
-    "post_steps": "The scenario owns its required cache clear and verification; MCD performs the existing patch resolver/staging and post-source-install patch operation when MCC is reachable, then inventory rescan."
+    "runner": "existing bounded MCD process supervisor",
+    "contract": "standalone-cli-v1",
+    "entrypoint": "MCC-published executable scenario entrypoint",
+    "argv": [
+      "--root",
+      "--source-version",
+      "--target-version",
+      "--scenario-catalog",
+      "--patch-catalog",
+      "--run-as-user",
+      "--php-bin",
+      "--health-url"
+    ],
+    "optional_argv": ["--scenario-cache", "--patch-cache", "--composer-bin", "--zip-artifact-catalog", "--zip-artifact-cache", "--run-id"],
+    "source_of_parameters": "MCD observed instance UID/root/source version/install type/runtime user/PHP and the MCC-published catalog references; the standalone artifact owns target selection, upgrade ordering, patch selection, cache clear and verification.",
+    "receipt": "One stdout JSON object with schema mcd-self-hosted-terminal-receipt-v2; exit 0 and status=succeeded are required.",
+    "post_steps": "MCD only bounds the process and forwards the validated terminal receipt; it does not duplicate scenario steps or invoke a second executor."
   },
   "offline": "If MCC is unavailable, MCD uses the last verified local runtime scenario. A missing or corrupt required object fails closed.",
   "receipt": {

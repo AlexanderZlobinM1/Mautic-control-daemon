@@ -454,6 +454,42 @@ def test_execute_uses_state_synced_external_scenario_runner(monkeypatch, tmp_pat
     assert context_args["target_version"] == ""
 
 
+def test_standalone_cli_projection_uses_only_typed_contract(tmp_path: Path):
+    from mcd_agent.mautic_upgrade_scenario import _standalone_cli_argv
+
+    entrypoint = tmp_path / "mautic-upgrade.sh"
+    scenario_catalog = tmp_path / "scenario.json"
+    patch_catalog = tmp_path / "patches.json"
+    install = SimpleNamespace(root="/var/www/mautic",)
+    argv = _standalone_cli_argv(
+        entrypoint=entrypoint,
+        install=install,
+        source_version="7.2.0",
+        target_version="7.2.3",
+        scenario_catalog=scenario_catalog,
+        patch_catalog=patch_catalog,
+        run_as_user="www-data",
+        php_bin="/usr/local/bin/php",
+        composer_bin="/usr/local/bin/composer",
+        health_url="https://mautic.example/s/login",
+        run_id="job-1",
+        zip_artifact_catalog=None,
+    )
+    assert argv == [
+        str(entrypoint),
+        "--root", "/var/www/mautic",
+        "--source-version", "7.2.0",
+        "--target-version", "7.2.3",
+        "--scenario-catalog", str(scenario_catalog),
+        "--patch-catalog", str(patch_catalog),
+        "--run-as-user", "www-data",
+        "--php-bin", "/usr/local/bin/php",
+        "--health-url", "https://mautic.example/s/login",
+        "--run-id", "job-1",
+        "--composer-bin", "/usr/local/bin/composer",
+    ]
+
+
 def test_external_scenario_delivers_patch_plan_to_scenario_at_canonical_root(monkeypatch, tmp_path: Path):
     from mcd_agent import commercial_detector, commercial_self_hosted
     from mcd_agent import mautic_upgrade_scenario as scenario

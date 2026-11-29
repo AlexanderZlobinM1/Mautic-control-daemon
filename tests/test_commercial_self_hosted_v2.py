@@ -25,6 +25,7 @@ from mcd_agent.commercial_portal import (
     CommercialPortalError,
 )
 from mcd_agent.commercial_self_hosted import (
+    ExternalProcessPolicy,
     RunnerExecutionError,
     SelfHostedPortalWorker,
     SelfHostedScenarioExecutor,
@@ -1304,3 +1305,19 @@ def test_v21_job_accepts_external_whole_bundle_without_stages():
     job["portal_signature"] = {"algorithm": "ed25519", "key_id": "portal-1", "value": _b64(portal.sign(canonical_json(unsigned)))}
     result = verify_self_hosted_mcd_job(job, {"portal-1": keys["portal-1"]}, expected_agent_id="agent-1", expected_installation_id="installation-1", expected_commercial_key_id="commercial-key-1", expected_host_fingerprint="sha256:" + "b" * 64)
     assert result["stage_selection"] is None
+
+
+def test_typed_cli_runner_accepts_standalone_terminal_receipt(tmp_path: Path):
+    artifact = tmp_path / "scenario.sh"
+    artifact.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '{\"schema\":\"mcd-self-hosted-terminal-receipt-v2\",\"status\":\"succeeded\",\"source_version\":\"7.2.0\",\"target_version\":\"7.2.3\",\"selected_patches\":[],\"patch_outcomes\":[],\"cache_clear\":{\"status\":\"succeeded\"},\"inventory_rescan\":{\"status\":\"not_applicable\",\"reason\":\"standalone_executor\"}}'\n",
+        encoding="utf-8",
+    )
+    artifact.chmod(0o700)
+    result = ExternalProcessPolicy([], timeout_sec=10).run_typed_cli(
+        argv=[str(artifact), "--root", str(tmp_path)],
+        cwd=str(tmp_path),
+    )
+    assert result["status"] == "succeeded"
+    assert result["runner"]["target_version"] == "7.2.3"

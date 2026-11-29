@@ -98,6 +98,36 @@ def test_state_sync_verifies_and_activates_then_reuses_exact_cache(tmp_path, mon
     assert second["status"] == "already_current"
 
 
+def test_state_sync_preserves_standalone_cli_catalog_references(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    package = b"#!/bin/sh\nexit 0\n"
+    payload = _payload(package)
+    payload["scenarios"][0].update({
+        "execution_contract": "standalone-cli-v1",
+        "scenario_catalog": "/opt/mcd/catalog/mautic-upgrade/manifest.json",
+        "patch_catalog": "/opt/mcd/catalog/mautic-upgrade/patch-catalog.json",
+    })
+    projection = scenario_sync._manifest_projection(family="debian", rows=scenario_sync._runtime_rows(payload))
+    payload["manifest_sha256"] = "sha256:" + hashlib.sha256(scenario_sync._canonical(projection)).hexdigest()
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, *_args):
+            return package
+
+    monkeypatch.setattr(scenario_sync.request, "urlopen", lambda *_args, **_kwargs: Response())
+    assert scenario_sync.apply_sync(config, payload)["status"] == "activated"
+    local = scenario_sync.local_scenario(config, "mautic-upgrade")
+    assert local["pin"]["execution_contract"] == "standalone-cli-v1"
+    assert local["pin"]["scenario_catalog"].endswith("manifest.json")
+    assert local["pin"]["patch_catalog"].endswith("patch-catalog.json")
+
+
 def test_synced_scenario_cache_does_not_break_next_config_load(tmp_path, monkeypatch):
     from mcd_agent import config as config_module
 
