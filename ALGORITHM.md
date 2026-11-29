@@ -94,8 +94,8 @@ plan и остаётся идемпотентным.
 ### Mautic 7 upgrade scenario
 
 Для MCD 1.7 кнопка Mautic upgrade вызывает стандартную capability
-`mautic_upgrade`, command `apply`, и передаёт только короткую команду с
-`instance_uid`. MCC не
+`mautic_upgrade`, command `apply`, и передаёт короткую команду с
+`instance_uid`; CLI/API также может передать один exact stable `target`. MCC не
 передаёт в командном payload сценарий, SHA, target, patch plan или CLI flags.
 UID разрешается по текущему зарегистрированному локальному inventory MCD.
 Ручная регистрация через `mcd-cli instances add` является таким же текущим
@@ -116,6 +116,15 @@ cache допускается только как реальный локальн
 manifest/size/SHA перед использованием. При штатном обновлении MCD этот каталог
 переносится в новый runtime до атомарного switch, поэтому последний проверенный
 сценарий сохраняется для offline-запуска после restart/update.
+
+Без `target` MCD сам разрешает latest опубликованный доступный релиз той же
+ветки, строго новее наблюдаемой версии, и всегда передаёт разрешённый target
+в standalone-сценарий. При явном `target` до materialize и запуска сценария
+MCD проверяет exact stable semver, публикацию/доступность в каталоге,
+совпадение ветки и строгое увеличение версии; равный или меньший target
+останавливает операцию до любой мутации. Receipt сохраняет
+`requested_target` и `resolved_target`. Legacy/manual route без `target`
+остаётся прежним; сценарий и MCC не получают второй executor.
 
 Если MCC недоступен, текущий проверенный сценарий из локального каталога
 считается последним и запускается. При доступном MCC MCD отдельно запрашивает

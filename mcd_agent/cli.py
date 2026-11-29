@@ -4126,13 +4126,16 @@ def main() -> int:
                 scenario_downloader = None
                 scenario_resolver = None
 
+            scenario_input = {"instance_uid": str(args.instance_uid)}
+            if args.target is not None:
+                scenario_input["target"] = str(args.target)
             result = execute_upgrade_scenario(
                 {
                     "job_id": "cli-mautic-upgrade-" + str(args.instance_uid),
                     "command_id": "apply",
                     "capability": {"capability_id": "mautic_upgrade"},
                     "command": {"command_id": "apply"},
-                    "input": {"instance_uid": str(args.instance_uid)},
+                    "input": scenario_input,
                 },
                 config=cfg,
                 scenario_downloader=scenario_downloader,

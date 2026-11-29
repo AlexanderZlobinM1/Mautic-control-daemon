@@ -1,3 +1,13 @@
+## 1.7.59 - 2026-11-29
+
+- Keep CLI and generic API UID-only upgrade dispatch aligned: an optional exact
+  stable target is passed to the selected standalone scenario.
+- Resolve an omitted target to the latest published available newer release on
+  the observed line, reject equal/lower or unavailable targets before staging,
+  and bind `requested_target`/`resolved_target` in the MCD receipt.
+- Leave the standalone scenario, MCC, legacy/manual route, and executor count
+  unchanged.
+
 ## 1.7.58 - 2026-11-29
 
 - Preserve the published standalone entrypoint executable bit while MCD

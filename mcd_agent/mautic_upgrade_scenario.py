@@ -433,6 +433,40 @@ def _latest_upgrade_target(config: Any, source_version: str) -> str:
     return str(target)
 
 
+def _standalone_requested_target(job: Mapping[str, Any]) -> str:
+    value = job.get("input")
+    if not isinstance(value, Mapping) or "target" not in value:
+        return ""
+    target = value.get("target")
+    if not isinstance(target, str):
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_invalid")
+    return target.strip()
+
+
+def _validate_standalone_target(
+    config: Any,
+    *,
+    source_version: str,
+    target_version: str,
+    requested: bool,
+) -> str:
+    """Validate the exact target before staging or executing the scenario."""
+    target = str(target_version or "").strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+", target) is None:
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_not_stable")
+    from mcd_agent.mautic_upgrade import _available_targets, _branch_key, _parse_semver
+
+    if _branch_key(source_version) != _branch_key(target):
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_line_mismatch")
+    if _parse_semver(target) <= _parse_semver(source_version):
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_not_forward")
+    if requested:
+        available = _available_targets(config)
+        if target not in available or not str(available.get(target) or "").strip():
+            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
+    return target
+
+
 def _standalone_contract_enabled(pin: Mapping[str, Any], config: Any) -> bool:
     catalog = pin.get("trusted_catalog") if isinstance(pin.get("trusted_catalog"), Mapping) else {}
     return str(pin.get("execution_contract") or catalog.get("execution_contract") or getattr(config, "standalone_scenario_contract", "") or "") == "standalone-cli-v1"
@@ -498,14 +532,31 @@ def _run_standalone_cli_scenario(
     from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, RunnerExecutionError, RunnerTimeoutError
 
     install_type = detect_install_type(str(install.root))
-    target_version = ""
+    requested_target = _standalone_requested_target(job)
     try:
-        target_version = _latest_upgrade_target(config, source_version)
-    except MauticUpgradeScenarioError:
-        catalog = pin.get("trusted_catalog") if isinstance(pin.get("trusted_catalog"), Mapping) else {}
-        target_version = str(pin.get("target_version") or catalog.get("target_version") or "")
-    if not target_version:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
+        if requested_target:
+            target_version = _validate_standalone_target(
+                config,
+                source_version=source_version,
+                target_version=requested_target,
+                requested=True,
+            )
+        else:
+            target_version = _latest_upgrade_target(config, source_version)
+            target_version = _validate_standalone_target(
+                config,
+                source_version=source_version,
+                target_version=target_version,
+                requested=False,
+            )
+    except MauticUpgradeScenarioError as exc:
+        return {
+            "status": "failed",
+            "reason": str(exc),
+            "requested_target": requested_target,
+            "resolved_target": requested_target if requested_target else "",
+            "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
+        }
     php_bin = str(getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php")
     run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
     composer_bin = str(getattr(install, "composer_bin", "") or getattr(config, "composer_bin", "") or shutil.which("composer") or "")
@@ -543,6 +594,8 @@ def _run_standalone_cli_scenario(
             return {
                 "status": "failed",
                 "reason": failure.get("reason") or failure["error_code"],
+                "requested_target": requested_target,
+                "resolved_target": target_version,
                 "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
                 "runner": failure,
             }
@@ -551,12 +604,16 @@ def _run_standalone_cli_scenario(
             return {
                 "status": "failed",
                 "reason": failure["error_code"],
+                "requested_target": requested_target,
+                "resolved_target": target_version,
                 "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
                 "runner": failure,
             }
         receipt = runner_result.get("runner") if isinstance(runner_result, Mapping) else {}
         return {
             "status": "succeeded",
+            "requested_target": requested_target,
+            "resolved_target": target_version,
             "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
             "instance_uid": instance_uid,
             "application_root": str(install.root),
@@ -673,6 +730,9 @@ def _run_external_scenario(
             source_version=source_version,
             job=job,
         )
+    input_value = job.get("input")
+    if isinstance(input_value, Mapping) and "target" in input_value:
+        return {"status": "failed", "reason": "mautic_upgrade_scenario_target_unsupported"}
     # The executable scenario is authoritative for its own upgrade steps.  A
     # target is needed only to resolve the optional MCC patch plan; a missing
     # MCC connection/catalog must not prevent a verified local scenario from
@@ -1073,8 +1133,14 @@ def execute(
 ) -> Mapping[str, Any]:
     value = _mapping(job.get("input"), "mautic_upgrade_scenario_input_invalid")
     required = {"instance_uid"}
-    if set(value) != required:
+    if set(value) not in (required, required | {"target"}):
         return {"status": "failed", "reason": "mautic_upgrade_scenario_input_invalid"}
+    if "target" in value and (
+        not isinstance(value["target"], str)
+        or not value["target"].strip()
+        or len(value["target"].strip()) > 64
+    ):
+        return {"status": "failed", "reason": "mautic_upgrade_scenario_target_invalid"}
     instance_uid = _identifier(value["instance_uid"], "mautic_upgrade_scenario_input_invalid")
     try:
         install = _install_for_uid(config, instance_uid)

@@ -154,11 +154,17 @@ def _execute_mautic_upgrade(
     value = job.get("input")
     if config is None:
         return {"status": "failed", "reason": "commercial_mautic_upgrade_config_unavailable"}
-    # The Portal/MCC command is deliberately only the standard Mautic upgrade
-    # command plus the stable instance UID.  Scenario resolution, artifact
-    # retrieval, patch staging and execution stay inside MCD.
-    if isinstance(value, Mapping) and set(value) == {"instance_uid"}:
+    # The standard command carries the stable instance UID and may carry one
+    # exact target override. Scenario resolution, artifact retrieval, patch
+    # staging and execution stay inside MCD.
+    if isinstance(value, Mapping) and set(value) in ({"instance_uid"}, {"instance_uid", "target"}):
         from mcd_agent.mautic_upgrade_scenario import execute
+        if "target" in value and (
+            not isinstance(value.get("target"), str)
+            or not str(value.get("target") or "").strip()
+            or re.fullmatch(r"\d+\.\d+\.\d+", str(value.get("target") or "").strip()) is None
+        ):
+            return {"status": "failed", "reason": "commercial_mautic_upgrade_target_invalid"}
         return execute(
             job,
             config=config,

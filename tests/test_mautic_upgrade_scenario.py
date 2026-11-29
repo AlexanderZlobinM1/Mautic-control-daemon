@@ -131,6 +131,25 @@ def test_standard_upgrade_command_routes_minimal_input_to_mcd_scenario_executor(
     assert calls[0][1]["config"] is config
 
 
+def test_standard_upgrade_command_routes_optional_target_to_mcd_scenario_executor(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+
+    calls = []
+    monkeypatch.setattr(
+        scenario,
+        "execute",
+        lambda job, **kwargs: calls.append((job, kwargs)) or {"status": "succeeded"},
+    )
+    job = {
+        "job_id": "upgrade-target-1",
+        "capability": {"capability_id": "mautic_upgrade"},
+        "command": {"command_id": "apply"},
+        "input": {"instance_uid": "instance-1", "target": "7.2.3"},
+    }
+    assert execute_generic_primitive(job, config=object()) == {"status": "succeeded"}
+    assert calls[0][0]["input"] == {"instance_uid": "instance-1", "target": "7.2.3"}
+
+
 def test_standard_upgrade_command_rejects_scenario_parameters_from_caller(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
 
@@ -229,6 +248,108 @@ def test_standalone_entrypoint_uses_manifest_executable_flag(monkeypatch):
     )
     try:
         assert entrypoint_path.stat().st_mode & 0o700 == 0o700
+    finally:
+        stage.cleanup()
+
+
+def test_standalone_target_selection_binds_omitted_and_explicit_targets(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: "7.2.3")
+    assert scenario._validate_standalone_target(
+        object(), source_version="7.2.2", target_version="7.2.3", requested=False
+    ) == "7.2.3"
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {
+        "7.2.3": "https://mcc.example.test/releases/7.2.3.zip",
+    })
+    assert scenario._validate_standalone_target(
+        object(), source_version="7.2.2", target_version="7.2.3", requested=True
+    ) == "7.2.3"
+
+
+def test_standalone_equal_or_lower_target_fails_before_materialize(monkeypatch):
+    from mcd_agent import mautic_upgrade_scenario as scenario
+
+    monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
+    monkeypatch.setattr(
+        scenario,
+        "_materialize_standalone_catalog",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")),
+    )
+    install = SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login")
+    result = scenario._run_standalone_cli_scenario(
+        config=SimpleNamespace(command_timeout_sec=60),
+        install=install,
+        instance_uid="instance-1",
+        scenario_id="mautic-upgrade",
+        scenario_revision="7.2.3",
+        pin={"artifact_digest": "sha256:" + "a" * 64},
+        source_version="7.2.2",
+        job={"input": {"instance_uid": "instance-1", "target": "7.2.2"}},
+    )
+    assert result == {
+        "status": "failed",
+        "reason": "mautic_upgrade_scenario_target_not_forward",
+        "requested_target": "7.2.2",
+        "resolved_target": "7.2.2",
+        "scenario": {"id": "mautic-upgrade", "revision": "7.2.3", "artifact_digest": "sha256:" + "a" * 64},
+    }
+
+
+def test_standalone_receipt_binds_requested_and_resolved_target(monkeypatch, tmp_path: Path):
+    from mcd_agent import commercial_self_hosted
+    from mcd_agent import mautic_upgrade_scenario as scenario
+    from mcd_agent import mautic_upgrade
+
+    stage = __import__("tempfile").TemporaryDirectory(prefix="mcd-target-test-")
+    entrypoint = Path(stage.name) / "scenario.sh"
+    scenario_catalog = Path(stage.name) / "scenario.json"
+    patch_catalog = Path(stage.name) / "patches.json"
+    entrypoint.write_text("#!/bin/sh\n", encoding="utf-8")
+    scenario_catalog.write_text("{}", encoding="utf-8")
+    patch_catalog.write_text("{}", encoding="utf-8")
+    captured = {}
+
+    class FakeRunner:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def run_typed_cli(self, **kwargs):
+            captured.update(kwargs)
+            return {"runner": {"status": "succeeded", "target_version": "7.2.3"}}
+
+    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {
+        "7.2.3": "https://mcc.example.test/releases/7.2.3.zip",
+    })
+    monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
+    monkeypatch.setattr(commercial_self_hosted, "ExternalProcessPolicy", FakeRunner)
+    monkeypatch.setattr(
+        scenario,
+        "_materialize_standalone_catalog",
+        lambda _config, **_kwargs: (stage, entrypoint, scenario_catalog, patch_catalog, None),
+    )
+    result = scenario._run_standalone_cli_scenario(
+        config=SimpleNamespace(command_timeout_sec=60),
+        install=SimpleNamespace(
+            root=str(tmp_path / "mautic"),
+            health_url="https://mautic.example/s/login",
+            runtime_php_bin="/usr/bin/php",
+            runtime_user="www-data",
+        ),
+        instance_uid="instance-1",
+        scenario_id="mautic-upgrade",
+        scenario_revision="7.2.3",
+        pin={"artifact_digest": "sha256:" + "a" * 64},
+        source_version="7.2.2",
+        job={"input": {"instance_uid": "instance-1", "target": "7.2.3"}, "job_id": "job-1"},
+    )
+    try:
+        assert result["status"] == "succeeded"
+        assert result["requested_target"] == "7.2.3"
+        assert result["resolved_target"] == "7.2.3"
+        assert "--target-version" in captured["argv"]
+        assert captured["argv"][captured["argv"].index("--target-version") + 1] == "7.2.3"
     finally:
         stage.cleanup()
 
