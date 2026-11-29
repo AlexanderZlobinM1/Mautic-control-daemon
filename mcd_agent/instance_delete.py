@@ -794,7 +794,13 @@ def delete_instance_artifacts(
     try:
         from mcd_agent.inventory import InstanceInventory
 
-        count = InstanceInventory(cfg.state_db_path).rescan(cfg)
+        inventory = InstanceInventory(cfg.state_db_path)
+        try:
+            count = inventory.rescan(cfg)
+        finally:
+            close = getattr(inventory, "close", None)
+            if callable(close):
+                close()
         result["instances"] = count
         print(f"Rescan complete: {count} instances")
     except Exception as exc:

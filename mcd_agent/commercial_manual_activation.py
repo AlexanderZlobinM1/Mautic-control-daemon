@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 from mcd_agent import __version__
 from mcd_agent.commercial_portal import CommercialState, PortalClient, _host_fingerprint, canonical_json
+from mcd_agent.state_db import connect_state_db
 
 
 MANUAL_KEY_SCHEMA = "mcd-manual-commercial-key-v1"
@@ -49,7 +50,7 @@ def _require_https(value: str) -> str:
 
 
 def _atomic_put(state: CommercialState, values: Mapping[str, Any]) -> None:
-    with sqlite3.connect(state.path, timeout=30) as db:
+    with connect_state_db(state.path, timeout=30) as db:
         db.execute("BEGIN IMMEDIATE")
         for key, value in values.items():
             db.execute(

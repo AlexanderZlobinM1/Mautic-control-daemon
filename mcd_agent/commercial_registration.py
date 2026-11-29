@@ -28,6 +28,7 @@ from mcd_agent.commercial_portal import (
     _public_commercial_key_metadata,
     canonical_json,
 )
+from mcd_agent.state_db import connect_state_db
 
 
 SCHEMA = "mcd-portal-activation-material-v1"
@@ -123,7 +124,7 @@ def _installation_ids(source: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _atomic_put(state: CommercialState, values: Mapping[str, Any]) -> None:
-    with sqlite3.connect(state.path, timeout=30) as db:
+    with connect_state_db(state.path, timeout=30) as db:
         db.execute("BEGIN IMMEDIATE")
         for key, value in values.items():
             db.execute(
@@ -236,7 +237,7 @@ def _import_dns_enrollment(state: CommercialState, source: Mapping[str, Any]) ->
             raise _error("portal_registration_managed_binding_invalid")
         try:
             db_path = Path(state.path)
-            with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+            with connect_state_db(db_path.as_uri() + "?mode=ro", uri=True, read_only=True) as db:
                 registered = {uid: (root, primary, domains) for uid, root, primary, domains in db.execute("SELECT instance_uid, root, primary_domain, domains_json FROM instances")}
         except (sqlite3.Error, ValueError):
             raise _error("portal_registration_managed_inventory_required") from None

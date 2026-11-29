@@ -584,7 +584,12 @@ def move_zip_to_composer(
     from mcd_agent.inventory import InstanceInventory
 
     inv = InstanceInventory(cfg.state_db_path)
-    count = inv.rescan(cfg)
+    try:
+        count = inv.rescan(cfg)
+    finally:
+        close = getattr(inv, "close", None)
+        if callable(close):
+            close()
     print(f"Rescan complete: {count} instances")
     return {
         "status": "ok",

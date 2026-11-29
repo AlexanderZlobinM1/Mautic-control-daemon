@@ -683,22 +683,27 @@ def _mcc_host_name(cfg) -> str:
 
 def _select_root_for_ops(cfg, root: str | None, *, allow_missing_absolute: bool = False) -> str:
     inv = InstanceInventory(cfg.state_db_path)
-    ensure_seeded(inv, cfg)
-    installs = inv.list_instances()
-    if root:
-        host_name = _mcc_host_name(cfg)
-        for inst in installs:
-            if inst.root == root or instance_uid_matches(root, inst.instance_uid, host_name):
-                return inst.root
-        if allow_missing_absolute and Path(root).is_absolute():
-            return root
-        raise RuntimeError(f"Mautic install not found for root: {root}")
-    if not installs:
-        raise RuntimeError("No Mautic install found")
-    if len(installs) > 1:
-        roots = ", ".join(x.root for x in installs)
-        raise RuntimeError(f"Multiple installs found, pass --root: {roots}")
-    return installs[0].root
+    try:
+        ensure_seeded(inv, cfg)
+        installs = inv.list_instances()
+        if root:
+            host_name = _mcc_host_name(cfg)
+            for inst in installs:
+                if inst.root == root or instance_uid_matches(root, inst.instance_uid, host_name):
+                    return inst.root
+            if allow_missing_absolute and Path(root).is_absolute():
+                return root
+            raise RuntimeError(f"Mautic install not found for root: {root}")
+        if not installs:
+            raise RuntimeError("No Mautic install found")
+        if len(installs) > 1:
+            roots = ", ".join(x.root for x in installs)
+            raise RuntimeError(f"Multiple installs found, pass --root: {roots}")
+        return installs[0].root
+    finally:
+        close = getattr(inv, "close", None)
+        if callable(close):
+            close()
 
 
 def _resolve_registered_command_runtime(cfg, instance_uid: str) -> tuple[str, str, str]:
@@ -722,28 +727,33 @@ def _resolve_registered_command_runtime(cfg, instance_uid: str) -> tuple[str, st
 
 def _select_instance_for_ops(cfg, root: str | None):
     inv = InstanceInventory(cfg.state_db_path)
-    ensure_seeded(inv, cfg)
-    installs = inv.list_instances()
-    target = str(root or "").strip()
-    if target:
-        host_name = _mcc_host_name(cfg)
-        for inst in installs:
-            domains = [str(x).strip().lower() for x in (getattr(inst, "domains", []) or [])]
-            if (
-                inst.root == target
-                or instance_uid_matches(target, inst.instance_uid, host_name)
-                or inst.name == target
-                or str(inst.primary_domain or "").strip().lower() == target.lower()
-                or target.lower() in domains
-            ):
-                return inst
-        raise RuntimeError(f"Mautic install not found for root: {target}")
-    if not installs:
-        raise RuntimeError("No Mautic install found")
-    if len(installs) > 1:
-        roots = ", ".join(x.root for x in installs)
-        raise RuntimeError(f"Multiple installs found, pass --root: {roots}")
-    return installs[0]
+    try:
+        ensure_seeded(inv, cfg)
+        installs = inv.list_instances()
+        target = str(root or "").strip()
+        if target:
+            host_name = _mcc_host_name(cfg)
+            for inst in installs:
+                domains = [str(x).strip().lower() for x in (getattr(inst, "domains", []) or [])]
+                if (
+                    inst.root == target
+                    or instance_uid_matches(target, inst.instance_uid, host_name)
+                    or inst.name == target
+                    or str(inst.primary_domain or "").strip().lower() == target.lower()
+                    or target.lower() in domains
+                ):
+                    return inst
+            raise RuntimeError(f"Mautic install not found for root: {target}")
+        if not installs:
+            raise RuntimeError("No Mautic install found")
+        if len(installs) > 1:
+            roots = ", ".join(x.root for x in installs)
+            raise RuntimeError(f"Multiple installs found, pass --root: {roots}")
+        return installs[0]
+    finally:
+        close = getattr(inv, "close", None)
+        if callable(close):
+            close()
 
 
 def _plugin_operation_cli(cfg, args) -> int:
@@ -1600,12 +1610,18 @@ def _tracked_running_tasks(cfg) -> list[dict[str, object]]:
 
 
 def _managed_instance_roots(cfg) -> list[str]:
+    inventory = None
     try:
         inventory = InstanceInventory(cfg.state_db_path)
         ensure_seeded(inventory, cfg)
         return [str(getattr(inst, "root", "") or "").strip() for inst in inventory.list_instances() if str(getattr(inst, "root", "") or "").strip()]
     except Exception:
         return []
+    finally:
+        if inventory is not None:
+            close = getattr(inventory, "close", None)
+            if callable(close):
+                close()
 
 
 def _external_running_tasks(cfg, tracked: list[dict[str, object]] | None = None) -> list[dict[str, object]]:

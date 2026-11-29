@@ -8961,3 +8961,10 @@
   requested outside the ready-image install path.
 - Add regressions proving the image install flow does not invoke Composer,
   platform checks, mail preflight, or `cache:clear`.
+## 1.7.62 - 2026-11-29
+
+- Centralized all MCD durable-state SQLite connections on one WAL policy with a
+  15-second connection timeout, 5-second busy timeout, 1000-page automatic
+  checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
+  rescans retry only transient lock errors with bounded backoff and close their
+  handles explicitly; no WAL deletion or destructive checkpoint is used.

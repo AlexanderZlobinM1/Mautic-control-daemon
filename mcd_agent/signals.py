@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from mcd_agent.config import AgentConfig
+from mcd_agent.state_db import connect_state_db
 
 
 _SCHEDULER_MONITOR_PLAN_PREFIX = "scheduler_monitor_plan:"
@@ -200,8 +201,7 @@ def _shadow_running_tasks(
     if not path.exists():
         return _empty_scheduler_shadow()
     try:
-        conn = sqlite3.connect(str(path), timeout=2)
-        conn.row_factory = sqlite3.Row
+        conn = connect_state_db(str(path), timeout=2, row_factory=sqlite3.Row)
         rows = conn.execute(
             """
             SELECT id, root, task_key, task_type, entity_id, pid, command_str, started_at

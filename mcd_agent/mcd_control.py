@@ -3,6 +3,8 @@ import hashlib, json, re, sqlite3, time
 from pathlib import Path
 from typing import Any, Mapping
 
+from mcd_agent.state_db import connect_state_db
+
 SCHEMA = "mcd-control-v1"
 COMMAND = "docker_runtime_preflight_v1"
 
@@ -16,12 +18,12 @@ class ControlStore:
     def __init__(self, path: str):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with connect_state_db(self.path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS mcd_control_jobs (job_id TEXT PRIMARY KEY, request_json TEXT NOT NULL, receipt_json TEXT NOT NULL, updated_at REAL NOT NULL)")
             db.commit()
 
     def receipts(self, *, include_conflict_acknowledged: bool = False) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.path) as db:
+        with connect_state_db(self.path) as db:
             rows = db.execute("SELECT receipt_json FROM mcd_control_jobs ORDER BY updated_at DESC LIMIT 100").fetchall()
         values = [json.loads(row[0]) for row in rows]
         if include_conflict_acknowledged:
@@ -30,7 +32,7 @@ class ControlStore:
 
     def acknowledge_terminal_conflict(self, job_id: str, *, reason: str, remote_response: str) -> bool:
         """Retire one locally stale terminal receipt without deleting its audit."""
-        with sqlite3.connect(self.path) as db:
+        with connect_state_db(self.path) as db:
             row = db.execute("SELECT receipt_json FROM mcd_control_jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 return False
@@ -75,7 +77,7 @@ class ControlStore:
             job_id = str(command.get("job_id") or "")
             if not job_id:
                 raise ValueError("mcd_control_job_id_missing")
-            with sqlite3.connect(self.path) as db:
+            with connect_state_db(self.path) as db:
                 row = db.execute("SELECT receipt_json FROM mcd_control_jobs WHERE job_id=?", (job_id,)).fetchone()
                 if row:
                     out.append(json.loads(row[0])); continue
@@ -86,7 +88,7 @@ class ControlStore:
         return out
 
     def execute_pending(self, *, runner: Any) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.path) as db:
+        with connect_state_db(self.path) as db:
             rows = db.execute("SELECT job_id,request_json,receipt_json FROM mcd_control_jobs").fetchall()
         out = []
         for job_id, request_json, receipt_json in rows:
@@ -97,7 +99,7 @@ class ControlStore:
             if receipt.get("status") in {"succeeded", "failed", "conflict_acknowledged"}:
                 continue
             request = json.loads(request_json)
-            with sqlite3.connect(self.path) as db:
+            with connect_state_db(self.path) as db:
                 db.execute("UPDATE mcd_control_jobs SET receipt_json=?,updated_at=? WHERE job_id=?", (json.dumps({"job_id": job_id, "status": "running", "idempotency_key": job_id}, sort_keys=True), time.time(), job_id)); db.commit()
             try:
                 result = dict(runner(request))
@@ -111,7 +113,7 @@ class ControlStore:
                 argv = getattr(exc, "argv", None)
                 if isinstance(argv, list):
                     terminal["argv"] = list(argv)
-            with sqlite3.connect(self.path) as db:
+            with connect_state_db(self.path) as db:
                 db.execute("UPDATE mcd_control_jobs SET receipt_json=?,updated_at=? WHERE job_id=?", (json.dumps(terminal, sort_keys=True), time.time(), job_id)); db.commit()
             out.append(terminal)
         return out

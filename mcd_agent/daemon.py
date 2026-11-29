@@ -78,6 +78,7 @@ from mcd_agent.db_watchdog import collect_db_watchdog_snapshot, effective_db_wat
 from mcd_agent.email_counters import repair_campaign_email_counters
 from mcd_agent.executor import render_mautic_command
 from mcd_agent.native_comparator import shared_root_fence_path
+from mcd_agent.state_db import connect_state_db, passive_checkpoint
 from mcd_agent.empty_leads_cleanup import CleanupBusy, delete_empty_leads_safely
 from mcd_agent.cleanup_schedule import in_hhmm_window as _in_hhmm_window
 from mcd_agent.security_blocklist import _security_poll_interval, sync_security_blocklist_once
@@ -508,7 +509,13 @@ def _default_commercial_worker_factory(config: AgentConfig) -> Callable[[threadi
                     allow_recover_from_mcc=False,
                 )
                 runtime = local_runtime_overrides(local_cfg)
-                instances = InstanceInventory(config.state_db_path).list_instances()
+                local_inventory = InstanceInventory(config.state_db_path)
+                try:
+                    instances = local_inventory.list_instances()
+                finally:
+                    close = getattr(local_inventory, "close", None)
+                    if callable(close):
+                        close()
                 desired_state = runtime_store.get_runtime_sync("mcc_runtime_desired_state")
                 host_revision = int(desired_state.get("revision") or 0) if isinstance(desired_state, Mapping) else 0
                 sync_state = runtime_store.get_runtime_sync(_RUNTIME_SYNC_V3_KEY)
@@ -659,7 +666,7 @@ def _default_commercial_worker_factory(config: AgentConfig) -> Callable[[threadi
                 try:
                     count = local_inventory.rescan(local_cfg, preserve_manual=True)
                 finally:
-                    local_inventory.conn.close()
+                    local_inventory.close()
                 snapshot = inventory_snapshot(installation_id, loaded_config=local_cfg)
                 _prepared, record = state.prepare_inventory_snapshot(
                     installation_id=installation_id,
@@ -12800,16 +12807,7 @@ class TaskStore:
         self.cfg = cfg
         self._db_lock = threading.RLock()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        try:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-        except Exception:
-            pass
-        try:
-            self.conn.execute("PRAGMA busy_timeout=5000")
-        except Exception:
-            pass
+        self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
         self._init_sqlite_schema()
         self._node_id = _state_node_id(cfg)
         aliases = {str(self._node_id or "").strip()}
@@ -12846,6 +12844,10 @@ class TaskStore:
         except Exception:
             pass
         self._mysql_conn = None
+        try:
+            passive_checkpoint(self.conn)
+        except Exception:
+            pass
         try:
             self.conn.close()
         except Exception:

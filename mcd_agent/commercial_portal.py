@@ -24,6 +24,7 @@ from urllib.error import HTTPError, URLError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from mcd_agent import __version__
 from mcd_agent.portal_identity import channel_binding, identity_coordinate, dns_identity
+from mcd_agent.state_db import connect_state_db
 
 CONTRACT = "com.sales-snap.portal-commercial/1.0"
 CONTRACT_VERSION = "1.0"
@@ -890,8 +891,13 @@ class CommercialState:
 
     def _connect(self, **kwargs: Any) -> sqlite3.Connection:
         if self.read_only:
-            return sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, **kwargs)
-        return sqlite3.connect(self.path, **kwargs)
+            return connect_state_db(
+                Path(self.path).resolve().as_uri() + "?mode=ro",
+                uri=True,
+                read_only=True,
+                **kwargs,
+            )
+        return connect_state_db(self.path, **kwargs)
 
     def get(self, key: str) -> Any:
         with self._connect() as db:

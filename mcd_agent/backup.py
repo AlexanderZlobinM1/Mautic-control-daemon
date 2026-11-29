@@ -31,6 +31,7 @@ from mcd_agent.inventory import InstanceInventory, ensure_seeded
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.secret_store import SecretStore
 from mcd_agent.upgrade_os_external import run_upgrade_os_operation
+from mcd_agent.state_db import connect_state_db, passive_checkpoint
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1138,11 +1139,16 @@ def _ensure_xtrabackup_space(
 
 def _list_instances(cfg: AgentConfig, *, force_rescan: bool = False) -> list[MauticInstall]:
     inv = InstanceInventory(cfg.state_db_path)
-    if force_rescan:
-        inv.rescan(cfg)
-    else:
-        ensure_seeded(inv, cfg)
-    return inv.list_instances()
+    try:
+        if force_rescan:
+            inv.rescan(cfg)
+        else:
+            ensure_seeded(inv, cfg)
+        return inv.list_instances()
+    finally:
+        close = getattr(inv, "close", None)
+        if callable(close):
+            close()
 
 
 def _host_name(cfg: AgentConfig) -> str:
@@ -1198,8 +1204,7 @@ def _state_path(cfg: AgentConfig) -> Path:
 
 def _profile_store_conn(cfg: AgentConfig) -> sqlite3.Connection:
     Path(cfg.state_db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(cfg.state_db_path, check_same_thread=False)
-    con.row_factory = sqlite3.Row
+    con = connect_state_db(cfg.state_db_path, check_same_thread=False, row_factory=sqlite3.Row)
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS backup_profile (
@@ -1210,6 +1215,7 @@ def _profile_store_conn(cfg: AgentConfig) -> sqlite3.Connection:
         """
     )
     con.commit()
+    passive_checkpoint(con)
     return con
 
 

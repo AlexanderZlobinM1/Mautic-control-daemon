@@ -33,6 +33,7 @@ from mcd_agent.scenario_launcher import (
     encode_request_frame,
 )
 from mcd_agent.scenario_artifact_store import ScenarioArtifactStore, ScenarioArtifactStoreError
+from mcd_agent.state_db import connect_state_db
 from mcd_agent.commercial_portal import (
     PORTAL_MCD_ADOPT_CONTRACT_VERSION,
     SELF_HOSTED_MCD_JOB_SCHEMA,
@@ -884,11 +885,11 @@ class ScenarioExecutor:
         self.runner = runner
         self.facts_reader = facts_reader or read_normalized_local_facts
         self.artifact_store = artifact_store or ScenarioArtifactStore(Path(self.state.path).resolve().parent / "scenario-artifacts")
-        with sqlite3.connect(self.state.path) as db:
+        with connect_state_db(self.state.path) as db:
             db.execute(f"CREATE TABLE IF NOT EXISTS {_RUNS_TABLE} (job_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
 
     def _load(self, job_id: str) -> dict[str, Any] | None:
-        with sqlite3.connect(self.state.path) as db:
+        with connect_state_db(self.state.path) as db:
             row = db.execute(f"SELECT payload FROM {_RUNS_TABLE} WHERE job_id=?", (job_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
@@ -901,7 +902,7 @@ class ScenarioExecutor:
         return dict(terminal) if isinstance(terminal, Mapping) else None
 
     def _save(self, job_id: str, payload: Mapping[str, Any]) -> None:
-        with sqlite3.connect(self.state.path) as db:
+        with connect_state_db(self.state.path) as db:
             db.execute(f"INSERT INTO {_RUNS_TABLE}(job_id,payload) VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET payload=excluded.payload", (job_id, json.dumps(payload, sort_keys=True)))
 
     def _local_facts(self, expected: Mapping[str, Any], context: Mapping[str, Any]) -> dict[str, Any]:

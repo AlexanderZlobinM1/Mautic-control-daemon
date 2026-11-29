@@ -5,6 +5,7 @@ import re
 import sqlite3
 import time
 import hashlib
+import threading
 from pathlib import Path
 
 from mcd_agent.config import AgentConfig
@@ -12,6 +13,7 @@ from mcd_agent.discovery import discover_mautic
 from mcd_agent.instance_uid import build_domain_uid
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.secret_store import SecretStore
+from mcd_agent.state_db import connect_state_db, passive_checkpoint, with_lock_retry
 
 
 _ENC_PREFIX = "enc:v1:"
@@ -21,11 +23,36 @@ class InstanceInventory:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        self._db_lock = threading.RLock()
+        self.conn = connect_state_db(db_path, check_same_thread=False, row_factory=sqlite3.Row)
         key_path = str(Path(db_path).parent / "inventory-secrets.key")
         self._secrets = SecretStore(key_path=key_path)
         self._init_schema()
+
+    def close(self) -> None:
+        """Close the inventory handle and make a best-effort passive checkpoint."""
+
+        with self._db_lock:
+            try:
+                passive_checkpoint(self.conn)
+            except (sqlite3.Error, ValueError):
+                pass
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __enter__(self) -> "InstanceInventory":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # pragma: no cover - interpreter shutdown path
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _encrypt_password(self, plain: str | None) -> str | None:
         if plain is None:
@@ -405,20 +432,25 @@ class InstanceInventory:
                 continue
             installs.append(inst)
             seen_roots.add(str(inst.root))
-        with self.conn:
-            self.conn.execute(
-                "DELETE FROM instances WHERE source IN ('autodiscovery','manual','runtime-descriptor')"
-            )
-            for inst in installs:
-                self._upsert_install(inst, source=inst.source or "autodiscovery")
-                if tokens.get(inst.root):
-                    self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
-            for inst in preserved_manual:
-                if str(inst.root) in seen_roots:
-                    continue
-                self._upsert_install(inst, source="manual")
-                if tokens.get(inst.root):
-                    self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
+        def persist() -> None:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM instances WHERE source IN ('autodiscovery','manual','runtime-descriptor')"
+                )
+                for inst in installs:
+                    self._upsert_install(inst, source=inst.source or "autodiscovery")
+                    if tokens.get(inst.root):
+                        self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
+                for inst in preserved_manual:
+                    if str(inst.root) in seen_roots:
+                        continue
+                    self._upsert_install(inst, source="manual")
+                    if tokens.get(inst.root):
+                        self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
+
+        with self._db_lock:
+            with_lock_retry(persist, rollback=self.conn.rollback)
+            passive_checkpoint(self.conn)
         return len(installs)
 
     def add_or_update_manual(self, *, registration_receipt: bool = False, registering_operation_id: str | None = None, **kwargs):
