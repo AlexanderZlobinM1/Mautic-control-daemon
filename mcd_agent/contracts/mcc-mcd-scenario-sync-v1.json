@@ -59,7 +59,7 @@
     ],
     "optional_argv": ["--scenario-cache", "--patch-cache", "--composer-bin", "--zip-artifact-catalog", "--zip-artifact-cache", "--run-id"],
     "source_of_parameters": "MCD observed instance UID/root/source version/install type/runtime user/PHP and the MCC-published catalog references; the standalone artifact owns target selection, upgrade ordering, patch selection, cache clear and verification.",
-    "cross_line_selector": "When no newer same-line target exists, MCD may select only the first newer published target whose active standalone scenario pin carries upgrade_transition.matrix compatibility and a source/target-bound successful preflight. Missing or blocked scenario, matrix, asset or preflight fails before materialization or runner start.",
+    "target_selector": "MCD evaluates only the MCC-synchronized upgrade_transition.eligible_targets order. Every eligible record must bind the observed source and target versions to a published standalone scenario, published compatible matrix edge, published asset and successful preflight. If no record is eligible, or an explicit target is absent, MCD returns status=no_update_available without materialization or runner start; equal/lower explicit targets return reason=downgrade_forbidden. MCD contains no release-line policy or fallback resolver.",
     "receipt": "One stdout JSON object with schema mcd-self-hosted-terminal-receipt-v2; exit 0 and status=succeeded are required.",
     "post_steps": "MCD only bounds the process and forwards the validated terminal receipt; it does not duplicate scenario steps or invoke a second executor."
   },

@@ -1,3 +1,12 @@
+## 1.7.61 - 2026-11-29
+
+- Select upgrade targets only from MCC-synchronized eligible published
+  scenario records with bound matrix, asset and preflight evidence; remove
+  MCD release-line and fallback knowledge.
+- Return a successful non-mutating `no_update_available` receipt when no
+  eligible publication exists, including explicit targets absent from the
+  synchronized data; equal/lower targets report `downgrade_forbidden`.
+
 ## 1.7.60 - 2026-11-29
 
 - When no newer same-line release exists, select the next published compatible

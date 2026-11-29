@@ -44,6 +44,16 @@ class MauticUpgradeScenarioError(ValueError):
     """Bounded, secret-free scenario admission failure."""
 
 
+class MauticUpgradeScenarioNoUpdate(MauticUpgradeScenarioError):
+    """A successful non-mutating result when MCC has no eligible target."""
+
+    def __init__(self, reason: str, *, current_version: str, requested_target: str):
+        super().__init__(reason)
+        self.reason = reason
+        self.current_version = current_version
+        self.requested_target = requested_target
+
+
 def _bounded_exception_diagnostic(error: BaseException, *, failed_stage: str) -> dict[str, str]:
     """Expose only a stable, non-secret diagnostic at the scenario boundary."""
     code = getattr(error, "code", None)
@@ -432,15 +442,6 @@ def _resolve_scenario(
     return scenario_id, scenario_revision, pin, source_version
 
 
-def _latest_upgrade_target(config: Any, source_version: str) -> str:
-    from mcd_agent.mautic_upgrade import _latest_same_branch
-
-    target = _latest_same_branch(config, source_version)
-    if not target:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
-    return str(target)
-
-
 def _standalone_requested_target(job: Mapping[str, Any]) -> str:
     value = job.get("input")
     if not isinstance(value, Mapping) or "target" not in value:
@@ -457,22 +458,14 @@ def _validate_standalone_target(
     source_version: str,
     target_version: str,
     requested: bool,
-    allow_cross_line: bool = False,
 ) -> str:
-    """Validate the exact target before staging or executing the scenario."""
+    """Validate only a stable target that moves forward from the observed version."""
     target = str(target_version or "").strip()
     if re.fullmatch(r"\d+\.\d+\.\d+", target) is None:
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_not_stable")
-    from mcd_agent.mautic_upgrade import _available_targets, _branch_key, _parse_semver
-
-    if not allow_cross_line and _branch_key(source_version) != _branch_key(target):
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_line_mismatch")
+    from mcd_agent.mautic_upgrade import _parse_semver
     if _parse_semver(target) <= _parse_semver(source_version):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_not_forward")
-    if requested:
-        available = _available_targets(config)
-        if target not in available or not str(available.get(target) or "").strip():
-            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
     return target
 
 
@@ -494,107 +487,37 @@ def _transition_status(value: Any, *, accepted: set[str], code: str) -> None:
         raise MauticUpgradeScenarioError(code)
 
 
-def _transition_target_entry(matrix: Mapping[str, Any], target: str) -> Mapping[str, Any] | None:
-    entries = matrix.get("targets")
-    if entries is None:
-        entries = matrix.get("edges")
-    if entries is None:
-        entries = matrix.get("compatible_targets")
-    if isinstance(entries, Mapping):
-        value = entries.get(target)
-        if isinstance(value, Mapping):
-            return value
-        if value in {True, "compatible", "ready", "published"}:
-            return {"status": "compatible"}
-        return None
-    if isinstance(entries, list):
-        for value in entries:
-            if isinstance(value, str) and value == target:
-                return {"status": "compatible"}
-            if isinstance(value, Mapping) and str(value.get("target_version") or value.get("target") or "") == target:
-                return dict(value)
-    return None
+def _transition_candidates(transition: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = transition.get("eligible_targets") or transition.get("candidates") or transition.get("eligible")
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, Mapping)]
 
 
-def _validate_cross_line_transition(
-    *,
-    config: Any,
-    pin: Mapping[str, Any],
-    source_version: str,
-    target_version: str,
-) -> None:
-    """Require published scenario, matrix edge and a bound successful preflight."""
-    transition = _upgrade_transition(pin)
-    if transition is None:
+def _bound_transition_evidence(candidate: Mapping[str, Any], *, source_version: str, target_version: str) -> None:
+    scenario = candidate.get("scenario") or candidate.get("standalone_scenario")
+    matrix = candidate.get("matrix") or candidate.get("compatibility_matrix")
+    asset = candidate.get("asset") or candidate.get("assets")
+    preflight = candidate.get("preflight") or candidate.get("upgrade_preflight")
+    if not isinstance(scenario, Mapping):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_standalone_scenario_unavailable")
-    if not _standalone_contract_enabled(pin, config):
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_standalone_scenario_unavailable")
-
-    scenario = transition.get("scenario") or transition.get("standalone_scenario")
-    if scenario is not None:
-        _transition_status(scenario, accepted={"published", "active", "verified", "ready"}, code="mautic_upgrade_scenario_standalone_scenario_blocked")
-        scenario_revision = str(scenario.get("revision") or "").strip()
-        scenario_digest = str(scenario.get("artifact_digest") or "").strip()
-        if not scenario_revision or (scenario_digest and _digest(scenario_digest, "mautic_upgrade_scenario_standalone_scenario_invalid") != str(pin.get("artifact_digest") or "")):
-            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_standalone_scenario_invalid")
-
-    matrix = transition.get("matrix") or transition.get("compatibility_matrix")
+    _transition_status(scenario, accepted={"published", "active", "verified", "ready"}, code="mautic_upgrade_scenario_standalone_scenario_blocked")
     if not isinstance(matrix, Mapping):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_compatibility_matrix_missing")
-    matrix_status = str(matrix.get("status") or "active").strip().lower()
-    if matrix_status not in {"active", "published", "verified", "ready"}:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_compatibility_matrix_blocked")
-    from mcd_agent.mautic_upgrade import _branch_key
-    source_line = matrix.get("source_line")
-    if not source_line or str(source_line).strip() != _branch_key(source_version):
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_compatibility_matrix_blocked")
-    entry = _transition_target_entry(matrix, target_version)
-    if entry is None:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_compatibility_matrix_blocked")
-    entry_status = str(entry.get("status") or "").strip().lower()
-    if entry_status not in {"compatible", "published", "verified", "ready"}:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_compatibility_matrix_blocked")
-    asset = entry.get("asset") or entry.get("assets")
-    if asset is not None:
-        _transition_status(asset, accepted={"published", "active", "verified", "ready"}, code="mautic_upgrade_scenario_asset_blocked")
-
-    preflight = entry.get("preflight") or transition.get("preflight") or transition.get("upgrade_preflight")
+    _transition_status(matrix, accepted={"compatible", "published", "active", "verified", "ready"}, code="mautic_upgrade_scenario_compatibility_matrix_blocked")
+    if not isinstance(asset, Mapping):
+        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_asset_missing")
+    _transition_status(asset, accepted={"published", "active", "verified", "ready"}, code="mautic_upgrade_scenario_asset_blocked")
     if not isinstance(preflight, Mapping):
         raise MauticUpgradeScenarioError("mautic_upgrade_scenario_preflight_missing")
     _transition_status(preflight, accepted={"ready", "succeeded", "passed", "pass"}, code="mautic_upgrade_scenario_preflight_blocked")
-    if str(preflight.get("source_version") or "") != source_version:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_preflight_binding_invalid")
-    if str(preflight.get("target_version") or "") != target_version:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_preflight_binding_invalid")
-
-
-def _cross_line_upgrade_target(config: Any, *, pin: Mapping[str, Any], source_version: str) -> str:
-    """Select the first published next-line target, then validate its evidence."""
-    from mcd_agent.mautic_upgrade import _available_targets, _branch_key, _parse_semver
-
-    available = _available_targets(config)
-    candidates = sorted(
-        (
-            str(version),
-            str(url or "").strip(),
-        )
-        for version, url in available.items()
-        if re.fullmatch(r"\d+\.\d+\.\d+", str(version))
-        and _parse_semver(str(version)) > _parse_semver(source_version)
-        and _branch_key(source_version) != _branch_key(str(version))
-        and str(url or "").strip()
-    )
-    if not candidates:
-        raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")
-    target = candidates[0][0]
-    _validate_cross_line_transition(config=config, pin=pin, source_version=source_version, target_version=target)
-    return _validate_standalone_target(
-        config,
-        source_version=source_version,
-        target_version=target,
-        requested=False,
-        allow_cross_line=True,
-    )
+    for evidence, code in (
+        (matrix, "mautic_upgrade_scenario_compatibility_matrix_binding_invalid"),
+        (asset, "mautic_upgrade_scenario_asset_binding_invalid"),
+        (preflight, "mautic_upgrade_scenario_preflight_binding_invalid"),
+    ):
+        if str(evidence.get("source_version") or "") != source_version or str(evidence.get("target_version") or "") != target_version:
+            raise MauticUpgradeScenarioError(code)
 
 
 def _resolve_standalone_target(
@@ -604,23 +527,38 @@ def _resolve_standalone_target(
     source_version: str,
     requested_target: str,
 ) -> str:
+    transition = _upgrade_transition(pin)
+    candidates = _transition_candidates(transition or {})
+    from mcd_agent.mautic_upgrade import _parse_semver
     if requested_target:
-        return _validate_standalone_target(
-            config,
-            source_version=source_version,
-            target_version=requested_target,
-            requested=True,
-        )
-    try:
-        target = _latest_upgrade_target(config, source_version)
-        return _validate_standalone_target(
-            config,
-            source_version=source_version,
-            target_version=target,
-            requested=False,
-        )
-    except MauticUpgradeScenarioError:
-        return _cross_line_upgrade_target(config, pin=pin, source_version=source_version)
+        if re.fullmatch(r"\d+\.\d+\.\d+", requested_target) is None:
+            raise MauticUpgradeScenarioError("mautic_upgrade_scenario_target_not_stable")
+        if _parse_semver(requested_target) <= _parse_semver(source_version):
+            raise MauticUpgradeScenarioNoUpdate("downgrade_forbidden", current_version=source_version, requested_target=requested_target)
+        for candidate in candidates:
+            if str(candidate.get("target_version") or "") != requested_target:
+                continue
+            if str(candidate.get("status") or "eligible").strip().lower() not in {"eligible", "published", "active", "ready"}:
+                continue
+            try:
+                _bound_transition_evidence(candidate, source_version=source_version, target_version=requested_target)
+                return _validate_standalone_target(config, source_version=source_version, target_version=requested_target, requested=True)
+            except MauticUpgradeScenarioError:
+                break
+        raise MauticUpgradeScenarioNoUpdate("no_eligible_published_scenario", current_version=source_version, requested_target=requested_target)
+    for candidate in candidates:
+        target = str(candidate.get("target_version") or "").strip()
+        if re.fullmatch(r"\d+\.\d+\.\d+", target) is None:
+            continue
+        try:
+            target = _validate_standalone_target(config, source_version=source_version, target_version=target, requested=False)
+            if str(candidate.get("status") or "eligible").strip().lower() not in {"eligible", "published", "active", "ready"}:
+                continue
+            _bound_transition_evidence(candidate, source_version=source_version, target_version=target)
+            return target
+        except MauticUpgradeScenarioError:
+            continue
+    raise MauticUpgradeScenarioNoUpdate("no_eligible_published_scenario", current_version=source_version, requested_target="")
 
 
 def _standalone_contract_enabled(pin: Mapping[str, Any], config: Any) -> bool:
@@ -696,6 +634,16 @@ def _run_standalone_cli_scenario(
             source_version=source_version,
             requested_target=requested_target,
         )
+    except MauticUpgradeScenarioNoUpdate as exc:
+        return {
+            "status": "no_update_available",
+            "current_version": exc.current_version,
+            "reason": exc.reason,
+            "requested_target": exc.requested_target,
+            "resolved_target": "",
+            "no_op": True,
+            "scenario": {"id": scenario_id, "revision": scenario_revision, "artifact_digest": pin["artifact_digest"]},
+        }
     except MauticUpgradeScenarioError as exc:
         return {
             "status": "failed",
@@ -885,11 +833,15 @@ def _run_external_scenario(
     # MCC connection/catalog must not prevent a verified local scenario from
     # running offline.
     target_version = ""
-    if str(getattr(config, "mcc_url", "") or "").strip():
-        try:
-            target_version = _latest_upgrade_target(config, source_version)
-        except MauticUpgradeScenarioError:
-            target_version = ""
+    try:
+        target_version = _resolve_standalone_target(
+            config,
+            pin=pin,
+            source_version=source_version,
+            requested_target="",
+        )
+    except (MauticUpgradeScenarioError, MauticUpgradeScenarioNoUpdate):
+        target_version = ""
     from mcd_agent.install_type import detect_install_type
     from mcd_agent.commercial_self_hosted import (
         ExternalProcessPolicy,

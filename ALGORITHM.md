@@ -117,20 +117,20 @@ manifest/size/SHA перед использованием. При штатном
 переносится в новый runtime до атомарного switch, поэтому последний проверенный
 сценарий сохраняется для offline-запуска после restart/update.
 
-Без `target` MCD сначала разрешает latest опубликованный доступный релиз той же
-ветки, строго новее наблюдаемой версии, и всегда передаёт разрешённый target
-в standalone-сценарий. Если в текущей ветке уже нет более нового релиза, MCD
-может выбрать только следующий опубликованный target другой ветки: в active
-standalone pin должны одновременно присутствовать опубликованный scenario,
-активное ребро `upgrade_transition.matrix` для source/target, доступный asset и
-успешный source/target-bound preflight. Отсутствие или блокировка любого из
-этих подтверждений даёт typed concrete failure до materialize и запуска runner;
-MCD не использует fallback и не запускает второй executor. При явном `target` до materialize и запуска сценария
-MCD проверяет exact stable semver, публикацию/доступность в каталоге,
-совпадение ветки и строгое увеличение версии; равный или меньший target
-останавливает операцию до любой мутации. Receipt сохраняет
-`requested_target` и `resolved_target`. Legacy/manual route без `target`
-остаётся прежним; сценарий и MCC не получают второй executor.
+Без `target` MCD оценивает только упорядоченный список
+`upgrade_transition.eligible_targets`, синхронизированный MCC. Каждый кандидат
+должен одновременно содержать опубликованный standalone scenario,
+совместимое опубликованное matrix edge, опубликованный asset и успешный
+preflight, привязанные к точным source/target версиям. MCD не знает release
+lines, не сортирует и не достраивает targets, не использует fallback и не
+запускает legacy resolver или второй executor. Если eligible publication нет,
+операция завершается успешным non-mutating receipt
+`status=no_update_available`, `current_version` и
+`reason=no_eligible_published_scenario`. Явный target проверяется тем же
+списком; отсутствующий в нём target даёт тот же no-update receipt, а равный
+или меньший — `reason=downgrade_forbidden`. До materialize и runner всегда
+сохраняется отсутствие мутаций; receipt сохраняет `requested_target` и
+`resolved_target`.
 
 Если MCC недоступен, текущий проверенный сценарий из локального каталога
 считается последним и запускается. При доступном MCC MCD отдельно запрашивает

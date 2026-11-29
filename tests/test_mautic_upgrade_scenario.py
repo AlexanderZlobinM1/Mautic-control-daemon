@@ -254,15 +254,10 @@ def test_standalone_entrypoint_uses_manifest_executable_flag(monkeypatch):
 
 def test_standalone_target_selection_binds_omitted_and_explicit_targets(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
-    from mcd_agent import mautic_upgrade
 
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: "7.2.3")
     assert scenario._validate_standalone_target(
         object(), source_version="7.2.2", target_version="7.2.3", requested=False
     ) == "7.2.3"
-    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {
-        "7.2.3": "https://mcc.example.test/releases/7.2.3.zip",
-    })
     assert scenario._validate_standalone_target(
         object(), source_version="7.2.2", target_version="7.2.3", requested=True
     ) == "7.2.3"
@@ -287,10 +282,16 @@ def _cross_line_pin(**transition):
 def test_omitted_target_prefers_latest_same_line_before_cross_line(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
 
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: "7.2.3")
+    pin = _cross_line_pin(eligible_targets=[{
+        "target_version": "7.2.3", "status": "eligible",
+        "scenario": {"status": "published"},
+        "matrix": {"status": "compatible", "source_version": "7.2.2", "target_version": "7.2.3"},
+        "asset": {"status": "published", "source_version": "7.2.2", "target_version": "7.2.3"},
+        "preflight": {"status": "ready", "source_version": "7.2.2", "target_version": "7.2.3"},
+    }])
     assert scenario._resolve_standalone_target(
         SimpleNamespace(),
-        pin={},
+        pin=pin,
         source_version="7.2.2",
         requested_target="",
     ) == "7.2.3"
@@ -298,23 +299,14 @@ def test_omitted_target_prefers_latest_same_line_before_cross_line(monkeypatch):
 
 def test_omitted_target_selects_cross_line_only_with_matrix_and_preflight(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
-    from mcd_agent import mautic_upgrade
-
-    monkeypatch.setattr(
-        scenario,
-        "_latest_upgrade_target",
-        lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")),
-    )
-    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {
-        "7.3.0": "https://mcc.example.test/releases/7.3.0.zip",
-    })
     pin = _cross_line_pin(
-        matrix={
-            "status": "active",
-            "source_line": "7.2",
-            "targets": {"7.3.0": {"status": "compatible", "asset": {"status": "published"}}},
-        },
-        preflight={"status": "ready", "source_version": "7.2.3", "target_version": "7.3.0"},
+        eligible_targets=[{
+            "target_version": "7.3.0", "status": "eligible",
+            "scenario": {"status": "published"},
+            "matrix": {"status": "compatible", "source_version": "7.2.3", "target_version": "7.3.0"},
+            "asset": {"status": "published", "source_version": "7.2.3", "target_version": "7.3.0"},
+            "preflight": {"status": "ready", "source_version": "7.2.3", "target_version": "7.3.0"},
+        }]
     )
     assert scenario._resolve_standalone_target(
         SimpleNamespace(), pin=pin, source_version="7.2.3", requested_target=""
@@ -323,51 +315,52 @@ def test_omitted_target_selects_cross_line_only_with_matrix_and_preflight(monkey
 
 def test_cross_line_missing_scenario_fails_before_materialize(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
-    from mcd_agent import mautic_upgrade
 
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
-    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
     monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
+    pin = _cross_line_pin(eligible_targets=[{"target_version": "8.0.0", "status": "eligible"}])
     result = scenario._run_standalone_cli_scenario(
         config=SimpleNamespace(command_timeout_sec=60),
         install=SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login"),
         instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
-        pin={"artifact_digest": "sha256:" + "a" * 64}, source_version="7.2.3",
+        pin=pin, source_version="7.2.3",
         job={"input": {"instance_uid": "instance-1"}},
     )
-    assert result["reason"] == "mautic_upgrade_scenario_standalone_scenario_unavailable"
+    assert result["status"] == "no_update_available"
+    assert result["reason"] == "no_eligible_published_scenario"
+    assert result["no_op"] is True
 
 
-def test_cross_line_missing_matrix_fails_before_materialize(monkeypatch):
+def test_cross_line_missing_matrix_returns_successful_no_update(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
-    from mcd_agent import mautic_upgrade
 
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
-    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
     monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
-    pin = _cross_line_pin(preflight={"status": "ready", "source_version": "7.2.3", "target_version": "8.0.0"})
+    pin = _cross_line_pin(eligible_targets=[{"target_version": "8.0.0", "status": "eligible"}])
     result = scenario._run_standalone_cli_scenario(
         config=SimpleNamespace(command_timeout_sec=60),
         install=SimpleNamespace(root="/var/www/mautic", health_url="https://mautic.example/s/login"),
         instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
         pin=pin, source_version="7.2.3", job={"input": {"instance_uid": "instance-1"}},
     )
-    assert result["reason"] == "mautic_upgrade_scenario_compatibility_matrix_missing"
+    assert result["status"] == "no_update_available"
+    assert result["reason"] == "no_eligible_published_scenario"
+    assert result["no_op"] is True
 
 
 def test_cross_line_blocked_preflight_fails_before_materialize(monkeypatch):
     from mcd_agent import mautic_upgrade_scenario as scenario
-    from mcd_agent import mautic_upgrade
 
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(scenario.MauticUpgradeScenarioError("mautic_upgrade_scenario_target_unavailable")))
-    monkeypatch.setattr(mautic_upgrade, "_available_targets", lambda _config: {"8.0.0": "https://mcc.example.test/releases/8.0.0.zip"})
     monkeypatch.setattr(scenario, "_materialize_standalone_catalog", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("materialize must not run")))
     pin = _cross_line_pin(
-        matrix={"status": "active", "source_line": "7.2", "targets": {"8.0.0": {"status": "compatible"}}},
-        preflight={"status": "blocked", "source_version": "7.2.3", "target_version": "8.0.0"},
+        eligible_targets=[{
+            "target_version": "8.0.0", "status": "eligible",
+            "scenario": {"status": "published"},
+            "matrix": {"status": "compatible", "source_version": "7.2.3", "target_version": "8.0.0"},
+            "asset": {"status": "published", "source_version": "7.2.3", "target_version": "8.0.0"},
+            "preflight": {"status": "blocked", "source_version": "7.2.3", "target_version": "8.0.0"},
+        }]
     )
     result = scenario._run_standalone_cli_scenario(
         config=SimpleNamespace(command_timeout_sec=60),
@@ -375,7 +368,8 @@ def test_cross_line_blocked_preflight_fails_before_materialize(monkeypatch):
         instance_uid="instance-1", scenario_id="mautic-upgrade", scenario_revision="upgrade-r1",
         pin=pin, source_version="7.2.3", job={"input": {"instance_uid": "instance-1"}},
     )
-    assert result["reason"] == "mautic_upgrade_scenario_preflight_blocked"
+    assert result["status"] == "no_update_available"
+    assert result["reason"] == "no_eligible_published_scenario"
 
 
 def test_standalone_equal_or_lower_target_fails_before_materialize(monkeypatch):
@@ -394,15 +388,23 @@ def test_standalone_equal_or_lower_target_fails_before_materialize(monkeypatch):
         instance_uid="instance-1",
         scenario_id="mautic-upgrade",
         scenario_revision="7.2.3",
-        pin={"artifact_digest": "sha256:" + "a" * 64},
+        pin=_cross_line_pin(eligible_targets=[{
+            "target_version": "7.2.3", "status": "eligible",
+            "scenario": {"status": "published"},
+            "matrix": {"status": "compatible", "source_version": "7.2.2", "target_version": "7.2.3"},
+            "asset": {"status": "published", "source_version": "7.2.2", "target_version": "7.2.3"},
+            "preflight": {"status": "ready", "source_version": "7.2.2", "target_version": "7.2.3"},
+        }]),
         source_version="7.2.2",
         job={"input": {"instance_uid": "instance-1", "target": "7.2.2"}},
     )
     assert result == {
-        "status": "failed",
-        "reason": "mautic_upgrade_scenario_target_not_forward",
+        "status": "no_update_available",
+        "current_version": "7.2.2",
+        "reason": "downgrade_forbidden",
         "requested_target": "7.2.2",
-        "resolved_target": "7.2.2",
+        "resolved_target": "",
+        "no_op": True,
         "scenario": {"id": "mautic-upgrade", "revision": "7.2.3", "artifact_digest": "sha256:" + "a" * 64},
     }
 
@@ -450,7 +452,13 @@ def test_standalone_receipt_binds_requested_and_resolved_target(monkeypatch, tmp
         instance_uid="instance-1",
         scenario_id="mautic-upgrade",
         scenario_revision="7.2.3",
-        pin={"artifact_digest": "sha256:" + "a" * 64},
+        pin=_cross_line_pin(eligible_targets=[{
+            "target_version": "7.2.3", "status": "eligible",
+            "scenario": {"status": "published"},
+            "matrix": {"status": "compatible", "source_version": "7.2.2", "target_version": "7.2.3"},
+            "asset": {"status": "published", "source_version": "7.2.2", "target_version": "7.2.3"},
+            "preflight": {"status": "ready", "source_version": "7.2.2", "target_version": "7.2.3"},
+        }]),
         source_version="7.2.2",
         job={"input": {"instance_uid": "instance-1", "target": "7.2.3"}, "job_id": "job-1"},
     )
@@ -744,7 +752,6 @@ def test_execute_uses_state_synced_external_scenario_runner(monkeypatch, tmp_pat
 
     monkeypatch.setattr(scenario, "local_scenario", lambda *_args: {"id": "mautic-upgrade", "version": "7.2.3", "pin": pin})
     monkeypatch.setattr(scenario, "read_mautic_version_evidence_read_only", lambda _root: {"version": "7.2.2", "source": "static_metadata"})
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(AssertionError("offline path must not resolve target")))
     monkeypatch.setattr(scenario, "_resolve_patch_plan", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
     context_args = {}
@@ -868,7 +875,6 @@ def test_external_scenario_delivers_patch_plan_to_scenario_at_canonical_root(mon
     monkeypatch.setattr(commercial_detector, "applicability_facts_digest", lambda _facts: "sha256:" + "1" * 64)
     monkeypatch.setattr(commercial_self_hosted, "ExternalProcessPolicy", FakeRunner)
     monkeypatch.setattr(commercial_self_hosted, "default_scenario_runner_argv", lambda: ["runner"])
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: "7.2.3")
     monkeypatch.setattr(scenario, "_resolve_patch_plan", lambda *_args, **_kwargs: selected)
     monkeypatch.setattr(scenario, "read_mautic_version_evidence_read_only", lambda _root: {"version": "7.2.3"})
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
@@ -881,7 +887,17 @@ def test_external_scenario_delivers_patch_plan_to_scenario_at_canonical_root(mon
         instance_uid="instance-1",
         scenario_id="mautic-upgrade",
         scenario_revision="1.0.1",
-        pin={"artifact_path": str(artifact), "artifact_digest": "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()},
+        pin={
+            "artifact_path": str(artifact),
+            "artifact_digest": "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            "upgrade_transition": {"eligible_targets": [{
+                "target_version": "7.2.3", "status": "eligible",
+                "scenario": {"status": "published"},
+                "matrix": {"status": "compatible", "source_version": "7.2.0", "target_version": "7.2.3"},
+                "asset": {"status": "published", "source_version": "7.2.0", "target_version": "7.2.3"},
+                "preflight": {"status": "ready", "source_version": "7.2.0", "target_version": "7.2.3"},
+            }]},
+        },
         source_version="7.2.0",
         job={"job_id": "job-1", "command_id": "apply"},
         inventory_rescan=lambda: (_ for _ in ()).throw(AssertionError("outer rescan must not run")),
@@ -983,7 +999,6 @@ def test_external_scenario_failure_preserves_bounded_runner_receipt(monkeypatch,
     config = SimpleNamespace(state_db_path=str(state_path), command_timeout_sec=60)
     monkeypatch.setattr(scenario, "local_scenario", lambda *_args: {"id": "mautic-upgrade", "version": "1.0.0", "pin": pin})
     monkeypatch.setattr(scenario, "read_mautic_version_evidence_read_only", lambda _root: {"version": "7.2.0", "source": "static_metadata"})
-    monkeypatch.setattr(scenario, "_latest_upgrade_target", lambda *_args: (_ for _ in ()).throw(AssertionError("offline path must not resolve target")))
     monkeypatch.setattr(scenario, "_resolve_patch_plan", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("mcd_agent.install_type.detect_install_type", lambda _root: "composer")
     monkeypatch.setattr(
