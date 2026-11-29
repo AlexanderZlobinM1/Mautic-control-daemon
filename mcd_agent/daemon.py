@@ -76,6 +76,7 @@ from mcd_agent.db_watchdog import collect_db_watchdog_snapshot, effective_db_wat
 from mcd_agent.email_counters import repair_campaign_email_counters
 from mcd_agent.executor import render_mautic_command
 from mcd_agent.native_comparator import shared_root_fence_path
+from mcd_agent.state_db import connect_state_db, passive_checkpoint
 from mcd_agent.empty_leads_cleanup import CleanupBusy, delete_empty_leads_safely
 from mcd_agent.cleanup_schedule import in_hhmm_window as _in_hhmm_window
 from mcd_agent.fail2ban_guard import ensure_nginx_4xx_scan_safety
@@ -12813,16 +12814,7 @@ class TaskStore:
         self.cfg = cfg
         self._db_lock = threading.RLock()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        try:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-        except Exception:
-            pass
-        try:
-            self.conn.execute("PRAGMA busy_timeout=5000")
-        except Exception:
-            pass
+        self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
         self._init_sqlite_schema()
         self._node_id = _state_node_id(cfg)
         aliases = {str(self._node_id or "").strip()}
@@ -12841,6 +12833,10 @@ class TaskStore:
         )
         self._mysql_tables = mysql_state_table_names(cfg) if self._mysql_mode and cfg is not None else {}
         self._mysql_conn = None
+        try:
+            passive_checkpoint(self.conn)
+        except Exception:
+            pass
         self._mysql_retry_after_ts = 0.0
         if self._mysql_mode:
             if self.cfg is not None:

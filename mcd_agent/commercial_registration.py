@@ -27,6 +27,7 @@ from mcd_agent.commercial_portal import (
     _public_commercial_key_metadata,
     canonical_json,
 )
+from mcd_agent.state_db import connect_state_db
 
 
 SCHEMA = "mcd-portal-activation-material-v1"
@@ -122,7 +123,7 @@ def _installation_ids(source: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _atomic_put(state: CommercialState, values: Mapping[str, Any]) -> None:
-    with sqlite3.connect(state.path, timeout=30) as db:
+    with connect_state_db(state.path, timeout=30) as db:
         db.execute("BEGIN IMMEDIATE")
         for key, value in values.items():
             db.execute(

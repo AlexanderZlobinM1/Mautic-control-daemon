@@ -16,6 +16,7 @@ from mcd_agent.segment_dependencies import (
     segment_dependency_maps,
 )
 from mcd_agent.segment_filter_safety import segment_invalid_filter_issues
+from mcd_agent.state_db import connect_state_db, passive_checkpoint
 
 
 LOGICAL_ISSUES_SCHEMA = "mcd-logical-issues-v1"
@@ -285,13 +286,7 @@ class LogicalIssueStore:
         if runtime_store is not None:
             return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        try:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA busy_timeout=5000")
-        except Exception:
-            pass
+        self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS runtime_sync (
@@ -302,6 +297,7 @@ class LogicalIssueStore:
             """
         )
         self.conn.commit()
+        passive_checkpoint(self.conn)
 
     def close(self) -> None:
         if self.conn is not None:

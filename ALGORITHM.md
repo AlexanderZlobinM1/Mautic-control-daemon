@@ -3140,3 +3140,13 @@ new wrapper string.
 доступных package inventories. Любая другая точная или нераспознанная версия
 остаётся блокирующим конфликтом. Проверка только читает метаданные, ничего не
 исправляет в приложении и отдаёт точную версию migration preflight.
+## Durable state SQLite policy (1.6.165)
+
+All MCD stores using the durable state database open through
+`mcd_agent.state_db.connect_state_db`, which applies WAL mode, a 5-second busy
+timeout, a bounded 15-second connection timeout, and a 1000-page automatic
+checkpoint threshold. Stores may attempt a non-blocking `PASSIVE` checkpoint;
+busy readers make it a no-op. WAL deletion and `TRUNCATE` recovery are not
+part of the algorithm. Inventory discovery remains outside the write
+transaction, and only transient SQLite lock/busy failures are retried with
+bounded backoff. Running Mautic tasks are not interrupted.

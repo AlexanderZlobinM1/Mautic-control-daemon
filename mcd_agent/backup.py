@@ -19,6 +19,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from mcd_agent.state_db import connect_state_db, passive_checkpoint
 
 try:
     import tomllib  # type: ignore[attr-defined]
@@ -1197,8 +1198,7 @@ def _state_path(cfg: AgentConfig) -> Path:
 
 def _profile_store_conn(cfg: AgentConfig) -> sqlite3.Connection:
     Path(cfg.state_db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(cfg.state_db_path, check_same_thread=False)
-    con.row_factory = sqlite3.Row
+    con = connect_state_db(cfg.state_db_path, check_same_thread=False, row_factory=sqlite3.Row)
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS backup_profile (
@@ -1209,6 +1209,7 @@ def _profile_store_conn(cfg: AgentConfig) -> sqlite3.Connection:
         """
     )
     con.commit()
+    passive_checkpoint(con)
     return con
 
 

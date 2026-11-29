@@ -35,6 +35,7 @@ from mcd_agent.config import AgentConfig
 from mcd_agent.form_embed import load_form_embed_state
 from mcd_agent.host_identity import resolve_agent_identity
 from mcd_agent.mcd_control import ControlStore, SCHEMA
+from mcd_agent.state_db import connect_state_db
 from mcd_agent.result_signing import ensure_result_key
 from mcd_agent.result_signing import sign_result
 from mcd_agent.docker_preflight_runner import DockerRuntimePreflightRunner
@@ -442,16 +443,7 @@ def _legacy_profile_event_path(cfg: AgentConfig) -> Path:
 
 def _state_conn(cfg: AgentConfig) -> sqlite3.Connection:
     Path(cfg.state_db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(cfg.state_db_path, timeout=5, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except Exception:
-        pass
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        pass
+    conn = connect_state_db(cfg.state_db_path, check_same_thread=False, row_factory=sqlite3.Row)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS outbound_events (

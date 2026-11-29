@@ -9220,3 +9220,9 @@
   requested outside the ready-image install path.
 - Add regressions proving the image install flow does not invoke Composer,
   platform checks, mail preflight, or `cache:clear`.
+## 1.6.165 - 2026-11-29
+
+- Centralized durable-state SQLite connections on the shared WAL policy with
+  bounded timeouts, automatic checkpoint threshold, non-blocking PASSIVE
+  checkpointing, explicit inventory close, and bounded lock retry for rescan.
+  No WAL deletion or destructive checkpoint is used.
