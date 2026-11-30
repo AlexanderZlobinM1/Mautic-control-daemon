@@ -1337,6 +1337,12 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                     or expected_manifest != _sha256(stage / MANIFEST_NAME).lower()
                 ):
                     raise BridgeError("same-version cleanup requires exact target, archive and manifest pins")
+                legacy_manifest = forbidden_dir / MANIFEST_NAME
+                if not legacy_manifest.is_file() or _sha256(legacy_manifest).lower() != expected_manifest:
+                    raise BridgeError(
+                        f"runtime manifest SHA mismatch expected={expected_manifest} actual="
+                        f"{_sha256(legacy_manifest).lower() if legacy_manifest.is_file() else 'missing'}"
+                    )
             elif runtime_dir.is_dir():
                 same_version_pinned_rebuild = _same_version_pinned_rebuild_allowed(
                     args,

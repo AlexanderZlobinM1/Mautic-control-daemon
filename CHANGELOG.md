@@ -8968,6 +8968,12 @@
   checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
   rescans retry only transient lock errors with bounded backoff and close their
   handles explicitly; no WAL deletion or destructive checkpoint is used.
+## 1.7.65 - 2026-11-30
+
+- Hardened equal-version runtime cleanup: a legacy `src` tree is accepted only
+  when its manifest SHA exactly matches the pinned archive manifest. Modified
+  or incomplete legacy state now fails closed before cleanup.
+
 ## 1.7.64 - 2026-11-30
 
 - Replaced the hardcoded Mautic scenario route with a generic, locally verified
