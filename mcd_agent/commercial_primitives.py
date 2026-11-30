@@ -23,8 +23,6 @@ from mcd_agent.commercial_generic import capability_inventory_digest
 from mcd_agent.install_readiness import collect_mautic_install_readiness
 from mcd_agent.config import AgentConfig
 from mcd_agent.hardware_profile import read_memory_kib
-from mcd_agent.host_identity import resolve_agent_identity
-from mcd_agent.instance_uid import instance_uid_matches, normalize_instance_uid
 from mcd_agent.maintenance_mode import collect_maintenance_state
 from mcd_agent.upgrade_os_external import upgrade_os_binding_identity
 
@@ -109,23 +107,26 @@ def build_capability_inventory(
                     ],
                 }
             )
-            unsigned["capabilities"].append(
-                {
-                    "capability_id": "mautic_upgrade",
-                    "version": CAPABILITY_VERSION,
-                    "commands": [
-                        {
-                            "command_id": "apply",
-                            "version": COMMAND_VERSION,
-                            "execution": "generic_primitive",
-                            "mutates_state": True,
-                            "input_schema_ref": "portal://mcd/input/mautic-upgrade-apply-v1",
-                            "target_scope": "instance",
-                            **binding,
-                        }
-                    ],
-                }
-            )
+        from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
+        for record in load_local_command_rules(config):
+            rules = record["rules"]
+            tokens = command_identity(rules)
+            capability = {
+                "capability_id": capability_id(rules),
+                "version": CAPABILITY_VERSION,
+                "commands": [
+                    {
+                        "command_id": tokens[-1],
+                        "version": COMMAND_VERSION,
+                        "execution": "generic_scenario",
+                        "mutates_state": True,
+                        "input_schema_ref": "portal://mcd/input/rules/" + record["scenario_id"] + "/" + record["scenario_revision"],
+                        "target_scope": "instance",
+                        **(binding or {}),
+                    }
+                ],
+            }
+            unsigned["capabilities"].append(capability)
         from mcd_agent.connected_host_lifecycle import capability as lifecycle_capability
         lifecycle = lifecycle_capability(config)
         if lifecycle is not None:
@@ -141,125 +142,6 @@ def build_capability_inventory(
         unsigned["capabilities"].sort(key=lambda item: str(item["capability_id"]))
     unsigned["inventory_sha256"] = capability_inventory_digest(unsigned)
     return unsigned
-
-
-def _execute_mautic_upgrade(
-    job: Mapping[str, Any],
-    config: AgentConfig | None,
-    *,
-    scenario_downloader: Callable[[Mapping[str, Any]], bytes] | None = None,
-    scenario_resolver: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
-    inventory_rescan: Callable[[], Any] | None = None,
-) -> Mapping[str, Any]:
-    value = job.get("input")
-    if config is None:
-        return {"status": "failed", "reason": "commercial_mautic_upgrade_config_unavailable"}
-    # The standard command carries the stable instance UID and may carry one
-    # exact target override. Scenario resolution, artifact retrieval, patch
-    # staging and execution stay inside MCD.
-    if isinstance(value, Mapping) and set(value) in ({"instance_uid"}, {"instance_uid", "target"}):
-        from mcd_agent.mautic_upgrade_scenario import execute
-        if "target" in value and (
-            not isinstance(value.get("target"), str)
-            or not str(value.get("target") or "").strip()
-            or re.fullmatch(r"\d+\.\d+\.\d+", str(value.get("target") or "").strip()) is None
-        ):
-            return {"status": "failed", "reason": "commercial_mautic_upgrade_target_invalid"}
-        return execute(
-            job,
-            config=config,
-            scenario_downloader=scenario_downloader,
-            scenario_resolver=scenario_resolver,
-            inventory_rescan=inventory_rescan,
-        )
-    required = {"instance_uid", "target_version", "mode", "upgrade_plan_ref", "upgrade_plan_sha256"}
-    if not isinstance(value, Mapping) or set(value) != required:
-        return {"status": "failed", "reason": "commercial_mautic_upgrade_input_invalid"}
-    requested_instance_uid = str(value.get("instance_uid") or "").strip()
-    try:
-        identity = resolve_agent_identity(config)
-        host_name = str(identity.get("effective_mcc_host_name") or "").strip()
-    except Exception:
-        host_name = str(getattr(config, "mcc_host_name", "") or "").strip()
-    try:
-        instance_uid = normalize_instance_uid(requested_instance_uid, host_name)
-    except ValueError:
-        return {"status": "failed", "reason": "commercial_mautic_upgrade_instance_host_mismatch"}
-    target_version = str(value.get("target_version") or "").strip()
-    mode = str(value.get("mode") or "").strip()
-    plan_ref = str(value.get("upgrade_plan_ref") or "").strip()
-    plan_sha256 = str(value.get("upgrade_plan_sha256") or "").strip()
-    if (
-        not requested_instance_uid
-        or len(requested_instance_uid) > 512
-        or not instance_uid
-        or len(instance_uid) > 256
-        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", instance_uid) is None
-        or re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", target_version) is None
-        or mode not in {"auto", "zip", "composer"}
-        or not plan_ref
-        or len(plan_ref) > 512
-        or re.fullmatch(r"sha256:[0-9a-f]{64}", plan_sha256) is None
-    ):
-        return {"status": "failed", "reason": "commercial_mautic_upgrade_input_invalid"}
-
-    from mcd_agent.inventory import InstanceInventory, ensure_seeded
-    inventory = InstanceInventory(config.state_db_path)
-    try:
-        ensure_seeded(inventory, config)
-        matches = [
-            inst for inst in inventory.list_instances()
-            if instance_uid_matches(instance_uid, str(inst.instance_uid or ""), host_name)
-        ]
-    finally:
-        inventory.conn.close()
-    if len(matches) != 1:
-        return {"status": "failed", "reason": "commercial_mautic_upgrade_instance_not_current"}
-
-    from mcd_agent.mautic_upgrade import run_upgrade_apply
-    try:
-        rc = run_upgrade_apply(
-            config=config,
-            root=matches[0].root,
-            mode=mode,
-            yes=True,
-            do_backup=True,
-            with_system_upgrade=True,
-            target_override=target_version,
-            allow_minor=True,
-            allow_major=True,
-            operation_id=str(job.get("job_id") or job.get("command_id") or "portal-upgrade"),
-            upgrade_plan_ref=plan_ref,
-            upgrade_plan_sha256=plan_sha256,
-        )
-    except Exception as exc:
-        reason = str(exc or "commercial_mautic_upgrade_failed").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,192}", reason):
-            reason = "commercial_mautic_upgrade_failed"
-        return {
-            "status": "failed",
-            "reason": reason,
-            "instance_uid": instance_uid,
-            "target_version": target_version,
-            "mode": mode,
-            "upgrade_plan": {"ref": plan_ref, "sha256": plan_sha256},
-        }
-    if rc != 0:
-        return {
-            "status": "failed",
-            "reason": "commercial_mautic_upgrade_failed",
-            "instance_uid": instance_uid,
-            "target_version": target_version,
-            "mode": mode,
-            "upgrade_plan": {"ref": plan_ref, "sha256": plan_sha256},
-        }
-    return {
-        "status": "succeeded",
-        "instance_uid": instance_uid,
-        "target_version": target_version,
-        "mode": mode,
-        "upgrade_plan": {"ref": plan_ref, "sha256": plan_sha256},
-    }
 
 
 def _execute_maintenance_service_status(
@@ -353,14 +235,21 @@ def execute_generic_primitive(
     capability = str((job.get("capability") or {}).get("capability_id") or "")
     if command == "read_service_status" and capability == "maintenance":
         return _execute_maintenance_service_status(job, config)
-    if command == "apply" and str((job.get("capability") or {}).get("capability_id") or "") == "mautic_upgrade":
-        return _execute_mautic_upgrade(
-            job,
-            config,
-            scenario_downloader=scenario_downloader,
-            scenario_resolver=scenario_resolver,
-            inventory_rescan=inventory_rescan,
-        )
+    if config is not None:
+        from mcd_agent.scenario_command_runtime import execute as execute_scenario_command
+        from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
+        requested_capability = str((job.get("capability") or {}).get("capability_id") or "")
+        for record in load_local_command_rules(config):
+            rules = record["rules"]
+            tokens = command_identity(rules)
+            if requested_capability == capability_id(rules) and command == tokens[-1]:
+                return execute_scenario_command(
+                    job,
+                    config=config,
+                    scenario_downloader=scenario_downloader,
+                    scenario_resolver=scenario_resolver,
+                    inventory_rescan=inventory_rescan,
+                )
     value = job.get("input")
     capability_id = str((job.get("capability") or {}).get("capability_id") or "")
     if capability_id == "mautic_lifecycle":

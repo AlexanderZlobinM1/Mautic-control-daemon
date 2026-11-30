@@ -32,7 +32,7 @@ def test_inventory_advertises_native_rescan_separately_from_read_only_primitives
     )
 
 
-def test_inventory_adds_upgrade_and_read_only_maintenance_with_complete_dynamic_binding(monkeypatch):
+def test_inventory_does_not_advertise_unregistered_scenario_commands(monkeypatch):
     from mcd_agent import commercial_primitives as primitives
     binding = {"binding_schema": "mcd-upgrade-os-binding-v1", "binding_sha256": "sha256:" + "a" * 64}
     monkeypatch.setattr(primitives, "upgrade_os_binding_identity", lambda _cfg: binding)
@@ -41,17 +41,7 @@ def test_inventory_adds_upgrade_and_read_only_maintenance_with_complete_dynamic_
         dns_name="mautic.example.com",
         config=object(),
     )
-    capability = next(item for item in inventory["capabilities"] if item["capability_id"] == "mautic_upgrade")
-    command = capability["commands"][0]
-    assert command == {
-        "command_id": "apply",
-        "version": "1.0",
-        "execution": "generic_primitive",
-        "mutates_state": True,
-        "input_schema_ref": "portal://mcd/input/mautic-upgrade-apply-v1",
-        "target_scope": "instance",
-        **binding,
-    }
+    assert all(item["capability_id"] != "mautic_upgrade" for item in inventory["capabilities"])
     maintenance = next(item for item in inventory["capabilities"] if item["capability_id"] == "maintenance")
     assert maintenance["commands"] == [{
         "command_id": "read_service_status",
@@ -264,52 +254,25 @@ def test_maintenance_service_status_generic_rejects_unavailable_external_receipt
     }
 
 
-def test_upgrade_generic_caller_normalizes_bare_or_legacy_uid_and_echoes_plan_binding(monkeypatch, tmp_path):
+def test_legacy_upgrade_payload_is_not_a_generic_scenario_route(monkeypatch, tmp_path):
     from mcd_agent import commercial_primitives as primitives
-    from mcd_agent import inventory as inventory_module
-    from mcd_agent import mautic_upgrade
-
-    install = type("Install", (), {"instance_uid": "demo.example.org", "root": "/srv/demo"})()
-    class FakeInventory:
-        def __init__(self, _path):
-            self.conn = type("Conn", (), {"close": lambda self: None})()
-        def list_instances(self):
-            return [install]
-    monkeypatch.setattr(inventory_module, "InstanceInventory", FakeInventory)
-    monkeypatch.setattr(inventory_module, "ensure_seeded", lambda *_args: 1)
-    calls = []
-    monkeypatch.setattr(mautic_upgrade, "run_upgrade_apply", lambda **kwargs: calls.append(kwargs) or 0)
     cfg = type("Config", (), {
         "state_db_path": str(tmp_path / "state.db"),
         "mcc_host_name": "MauticFarm-02",
     })()
-    plan_sha = "sha256:" + "1" * 64
-    for selector in ("demo.example.org", "demo.example.org@MauticFarm-02"):
-        result = execute_generic_primitive(
-            {
-                "job_id": "job-1",
-                "capability": {"capability_id": "mautic_upgrade"},
-                "command": {"command_id": "apply"},
-                "input": {
-                    "instance_uid": selector,
-                    "target_version": "7.2.0",
-                    "mode": "composer",
-                    "upgrade_plan_ref": "mcc:upgrade-plan:plan-001",
-                    "upgrade_plan_sha256": plan_sha,
-                },
-            },
-            config=cfg,
-        )
-        assert result["status"] == "succeeded"
-        assert result["instance_uid"] == "demo.example.org"
-        assert result["upgrade_plan"] == {"ref": "mcc:upgrade-plan:plan-001", "sha256": plan_sha}
-    assert calls[0]["root"] == "/srv/demo"
-    assert calls[0]["operation_id"] == "job-1"
-    assert calls[0]["upgrade_plan_ref"] == "mcc:upgrade-plan:plan-001"
-    assert calls[0]["upgrade_plan_sha256"] == plan_sha
+    result = execute_generic_primitive(
+        {
+            "job_id": "job-1",
+            "capability": {"capability_id": "mautic_upgrade"},
+            "command": {"command_id": "apply"},
+            "input": {"instance_uid": "demo.example.org", "target_version": "7.2.0"},
+        },
+        config=cfg,
+    )
+    assert result == {"status": "failed", "reason": "commercial_generic_input_must_be_empty"}
 
 
-def test_upgrade_generic_caller_rejects_legacy_uid_for_another_host(tmp_path):
+def test_unknown_scenario_command_does_not_use_host_uid_fallback(tmp_path):
     cfg = type("Config", (), {
         "state_db_path": str(tmp_path / "state.db"),
         "mcc_host_name": "MauticFarm-02",
@@ -318,20 +281,11 @@ def test_upgrade_generic_caller_rejects_legacy_uid_for_another_host(tmp_path):
         {
             "capability": {"capability_id": "mautic_upgrade"},
             "command": {"command_id": "apply"},
-            "input": {
-                "instance_uid": "demo.example.org@MauticFarm-01",
-                "target_version": "7.2.0",
-                "mode": "composer",
-                "upgrade_plan_ref": "mcc:upgrade-plan:plan-001",
-                "upgrade_plan_sha256": "sha256:" + "1" * 64,
-            },
+                "input": {"instance_uid": "demo.example.org@MauticFarm-01"},
         },
         config=cfg,
     )
-    assert result == {
-        "status": "failed",
-        "reason": "commercial_mautic_upgrade_instance_host_mismatch",
-    }
+    assert result == {"status": "failed", "reason": "commercial_generic_input_must_be_empty"}
 
 
 def test_generic_primitives_reject_non_empty_input():

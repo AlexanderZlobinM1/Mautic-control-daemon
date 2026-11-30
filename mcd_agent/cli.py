@@ -126,15 +126,10 @@ from mcd_agent.hardware_profile import (
 from mcd_agent.mautic_composer_move import move_zip_to_composer
 from mcd_agent.mautic_image_install import install_from_image
 from mcd_agent.mautic_upgrade import (
-    MauticUpgradeApplyError,
-    run_upgrade_apply,
-    run_upgrade_authorize_repair,
-    run_upgrade_check,
-    run_upgrade_composer_prepare,
     run_upgrade_interactive,
-    run_upgrade_preflight,
 )
-from mcd_agent.mautic_upgrade_scenario import execute as execute_upgrade_scenario, execute_local_file
+from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
+from mcd_agent.scenario_command_runtime import execute as execute_scenario_command
 from mcd_agent.mautic6_core_patch import (
     ensure_m6_plugin_update_metadata_patch,
     patch_status as mautic6_patch_status,
@@ -241,42 +236,6 @@ from mcd_agent.runtime_integrity import check_runtime_integrity
 from mcd_agent.version_check import maybe_notify_update
 
 _MANUAL_CMD_SEP = "\x1f"
-
-
-def _emit_direct_mautic_upgrade_receipt(
-    *,
-    status: str,
-    exit_code: int,
-    target_version: str,
-    error: BaseException | None = None,
-) -> None:
-    """Emit the typed terminal record consumed by external upgrade scenarios."""
-    payload: dict[str, object] = {
-        "schema": "mcd-mautic-upgrade-direct-receipt-v1",
-        "status": str(status),
-        "exit_code": int(exit_code),
-        "target_version": str(target_version or ""),
-    }
-    if error is None:
-        payload["stage"] = "complete"
-    else:
-        stage = str(getattr(error, "stage", "upgrade_apply") or "upgrade_apply")
-        reason = str(getattr(error, "reason", "") or str(error) or type(error).__name__)
-        payload.update(
-            {
-                "error_code": "upgrade_failed",
-                "failed_stage": stage,
-                "reason": " ".join(reason.split())[:512],
-            }
-        )
-        attempts = getattr(error, "attempts", None)
-        if isinstance(attempts, int) and attempts >= 0:
-            payload["attempts"] = attempts
-    print(
-        "MCD_MAUTIC_UPGRADE_RECEIPT="
-        + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
-        flush=True,
-    )
 
 
 def _ask(prompt: str) -> str:
@@ -2196,7 +2155,7 @@ def _run_interactive_hub(cfg, root: str | None, no_color: bool) -> int:
         print("Unknown option")
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MCD Agent", prog="mcd-cli")
     parser.add_argument("--version", action="version", version=f"%(prog)s {installed_agent_version()}")
     parser.add_argument("--log-level", default="INFO")
@@ -2548,39 +2507,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Advertise the read-only MCC image compatibility contract",
     )
     image_compatibility_capability.add_argument("--json", action="store_true")
-
-    up = sub.add_parser("mautic-upgrade", help="Check/apply Mautic version upgrade")
-    up.add_argument("--config", default=default_cfg)
-    up.add_argument("--root")
-    up.add_argument("op", choices=["check", "preflight", "composer-prepare", "authorize-repair", "apply", "interactive"], nargs="?", default="interactive")
-    up.add_argument("--mode", choices=["auto", "zip", "composer"], default="auto")
-    up.add_argument("--yes", action="store_true")
-    up.add_argument("--backup", action="store_true")
-    up.add_argument("--with-system-upgrade", action="store_true")
-    up.add_argument("--target", help="Explicit target Mautic version")
-    up.add_argument("--allow-minor", action="store_true", help="Allow a forward minor upgrade within the current major")
-    up.add_argument("--allow-major", action="store_true", help="Allow the guarded Composer Mautic 6 to 7 upgrade flow")
-    up.add_argument("--allow-release-transition", action="store_true", help="Request an explicitly MCC-authorized release-line transition")
-    up.add_argument("--mcc-release-authorization-context-file", default="")
-    up.add_argument("--mcc-release-authorization-context-sha256", default="")
-    up.add_argument("--patch-plan-json", default="", help="Revision-pinned MCC Mautic patch plan for an atomic patch stage")
-    up.add_argument("--patch-plan-file", default="", help="Private host file containing a large immutable patch plan")
-    up.add_argument("--patch-plan-sha256", default="", help="Expected canonical immutable plan SHA-256")
-    up.add_argument("--patch-run-id", default="", help="Safe idempotency key for the atomic MCC patch-plan run")
-    up.add_argument("--repair-plan-json", default="", help="Strict versioned JSON-schema repair plan")
-    up.add_argument("--repair-auth-context-file", default="", help="Root-owned signed MCC authorization context file for JSON repair")
-    up.add_argument("--patch-backup-context-file", default="", help="Signed host-local backup attestation bound to the immutable v3 patch plan")
-    up.add_argument("--prepared-target-json", default="", help="MCC prepared-target manifest input for artifact-only apply")
-    up.add_argument("--prepared-target-file", default="", help="Private file containing the MCC prepared-target manifest input")
-    up.add_argument("--prepared-target-sha256", default="", help="Expected SHA-256 of --prepared-target-file")
-    up.add_argument("--repair-auth-key-file", default="/etc/mcd/mcc-operation-signing.key", help="Root-owned MCC operation signing key file")
-    up.add_argument("--backup-manifest-path", default="", help="MCD backup marker path for authorize-repair")
-    up.add_argument("--repair-auth-output-file", default="", help="Optional root-owned output path for authorize-repair context")
-    up.add_argument("--json", action="store_true", help="Emit the machine-readable preflight contract")
-    up.add_argument("--mcc-preflighted-single-instance", action="store_true", help="Root-only, explicitly acknowledged single-instance manual upgrade after MCC preflight; permits forward same-major targets while preserving selected patch-plan validation")
-    up.add_argument("--scenario-file", default="", help="MCD 1.7 typed upgrade scenario JSON")
-    up.add_argument("--scenario-sha256", default="", help="Expected SHA-256 of --scenario-file")
-    up.add_argument("--instance-uid", default="", help="MCD 1.7 standard scenario target; MCD resolves the scenario locally/through MCC")
 
     img = sub.add_parser("mautic-image", help="Install a Mautic instance from an MCC image")
     img.add_argument("--config", default=default_cfg)
@@ -3045,6 +2971,22 @@ def _build_parser() -> argparse.ArgumentParser:
     component_invoke.add_argument("--input-json", required=True, help="JSON object file, or - for stdin")
     component_invoke.add_argument("--json", action="store_true")
 
+    for record in dynamic_rules or []:
+        rules = record.get("rules") if isinstance(record, dict) else None
+        if not isinstance(rules, dict):
+            continue
+        tokens = command_identity(rules)
+        command_parser = sub.add_parser(tokens[0], help="Published scenario command")
+        current = command_parser
+        for index, token in enumerate(tokens[1:], start=1):
+            nested = current.add_subparsers(dest=f"_scenario_token_{index}", required=True)
+            current = nested.add_parser(token, help="Published scenario command")
+        current.add_argument("--config", default=default_cfg)
+        inputs = rules["command"]["inputs"]
+        for item in inputs["required"] + inputs["optional"]:
+            current.add_argument(str(item["flag"]), dest=str(item["name"]), required=item in inputs["required"])
+        current.set_defaults(_dynamic_rule_record=record, _dynamic_scenario_command=True)
+
     return parser
 
 
@@ -3064,11 +3006,65 @@ def _normalize_help_tokens(argv: list[str]) -> list[str]:
     return out
 
 
+def _dynamic_config_path(argv: list[str]) -> str:
+    for index, value in enumerate(argv[:-1]):
+        if value == "--config" and argv[index + 1] and not argv[index + 1].startswith("-"):
+            return argv[index + 1]
+    return _default_config_path()
+
+
 def main() -> int:
-    parser = _build_parser()
-    args = parser.parse_args(_normalize_help_tokens(sys.argv[1:]))
+    normalized_argv = _normalize_help_tokens(sys.argv[1:])
+    dynamic_rules: list[dict[str, object]] = []
+    try:
+        dynamic_config_path = Path(_dynamic_config_path(normalized_argv))
+        # Parser construction must stay side-effect free for ordinary CLI
+        # commands.  A dynamic registry is available only when an existing
+        # local config explicitly identifies the runtime catalog.
+        if dynamic_config_path.is_file():
+            dynamic_config = load_config(str(dynamic_config_path), allow_recover_from_mcc=False)
+            dynamic_rules = load_local_command_rules(dynamic_config)
+    except Exception:
+        # Dynamic commands are local-only.  If the verified rules catalog is
+        # unavailable, argparse must not register those commands.
+        dynamic_rules = []
+    parser = _build_parser(dynamic_rules)
+    try:
+        args = parser.parse_args(normalized_argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
 
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
+
+    if getattr(args, "_dynamic_scenario_command", False):
+        record = getattr(args, "_dynamic_rule_record", {})
+        rules = record.get("rules") if isinstance(record, dict) else None
+        if not isinstance(rules, dict):
+            print("scenario_rules_unavailable")
+            return 2
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        inputs = rules["command"]["inputs"]
+        value = {
+            str(item["name"]): getattr(args, str(item["name"]))
+            for item in inputs["required"] + inputs["optional"]
+            if getattr(args, str(item["name"]), None) is not None
+        }
+        result = execute_scenario_command(
+            {
+                "job_id": "cli-scenario-" + str(value.get("instance_uid") or "command"),
+                "command_id": command_identity(rules)[-1],
+                "capability": {"capability_id": capability_id(rules)},
+                "command": {"command_id": command_identity(rules)[-1]},
+                "input": value,
+                "_local_scenario": True,
+            },
+            config=cfg,
+            scenario_downloader=None,
+            scenario_resolver=None,
+            inventory_rescan=None,
+        )
+        print("MCD_SCENARIO_RECEIPT=" + json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+        return 0 if result.get("status") in {"succeeded", "no_update_available"} else 1
 
     if not args.cmd:
         cfg = load_config(_default_config_path())
@@ -4099,196 +4095,6 @@ def main() -> int:
                 )
             )
         return 0
-
-    if args.cmd == "mautic-upgrade":
-        if args.instance_uid and args.op != "apply":
-            print("--instance-uid is valid only with mautic-upgrade apply")
-            return 2
-        if args.instance_uid and not args.scenario_file:
-            cfg = load_config(args.config)
-
-            def rescan_after_scenario():
-                inventory = InstanceInventory(cfg.state_db_path)
-                try:
-                    count = inventory.rescan(cfg, preserve_manual=True)
-                finally:
-                    inventory.conn.close()
-                return {"status": "succeeded", "discovered_count": int(count)}
-
-            scenario_downloader = None
-            scenario_resolver = None
-            try:
-                state = CommercialState(cfg.state_db_path)
-                installation_id = str(state.get("commercial_active_installation_id") or "").strip()
-                if not installation_id:
-                    installation_ids = state.get("installation_ids")
-                    if isinstance(installation_ids, dict) and len(installation_ids) == 1:
-                        installation_id = str(next(iter(installation_ids.values())) or "").strip()
-                if installation_id:
-                    portal_client = PortalClient(state)
-                    scenario_downloader = lambda pin: portal_client.download_artifact(
-                        path=str(pin["artifact_path"]),
-                        grant=str(pin["artifact_grant"]),
-                        expected_size=int(pin["artifact_size_bytes"]),
-                    )
-                    scenario_resolver = lambda request: portal_client.resolve_mautic_upgrade_scenario(
-                        installation_id=installation_id,
-                        instance_uid=str(request["instance_uid"]),
-                        source_version=str(request["source_version"]),
-                    )
-            except Exception:
-                # Local verified scenario state remains usable when Portal/MCC
-                # enrollment or transport is unavailable.
-                scenario_downloader = None
-                scenario_resolver = None
-
-            scenario_input = {"instance_uid": str(args.instance_uid)}
-            if args.target is not None:
-                scenario_input["target"] = str(args.target)
-            result = execute_upgrade_scenario(
-                {
-                    "job_id": "cli-mautic-upgrade-" + str(args.instance_uid),
-                    "command_id": "apply",
-                    "capability": {"capability_id": "mautic_upgrade"},
-                    "command": {"command_id": "apply"},
-                    "input": scenario_input,
-                },
-                config=cfg,
-                scenario_downloader=scenario_downloader,
-                scenario_resolver=scenario_resolver,
-                inventory_rescan=rescan_after_scenario,
-            )
-            if result.get("status") == "succeeded":
-                _push_state_after_change(cfg, "mautic-upgrade-scenario-apply")
-            print("MCD_MAUTIC_UPGRADE_RECEIPT=" + json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
-            return 0 if result.get("status") == "succeeded" else 1
-        if args.scenario_file:
-            if args.op != "apply":
-                print("--scenario-file is valid only with mautic-upgrade apply")
-                return 2
-            cfg = load_config(args.config)
-
-            def rescan_after_scenario():
-                inventory = InstanceInventory(cfg.state_db_path)
-                try:
-                    count = inventory.rescan(cfg, preserve_manual=True)
-                finally:
-                    inventory.conn.close()
-                return {"status": "succeeded", "discovered_count": int(count)}
-
-            result = execute_local_file(
-                cfg,
-                scenario_file=str(args.scenario_file),
-                expected_sha256=str(args.scenario_sha256),
-                root=str(args.root or "") or None,
-                inventory_rescan=rescan_after_scenario,
-            )
-            if result.get("status") == "succeeded":
-                _push_state_after_change(cfg, "mautic-upgrade-scenario-apply")
-            print("MCD_MAUTIC_UPGRADE_SCENARIO_RECEIPT=" + json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
-            return 0 if result.get("status") == "succeeded" else 1
-        if args.patch_plan_file:
-            if args.patch_plan_json:
-                raise RuntimeError("Choose exactly one patch plan transport")
-            from mcd_agent.mautic_patch_resolution import read_plan_file
-            args.patch_plan_json = read_plan_file(args.patch_plan_file, args.patch_plan_sha256)
-        if args.mcc_preflighted_single_instance and args.op != "apply":
-            print("--mcc-preflighted-single-instance is valid only with mautic-upgrade apply")
-            return 2
-        cfg = load_config(args.config)
-        note = maybe_notify_update(cfg)
-        if note:
-            print(f"NOTICE: {note}")
-        if args.op == "check":
-            return run_upgrade_check(cfg, args.root)
-        if args.op == "preflight":
-            return run_upgrade_preflight(
-                config=cfg,
-                root=args.root,
-                mode=args.mode,
-                target_override=str(args.target or "").strip() or None,
-                repair_plan_json=str(args.repair_plan_json or "").strip() or None,
-                with_system_upgrade=bool(args.with_system_upgrade),
-            )
-        if args.op == "composer-prepare":
-            return run_upgrade_composer_prepare(
-                config=cfg,
-                root=args.root,
-                mode=args.mode,
-                target_override=str(args.target or "").strip() or None,
-                with_system_upgrade=bool(args.with_system_upgrade),
-            )
-        if args.op == "authorize-repair":
-            if not args.target or not args.repair_plan_json or not args.backup_manifest_path:
-                print("authorize-repair requires --target, --repair-plan-json and --backup-manifest-path")
-                return 2
-            return run_upgrade_authorize_repair(
-                config=cfg,
-                root=args.root,
-                target_override=str(args.target or "").strip(),
-                repair_plan_json=str(args.repair_plan_json),
-                backup_manifest_path=str(args.backup_manifest_path),
-                key_path=str(args.repair_auth_key_file or "/etc/mcd/mcc-operation-signing.key"),
-                output_path=str(args.repair_auth_output_file or "").strip() or None,
-            )
-        if args.op == "interactive":
-            rc = run_upgrade_interactive(cfg, args.root)
-            if rc == 0:
-                _push_state_after_change(cfg, "mautic-upgrade-interactive")
-            return rc
-        try:
-            rc = run_upgrade_apply(
-                config=cfg,
-                root=args.root,
-                mode=args.mode,
-                yes=bool(args.yes),
-                do_backup=bool(args.backup),
-                with_system_upgrade=bool(args.with_system_upgrade),
-                target_override=str(args.target or "").strip() or None,
-                allow_minor=bool(args.allow_minor),
-                allow_major=bool(args.allow_major),
-                allow_release_transition=bool(args.allow_release_transition),
-                mcc_release_authorization_context_file=str(args.mcc_release_authorization_context_file or ""),
-                mcc_release_authorization_context_sha256=str(args.mcc_release_authorization_context_sha256 or ""),
-                patch_plan_json=str(args.patch_plan_json or "") or None,
-                patch_run_id=str(args.patch_run_id or "") or None,
-                repair_plan_json=str(args.repair_plan_json or "") or None,
-                repair_auth_context_file=str(args.repair_auth_context_file or "") or None,
-                patch_backup_context_file=str(args.patch_backup_context_file or "") or None,
-                repair_auth_key_file=str(args.repair_auth_key_file or "/etc/mcd/mcc-operation-signing.key"),
-                mcc_preflighted_single_instance=bool(args.mcc_preflighted_single_instance),
-                prepared_target_json=str(args.prepared_target_json or "") or None,
-                prepared_target_file=str(args.prepared_target_file or "") or None,
-                prepared_target_sha256=str(args.prepared_target_sha256 or ""),
-            )
-        except Exception as exc:
-            _emit_direct_mautic_upgrade_receipt(
-                status="failed",
-                exit_code=1,
-                target_version=str(args.target or ""),
-                error=exc,
-            )
-            return 1
-        if rc == 0:
-            _emit_direct_mautic_upgrade_receipt(
-                status="succeeded",
-                exit_code=0,
-                target_version=str(args.target or ""),
-            )
-        else:
-            _emit_direct_mautic_upgrade_receipt(
-                status="failed",
-                exit_code=int(rc),
-                target_version=str(args.target or ""),
-                error=MauticUpgradeApplyError(
-                    "upgrade_apply",
-                    f"upgrade_returned_nonzero:{int(rc)}",
-                    "ReturnCode",
-                ),
-            )
-        if rc == 0:
-            _push_state_after_change(cfg, "mautic-upgrade-apply")
-        return rc
 
     if args.cmd == "interactive":
         cfg = load_config(args.config)

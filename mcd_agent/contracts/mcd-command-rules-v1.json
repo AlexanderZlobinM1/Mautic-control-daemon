@@ -1,0 +1,16 @@
+{
+  "schema": "mcd-command-rules-v1",
+  "contract_version": "1.0",
+  "ownership": {
+    "mcc": "Publishes the immutable scenario bundle and this sidecar.",
+    "mcd": "Verifies the bundle, binds allowlisted providers, launches one executable, and transports its bounded terminal receipt."
+  },
+  "requirements": [
+    "A command is registered only from a complete verified local bundle.",
+    "Missing or corrupt rules fail closed before materialization or mutation.",
+    "Caller inputs are typed and unknown arguments are rejected.",
+    "Executable argv is constructed only from declared provider bindings.",
+    "The executable emits one mcd-self-hosted-terminal-receipt-v2 JSON line."
+  ],
+  "offline": "A verified local bundle executes without MCC transport or credentials."
+}

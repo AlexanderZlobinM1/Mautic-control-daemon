@@ -197,22 +197,21 @@
       "reason": "Mautic bin/console operation belongs to MCD; existing defect repair deferred"
     },
     {
-      "path": "mcd_agent/mautic_upgrade.py",
-      "function": "run_upgrade_apply",
-      "line": 2232,
-      "classification": "SPLIT",
+      "path": "mcd_agent/scenario_command_runtime.py",
+      "function": "execute",
+      "classification": "KEEP",
       "lexical_name_callers": [
         {
-          "path": "mcd_agent/mautic_upgrade.py",
-          "line": 2861
+          "path": "mcd_agent/cli.py",
+          "line": "dynamic rules command dispatch"
         },
         {
-          "path": "mcd_agent/cli.py",
-          "line": 3467
+          "path": "mcd_agent/commercial_primitives.py",
+          "line": "generic scenario primitive"
         }
       ],
-      "caller_resolution": "static name matches; aliases/dynamic dispatch not exhaustive",
-      "reason": "retain direct Mautic commands and agent orchestration; externalize concrete OS recipes only; existing defect repair deferred"
+      "caller_resolution": "rules-declared command identity and verified local bundle only",
+      "reason": "MCD owns generic rules validation, provider binding, bounded launch and terminal receipt transport; scenario owns concrete upgrade steps"
     },
     {
       "path": "mcd_agent/mautic_image_install.py",

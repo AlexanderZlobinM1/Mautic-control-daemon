@@ -91,142 +91,58 @@ MCC через существующий `record_mautic_patch_evidence`; stdout m
 успех без фактической проверки. Повторный запуск использует тот же immutable
 plan и остаётся идемпотентным.
 
-### Mautic 7 upgrade scenario
+### MCD 1.7 generic rules runtime
 
-Для MCD 1.7 кнопка Mautic upgrade вызывает стандартную capability
-`mautic_upgrade`, command `apply`, и передаёт короткую команду с
-`instance_uid`; CLI/API также может передать один exact stable `target`. MCC не
-передаёт в командном payload сценарий, SHA, target, patch plan или CLI flags.
-UID разрешается по текущему зарегистрированному локальному inventory MCD.
-Ручная регистрация через `mcd-cli instances add` является таким же текущим
-инстансом, как autodiscovered запись, и не требует повторного обнаружения
-домена/vhost перед upgrade. Неизвестный или неоднозначный UID блокируется.
-MCD получает latest-compatible scenario через обычный ответ MCC на
-`/api/v1/agent/state`: MCC возвращает `control.scenario_sync` с семейством,
-манифестом и точными SHA/размерами пакетов. MCD принимает этот блок внутри
-state-push, а не через второй upgrade API. Если полный runtime manifest и все
-объекты уже есть в локальном кеше, MCD не делает GET/HEAD; иначе скачивает
-только отсутствующие или повреждённые объекты по authenticated HTTPS, проверяет
-размер и SHA, собирает staging-каталог и атомарно активирует его как
-`<mcd-install>/runtime/scenario`. В следующем state-push MCD возвращает
-`scenario_runtime`; MCC прекращает повторную выдачу неизменившегося каталога.
-`runtime/scenario` является отдельным mutable artifact-cache: release manifest
-по-прежнему строго запрещает любые другие неперечисленные файлы, а scenario
-cache допускается только как реальный локальный каталог и проверяется своим
-manifest/size/SHA перед использованием. При штатном обновлении MCD этот каталог
-переносится в новый runtime до атомарного switch, поэтому последний проверенный
-сценарий сохраняется для offline-запуска после restart/update.
+MCD 1.7 не знает команду сценария заранее. При старте CLI и commercial worker
+читают только локальный verified scenario bundle: manifest, размеры/SHA всех
+файлов и `command_rules` sidecar (`mcd-command-rules-v1`). Если bundle или
+sidecar отсутствует, повреждён или не прошёл схему, команда не регистрируется
+и argparse возвращает unknown command до materialize/runner/мутации. MCC
+остаётся только транспортом синхронизации; локальный предварительно
+установленный bundle работает офлайн и не требует credentials или GET/HEAD.
 
-Без `target` MCD оценивает только упорядоченный список
-`upgrade_transition.eligible_targets`, синхронизированный MCC. Каждый кандидат
-должен одновременно содержать опубликованный standalone scenario,
-совместимое опубликованное matrix edge, опубликованный asset и успешный
-preflight, привязанные к точным source/target версиям. MCD не знает release
-lines, не сортирует и не достраивает targets, не использует fallback и не
-запускает legacy resolver или второй executor. Если eligible publication нет,
-операция завершается успешным non-mutating receipt
-`status=no_update_available`, `current_version` и
-`reason=no_eligible_published_scenario`. Явный target проверяется тем же
-списком; отсутствующий в нём target даёт тот же no-update receipt, а равный
-или меньший — `reason=downgrade_forbidden`. До materialize и runner всегда
-сохраняется отсутствие мутаций; receipt сохраняет `requested_target` и
-`resolved_target`.
+Rules sidecar единолично объявляет tokens, typed caller inputs, allowlisted
+providers, target policy, context-to-argv bindings, executable pin и terminal
+receipt contract. MCD вычисляет providers из зарегистрированного instance,
+локального catalog closure и runtime facts, проверяет declared target policy,
+запускает один pinned executable через existing supervisor и передаёт наружу
+только его bounded `mcd-self-hosted-terminal-receipt-v2`. MCD не содержит
+scenario-specific argv, patch/cache/backup/rollback executor или receipt
+adapter. Синхронизация добавляет/обновляет только свой verified bundle и не
+удаляет другие валидные preinstalled/manual bundles.
 
-Если MCC недоступен, текущий проверенный сценарий из локального каталога
-считается последним и запускается. При доступном MCC MCD отдельно запрашивает
-актуальные патчи через существующий patch resolver, проверяет SHA каждого
-payload и заранее раскладывает их в персональную для инстанса папку `patches`.
-Только после завершения этой проверки запускается штатный upgrade handler;
-патч-план применяется им в канонических фазах после установки исходного
-Mautic.
+Текущая команда, если она объявлена rules, остаётся внешним CLI сценария:
+`mcd-cli mautic-upgrade apply --instance-uid <uid> [--target <version>]`.
+Само имя и регистрация получены из sidecar; без sidecar этой команды нет.
 
-Синхронизированный исполняемый сценарий запускается тем же MCD-owned
-`mcd-scenario-runner`; MCD передаёт ему только локально наблюдаемые UID/root,
-версию, тип установки, PHP/Composer paths и applicability digest. Сценарий
-содержит свои source/target steps и обязательные cache-clear/verification
-steps. При доступном MCC MCD отдельно запрашивает актуальные патчи через
-существующий patch resolver, проверяет SHA каждого payload и заранее
-раскладывает их в персональную для инстанса папку `patches`; после успешного
-сценария применяет выбранный immutable plan в штатной patch-фазе. Если MCC
-недоступен, последний проверенный локальный сценарий используется без нового
-набора патчей.
-`scenario_digest` — отдельный SHA канонического JSON без самого поля
-`scenario_digest`; он не является самоссылочным SHA полного файла.
+#### Совместимость со старыми receipt-ами
 
-MCD не создаёт второй upgrade executor. Он проверяет UID и application root,
-показывает принятые параметры в `MCD_MAUTIC_UPGRADE_SCENARIO_PARAMETERS`, затем
-использует существующий канонический контур `mcd-cli mautic-upgrade apply`
-(`mcd_agent.mautic_upgrade.run_upgrade_apply`) с тем же scheduler, backup,
-patch, migration, rollback и supervision поведением. После успешного upgrade
-тот же контур завершает cache clear, MCD перечитывает финальную версию и
-запускает inventory rescan.
+Старые release notes и исторические receipt-ы могут содержать прежние
+Mautic-specific названия, но они не являются активным MCD 1.7 execution path.
+Текущий код не импортирует старый adapter, не вызывает второй executor и не
+знает Mautic-команду без verified rules sidecar. Все новые вызовы проходят
+через generic registry, provider bindings и один supervised executable.
 
-Перед первым чтением версии прямой upgrade привязывает PHP executable и
-run-as user к выбранной зарегистрированной instance/runtime записи. Если
-`runtime_php_bin` и `runtime_user` объявлены при регистрации, они являются
-фактическим runtime-контрактом этого инстанса для всех шагов upgrade, включая
-Composer, cache clear и post-check; host-global defaults не могут их
-перезаписать. Неполная runtime-пара блокируется до первой мутации.
+Точный target берётся только из MCC-synchronized transition metadata. Кандидат
+допускается лишь при опубликованных scenario/matrix/asset и успешном preflight,
+связанными с observed source и target. Если eligible publication нет, MCD
+возвращает `no_update_available` до materialize и runner; равный или меньший
+explicit target получает `downgrade_forbidden`. При этом MCD не содержит
+release-line policy и не сортирует targets сам.
 
-Локальный `mcd-cli` и команда, пришедшая от MCC, используют этот же MCD
-executor и тот же `execute`-путь; различается только адаптер входа: локальный
-CLI может передать локально staged-файл, а MCC передаёт только `instance_uid`.
-MCC не выполняет upgrade, не дублирует cache clear, не передаёт сценарий или
-патчи и не выбирает другой алгоритм.
+Последний verified local bundle может выполняться офлайн. Синхронизация
+проверяет размер/SHA всей closure и атомарно добавляет только свой bundle,
+сохраняя другие валидные bundles. После проверки MCD запускает ровно один
+declared executable через bounded supervisor и передаёт наружу только один
+bounded terminal receipt; при ошибке сохраняются только разрешённые поля
+ошибки и безопасное runner evidence.
 
-Финальная проверка использует фактический HTTP origin текущего runtime, а не
-придумывает `https://<host>:443`. Для обычного доменного хоста MCD по-прежнему
-строго проверяет локальный origin через 127.0.0.1 с настоящими Host/SNI и затем
-внешний HTTPS. Для image/local runtime MCD сохраняет scheme и port из
-`site_url`, а при встроенном `php -S` читает его реальный bind из PID 1 и
-проверяет локальный HTTP endpoint на этом порту. AssetMapper manifest и все
-ссылочные assets проверяются через один успешно выбранный origin; отсутствие
-публичного домена означает только, что внешний probe неприменим, но локальная
-проверка остаётся обязательной. Это один post-upgrade алгоритм для локального
-CLI и MCC-вызова, без sandbox-исключений.
-
-Генерация AssetMapper и очистка cache являются идемпотентными завершающими
-операциями. Если Mautic временно возвращает ненулевой код сразу после замены
-Composer-зависимостей, MCD повторяет каждую такую операцию не более трёх раз с
-короткой паузой и фиксирует номер и результат каждой попытки в evidence. Только
-успешная попытка разрешает продолжение проверки manifest/assets; три неуспеха
-оставляют upgrade fail-closed и требуют rollback/разбора. Командный вывод при
-этом не попадает в публичный receipt.
-
-Terminal generic receipt обязан содержать те же scenario/instance bindings,
-CLI parameter projection, patch catalog/plan/payload SHA, фактическую версию,
-cache-clear result и inventory-rescan result. Mautic 6 этот capability не
-рекламирует и не использует.
-
-Если внешний upgrade-сценарий завершается ошибкой, MCD сохраняет в CLI receipt
-его уже проверенный и ограниченный terminal result: код и этап ошибки, exit code
-и безопасные evidence-маркеры MCD. Сырые stdout/stderr и секретные поля в
-receipt не переносятся. Ошибка сценария не должна схлопываться в общий статус,
-по которому невозможно отличить Composer, patch, cache и rescan этапы.
-
-Для `standalone-cli-v1` процесс по-прежнему печатает ровно один bounded JSON
-`mcd-self-hosted-terminal-receipt-v2`. При ненулевом exit code или
-`status=failed` MCD передаёт наружу только ограниченные строковые поля
-`error_code`, `failed_stage`, `error_type` и `reason` (с безопасным fallback
-`self_hosted_mcd_typed_scenario_failed`); исходные stdout/stderr, пути,
-секреты и полный диагностический объект не копируются в scenario result.
-
-Канонический прямой `mcd-cli mautic-upgrade apply`, который вызывает сценарий,
-сам всегда завершает выполнение marker-ом
-`MCD_MAUTIC_UPGRADE_RECEIPT`. При успехе marker фиксирует terminal success и
-target; при ошибке — фактический этап (`preflight`, maintenance, backup,
-source upgrade, AssetMapper, dependency restore, version/patch/system/post
-verification, cache или maintenance exit), bounded reason и exit code.
-Сценарий только переносит эти типизированные поля в свой terminal result; он не
-читает и не публикует сырой stdout/stderr и не угадывает причину по тексту.
-
-Разрешение Mautic application root для Composer split-layout проверяет сначала
-project root с `composer.json` и `bin/console`, затем `docroot/` или `public/` с
-валидированными `app/` и `plugins/`. Если в project root остался только
-`app/upgrade` и пустой `plugins/`, это известный wrapper residue и он не создаёт
-вторую кандидатуру: выбирается полный `docroot/` или `public/`. Настоящие две
-полные application-структуры остаются неоднозначными и блокируются; обычные
-root-only, docroot-only и symlink layouts сохраняют fail-closed semantics.
+Terminal receipt хранит только поля, объявленные sidecar-ом: bindings текущего
+инстанса, resolved target, bounded exit/error fields и безопасные evidence. Сырые
+stdout/stderr, секреты и произвольные поля дочернего процесса не копируются.
+При rc/status failure MCD обязан сохранить уже проверенный terminal receipt, а
+не заменить его общим `execution_failed`. Любой post-step, нужный конкретному
+сценарию, остаётся внутри executable и не дублируется в MCD.
 
 ### Stable instance UID and MCC wire identity
 

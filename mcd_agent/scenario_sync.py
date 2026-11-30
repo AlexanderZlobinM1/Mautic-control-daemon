@@ -358,6 +358,11 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
         parent = root.parent
         parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".scenario-sync-", dir=str(parent)))
+        if root.exists() and root.is_dir() and not root.is_symlink():
+            # State sync is an additive transport.  Preserve unrelated
+            # preinstalled/manual bundles while replacing only the rows in
+            # this verified MCC payload.
+            shutil.copytree(root, stage, dirs_exist_ok=True, symlinks=False)
         cached: list[str] = []
         downloaded: list[str] = []
         try:

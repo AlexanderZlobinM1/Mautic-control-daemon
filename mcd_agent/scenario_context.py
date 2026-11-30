@@ -1,0 +1,46 @@
+"""Observed instance context providers for catalog-declared scenarios."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+
+def provide(config: Any, instance_uid: str) -> dict[str, Any]:
+    from mcd_agent.instance_uid import canonical_instance_uid
+    from mcd_agent.inventory import InstanceInventory
+    from mcd_agent.install_type import detect_install_type
+    from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
+
+    inventory = InstanceInventory(str(config.state_db_path))
+    try:
+        matches = [
+            item for item in inventory.list_instances()
+            if canonical_instance_uid(str(getattr(item, "instance_uid", ""))) == instance_uid
+        ]
+    finally:
+        inventory.close()
+    if len(matches) != 1:
+        raise ValueError("scenario_context_instance_not_current")
+    install = matches[0]
+    root = str(getattr(install, "root", "") or "")
+    evidence = read_mautic_version_evidence_read_only(root)
+    source_version = str(evidence.get("version") or "").strip()
+    if not source_version:
+        raise ValueError("scenario_context_version_unavailable")
+    php_bin = str(getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php")
+    run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
+    domain = str(getattr(install, "primary_domain", "") or "").strip()
+    health_url = str(getattr(install, "health_url", "") or "").strip() or ("https://" + domain.rstrip("/") + "/s/login" if domain else "")
+    if not health_url:
+        raise ValueError("scenario_context_health_url_unavailable")
+    return {
+        "instance_uid": instance_uid,
+        "application_root": root,
+        "source_version": source_version,
+        "install_type": str(getattr(install, "install_type", "") or detect_install_type(root)),
+        "run_as_user": run_as_user,
+        "php_bin": php_bin,
+        "health_url": health_url,
+        "composer_bin": str(getattr(install, "composer_bin", "") or getattr(config, "composer_bin", "") or ""),
+    }

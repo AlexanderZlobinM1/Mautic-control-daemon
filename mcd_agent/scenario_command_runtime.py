@@ -1,0 +1,215 @@
+"""Generic runtime for commands declared by a verified scenario rules sidecar."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping
+
+from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, RunnerExecutionError, RunnerTimeoutError
+from mcd_agent.scenario_context import provide
+from mcd_agent.scenario_rules import (
+    ScenarioRulesError,
+    bind_context,
+    capability_id,
+    command_identity,
+    load_local_command_rules,
+    load_rules_file,
+    translate_argv,
+    validate_command_inputs,
+)
+
+
+def _semver(value: object) -> tuple[int, int, int] | None:
+    try:
+        parts = tuple(int(part) for part in str(value).split("."))
+    except (TypeError, ValueError):
+        return None
+    return parts if len(parts) == 3 else None
+
+
+def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Any], Path, Path, Path, Path | None]:
+    catalog_path = Path(str(record["catalog_path"]))
+    manifest = json.loads(catalog_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != "mcc-standalone-scenario-manifest-v1":
+        raise ScenarioRulesError("scenario_rules_bundle_invalid")
+    publication = manifest.get("publication")
+    if not isinstance(publication, Mapping) or publication.get("status") not in {"published", "active", "verified", "ready"}:
+        raise ScenarioRulesError("scenario_rules_bundle_not_published")
+    entrypoint_ref = manifest.get("entrypoint")
+    if not isinstance(entrypoint_ref, Mapping) or entrypoint_ref.get("executable") is not True:
+        raise ScenarioRulesError("scenario_rules_entrypoint_not_executable")
+    stage = tempfile.TemporaryDirectory(prefix="mcd-scenario-")
+    root = Path(stage.name)
+    copied: dict[str, Path] = {}
+    try:
+        for item in manifest.get("files", []):
+            if not isinstance(item, Mapping):
+                raise ScenarioRulesError("scenario_rules_bundle_invalid")
+            relative = str(item.get("path") or "")
+            source = catalog_path.parent / relative
+            if source.is_symlink() or not source.is_file():
+                raise ScenarioRulesError("scenario_rules_bundle_missing_file")
+            raw = source.read_bytes()
+            if type(item.get("size")) is not int or len(raw) != item["size"] or hashlib.sha256(raw).hexdigest() != str(item.get("sha256") or ""):
+                raise ScenarioRulesError("scenario_rules_bundle_integrity_mismatch")
+            destination = root / relative
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            destination.write_bytes(raw)
+            destination.chmod(0o700 if item.get("executable") is True or relative == str(manifest["entrypoint"]["path"]) else 0o600)
+            copied[relative] = destination
+        entrypoint_rel = str(manifest["entrypoint"]["path"])
+        entrypoint = copied.get(entrypoint_rel)
+        bundle_manifest_path = Path(str(record.get("bundle_manifest_path") or ""))
+        bundle_manifest = json.loads(bundle_manifest_path.read_text(encoding="utf-8")) if bundle_manifest_path.is_file() else {}
+        rules_ref = bundle_manifest.get("command_rules") if isinstance(bundle_manifest, Mapping) else None
+        rules_rel = str(rules_ref.get("file") or "") if isinstance(rules_ref, Mapping) else ""
+        rules_source = bundle_manifest_path.parent / rules_rel if rules_rel else None
+        rules_path = root / rules_rel if rules_rel else None
+        if entrypoint is None or rules_path is None or rules_source is None or not rules_source.is_file():
+            raise ScenarioRulesError("scenario_rules_bundle_invalid")
+        rules_raw = rules_source.read_bytes()
+        rules_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rules_path.write_bytes(rules_raw)
+        rules_path.chmod(0o600)
+        rules = load_rules_file(rules_path, expected_sha256=str(rules_ref.get("sha256") or ""), expected_size=int(rules_ref.get("size") or 0))
+        patch_ref = manifest.get("patch_catalog")
+        patch_rel = str(patch_ref.get("path") or "") if isinstance(patch_ref, Mapping) else str(patch_ref or "")
+        patch_catalog = copied.get(patch_rel)
+        if patch_catalog is None:
+            raise ScenarioRulesError("scenario_rules_patch_catalog_missing")
+        zip_catalog = next((path for name, path in copied.items() if name.endswith("zip-artifact-catalog.json")), None)
+        (root / "standalone-manifest.json").write_bytes(catalog_path.read_bytes())
+        return stage, {"manifest": manifest, "rules": rules}, entrypoint, rules_path, patch_catalog, zip_catalog
+    except Exception:
+        stage.cleanup()
+        raise
+
+
+def _transition_candidates(transition: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    raw = transition.get("eligible_targets") or transition.get("candidates") or transition.get("eligible")
+    return [item for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+
+
+def _status_ok(value: Any, accepted: set[str]) -> bool:
+    return isinstance(value, Mapping) and str(value.get("status") or "").strip().lower() in accepted
+
+
+def _transition_candidate_ok(candidate: Mapping[str, Any], *, source_version: str, target: str) -> bool:
+    if str(candidate.get("status") or "eligible").strip().lower() not in {"eligible", "published", "active", "ready"}:
+        return False
+    if str(candidate.get("source_version") or source_version) != source_version:
+        return False
+    for names, accepted in (
+        (("scenario", "standalone_scenario"), {"published", "active", "verified", "ready"}),
+        (("matrix", "compatibility_matrix"), {"compatible", "published", "active", "verified", "ready"}),
+        (("asset", "assets"), {"published", "active", "verified", "ready"}),
+        (("preflight", "upgrade_preflight"), {"ready", "succeeded", "passed", "pass"}),
+    ):
+        evidence = next((candidate.get(name) for name in names if candidate.get(name) is not None), None)
+        if not isinstance(evidence, Mapping) or not _status_ok(evidence, accepted):
+            return False
+        if str(evidence.get("source_version") or source_version) != source_version or str(evidence.get("target_version") or target) != target:
+            return False
+    return True
+
+
+def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], source_version: str, install_type: str, requested: str) -> str | None:
+    source = _semver(source_version)
+    if source is None:
+        raise ScenarioRulesError("scenario_rules_source_version_invalid")
+    candidates: list[str] = []
+    transition_values = _transition_candidates(transition)
+    source_items = transition_values if transition_values else [item for item in manifest.get("targets", []) if isinstance(item, Mapping)]
+    for item in source_items:
+        if not isinstance(item, Mapping):
+            continue
+        target = str(item.get("target_version") or item.get("version") or "").strip()
+        parsed = _semver(target)
+        if parsed is None or parsed <= source:
+            continue
+        source_line = str(item.get("source_line") or "").strip()
+        if source_line and source_line != f"{source[0]}.{source[1]}":
+            continue
+        types = item.get("install_types") or item.get("install_type")
+        if isinstance(types, str):
+            types = [types]
+        if isinstance(types, list) and types and install_type not in types:
+            continue
+        if transition_values and not _transition_candidate_ok(item, source_version=source_version, target=target):
+            continue
+        candidates.append(target)
+    if requested:
+        return requested if requested in candidates else None
+    return max(candidates, key=lambda value: _semver(value) or (0, 0, 0), default=None)
+
+
+def launch(*, rules: Mapping[str, Any], entrypoint: Path, command_inputs: Mapping[str, Any], providers: Mapping[str, Mapping[str, Any]], runner: Any, cwd: str) -> Mapping[str, Any]:
+    context = bind_context(rules, command_inputs=command_inputs, providers=providers)
+    argv = translate_argv(rules, entrypoint=entrypoint, context=context)
+    result = runner.run_typed_cli(argv=argv, cwd=cwd)
+    receipt = result.get("runner") if isinstance(result, Mapping) else None
+    if not isinstance(receipt, Mapping):
+        return {"status": "failed", "reason": "scenario_terminal_receipt_missing"}
+    status = str(receipt.get("status") or "").strip().lower()
+    if status not in {"succeeded", "failed"}:
+        return {"status": "failed", "reason": "scenario_terminal_receipt_status_invalid"}
+    return {"status": status, "runner": result, "terminal_receipt": dict(receipt)}
+
+
+def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = None, scenario_resolver: Any = None, inventory_rescan: Any = None) -> Mapping[str, Any]:
+    """Execute one command selected solely from the local verified rules registry."""
+    command = str((job.get("command") or {}).get("command_id") or "")
+    requested_capability = str((job.get("capability") or {}).get("capability_id") or "")
+    record = None
+    for candidate in load_local_command_rules(config):
+        rules = candidate["rules"]
+        if requested_capability == capability_id(rules) and command == command_identity(rules)[-1]:
+            record = candidate
+            break
+    if record is None:
+        return {"status": "failed", "reason": "scenario_command_not_registered"}
+    try:
+        value = validate_command_inputs(record["rules"], job.get("input") or {})
+        providers = provide(config, str(value["instance_uid"]))
+        requested_target = str(value.get("target") or "")
+        catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))
+        if not isinstance(catalog_manifest, Mapping):
+            raise ScenarioRulesError("scenario_rules_bundle_invalid")
+        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target)
+        if not target:
+            reason = "downgrade_forbidden" if requested_target and (_semver(requested_target) is not None and _semver(requested_target) <= (_semver(providers["source_version"]) or (0, 0, 0))) else "no_eligible_published_scenario"
+            return {"status": "no_update_available", "current_version": providers["source_version"], "requested_target": requested_target or None, "resolved_target": None, "reason": reason, "no_op": True}
+        stage, bundle, entrypoint, _rules_path, patch_catalog, zip_catalog = _materialize(record)
+        try:
+            target = _resolve_target(bundle["manifest"], record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target) or target
+            providers.update({
+                "target_version": target,
+                "scenario_catalog": str(stage.name) + "/standalone-manifest.json",
+                "patch_catalog": str(patch_catalog),
+                "zip_artifact_catalog": str(zip_catalog) if zip_catalog is not None else None,
+                "scenario_cache": None,
+                "patch_cache": None,
+                "zip_artifact_cache": None,
+                "run_id": str(job.get("job_id") or job.get("command_id") or "scenario"),
+            })
+            result = launch(
+                rules=record["rules"],
+                entrypoint=entrypoint,
+                command_inputs=value,
+                providers={"selected_instance": providers, "published_scenario_closure": providers, "runtime": providers, "target_resolver": {"latest_compatible_target": target}},
+                runner=ExternalProcessPolicy([], timeout_sec=int(getattr(config, "command_timeout_sec", 1800) or 1800)),
+                cwd=str(providers["application_root"]),
+            )
+            return {"status": result.get("status"), "scenario": {"id": record["scenario_id"], "revision": record["scenario_revision"]}, "requested_target": requested_target or None, "resolved_target": target, "terminal_receipt": result.get("terminal_receipt"), "runner": result.get("runner")}
+        finally:
+            stage.cleanup()
+    except RunnerExecutionError as exc:
+        result = getattr(exc, "result", None)
+        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_failed"))[:128], "terminal_receipt": dict(result) if isinstance(result, Mapping) else None, "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
+    except RunnerTimeoutError as exc:
+        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_timeout"))[:128], "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
+    except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError) as exc:
+        return {"status": "failed", "reason": str(getattr(exc, "code", None) or exc)[:256]}

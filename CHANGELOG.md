@@ -8968,6 +8968,14 @@
   checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
   rescans retry only transient lock errors with bounded backoff and close their
   handles explicitly; no WAL deletion or destructive checkpoint is used.
+## 1.7.64 - 2026-11-30
+
+- Replaced the hardcoded Mautic scenario route with a generic, locally verified
+  command-rules registry. Dynamic commands are registered only from an intact
+  offline bundle; target eligibility is read from MCC transition metadata before
+  materialization, and bounded terminal receipts are preserved on runner failure.
+  Removed the obsolete scenario adapter, Portal resolver and legacy contract.
+
 ## 1.7.63 - 2026-11-30
 
 - Treat legacy empty `segment_lazy_update_enabled` values from MCC as absent
