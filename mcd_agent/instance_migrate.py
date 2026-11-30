@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -20,9 +22,11 @@ from mcd_agent.backup import _run_mydumper, _run_myloader, _verify_dump_dir
 from mcd_agent.config import AgentConfig
 from mcd_agent.db import MauticDB
 from mcd_agent.install_readiness import collect_mautic_install_readiness
+from mcd_agent.instance_fallback import write_fallback
 from mcd_agent.inventory import InstanceInventory, ensure_seeded
 from mcd_agent.localphp import parse_local_php
 from mcd_agent.mautic_image_install import _mysql_admin_base, _mysql_exec, _quote_ident, _quote_sql
+from mcd_agent.mautic_patch_stage import application_root
 from mcd_agent.models import DBConfig
 from mcd_agent.models import MauticInstall
 from mcd_agent.nginx_external import write_nginx_vhost as _external_write_nginx_vhost
@@ -58,6 +62,115 @@ def _mcc_wire_host_name(config: AgentConfig) -> str:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_json_digest(value: dict[str, Any]) -> str:
+    raw = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _migration_provenance(result: dict[str, Any]) -> dict[str, str]:
+    """Create the stable migration binding before fallback receipts are added."""
+
+    bound = {key: value for key, value in result.items() if key not in {"instance_fallback", "instance_fallbacks"}}
+    return {
+        "migration_receipt_revision": str(result.get("schema") or "mcd-instance-migration-result-v1"),
+        "migration_receipt_digest": _canonical_json_digest(bound),
+    }
+
+
+def _local_migration_host(config: AgentConfig) -> str:
+    return _mcc_wire_host_name(config) or (socket.gethostname() or "localhost").strip() or "localhost"
+
+
+def _instance_at_root(config: AgentConfig, root: Path) -> MauticInstall | None:
+    inventory = InstanceInventory(config.state_db_path)
+    try:
+        for instance in inventory.list_instances():
+            try:
+                if Path(instance.root).resolve() == root.resolve():
+                    return instance
+            except OSError:
+                continue
+    finally:
+        inventory.close()
+    return None
+
+
+def _fallback_application_root(root: Path) -> Path:
+    try:
+        return application_root(root).resolve()
+    except Exception as exc:
+        raise RuntimeError("migration fallback application root is unavailable") from exc
+
+
+def _write_target_migration_fallback(
+    config: AgentConfig,
+    *,
+    target: Path,
+    domains: list[str],
+    install_type: str | None,
+    provenance: dict[str, str],
+) -> dict[str, Any]:
+    instance = _instance_at_root(config, target)
+    root = _fallback_application_root(target)
+    domain = str((instance.primary_domain if instance is not None else "") or (domains[0] if domains else "")).strip()
+    if not domain:
+        raise RuntimeError("migration fallback canonical domain is unavailable")
+    target_host = _local_migration_host(config)
+    return write_fallback(
+        canonical_domain=domain,
+        instance_uid=str(instance.instance_uid or "") if instance is not None else None,
+        instance_code=None,
+        application_root=str(root),
+        install_type=str((instance.install_type if instance is not None else "") or install_type or "unknown"),
+        local_host=target_host,
+        local_root=str(root),
+        active_host=target_host,
+        active_root=str(root),
+        role="active",
+        **provenance,
+    )
+
+
+def write_source_migration_fallback(
+    config: AgentConfig,
+    *,
+    source_root: str,
+    canonical_domain: str,
+    active_host: str,
+    active_root: str,
+    install_type: str | None,
+    migration_receipt_revision: str,
+    migration_receipt_digest: str,
+) -> dict[str, Any]:
+    """Write the source artifact binding after a completed target migration.
+
+    This is intentionally an explicit migration-finalization operation.  It
+    never discovers historical instances, infers DNS, or changes inventory.
+    """
+
+    inventory = InstanceInventory(config.state_db_path)
+    try:
+        ensure_seeded(inventory, config)
+        instance = _select_instance(inventory.list_instances(), source_root, host_name=_mcc_wire_host_name(config))
+    finally:
+        inventory.close()
+    root = _fallback_application_root(Path(instance.root))
+    return write_fallback(
+        canonical_domain=canonical_domain,
+        instance_uid=str(instance.instance_uid or "") or None,
+        instance_code=None,
+        application_root=str(root),
+        install_type=str(instance.install_type or install_type or "unknown"),
+        local_host=_local_migration_host(config),
+        local_root=str(root),
+        active_host=active_host,
+        active_root=str(Path(active_root).resolve()),
+        role="migration_artifact",
+        migration_receipt_revision=migration_receipt_revision,
+        migration_receipt_digest=migration_receipt_digest,
+    )
 
 
 def _run(args: list[str], *, timeout_sec: int = 30) -> tuple[int, str]:
@@ -1005,6 +1118,14 @@ def finalize_target_relay(
             timeout_sec=1800,
         )
         if bool(result.get("ok")) and bool(result.get("catchup_ok", True)):
+            provenance = _migration_provenance(dict(result))
+            result["instance_fallback"] = _write_target_migration_fallback(
+                config,
+                target=target,
+                domains=domains,
+                install_type=install_type,
+                provenance=provenance,
+            )
             _finish_migration_target(target)
         return result
     cert_live = _matching_live_certificate(domains, require_current=True)
@@ -1023,8 +1144,7 @@ def finalize_target_relay(
     health = _target_healthcheck(target)
     inv = InstanceInventory(config.state_db_path)
     instances = inv.rescan(config)
-    _finish_migration_target(target)
-    return {
+    result = {
         "schema": "mcd-instance-migration-result-v1",
         "ok": True,
         "catchup_ok": True,
@@ -1038,6 +1158,15 @@ def finalize_target_relay(
         "healthcheck_tail": health,
         "instances": instances,
     }
+    result["instance_fallback"] = _write_target_migration_fallback(
+        config,
+        target=target,
+        domains=domains,
+        install_type=install_type,
+        provenance=_migration_provenance(result),
+    )
+    _finish_migration_target(target)
+    return result
 
 
 def _dump_source_into_target(
@@ -1170,6 +1299,8 @@ def run_target_pull_migration(
     if not str(target).startswith("/"):
         raise RuntimeError("target root must be absolute")
     domains = _json_domains(domains_json)
+    if not domains:
+        raise RuntimeError("migration requires a canonical domain for fallback state")
     target_archive = _prepare_migration_target(
         target,
         domains=domains,
@@ -1317,6 +1448,39 @@ def run_target_pull_migration(
                 "instances": instances,
             }
         )
+        provenance = _migration_provenance(result)
+        target_application_root = _fallback_application_root(target)
+        source_fallback_raw = _remote_mcd(
+            source_ssh_user=source_ssh_user,
+            source_address=source_address,
+            source_ssh_port=source_ssh_port,
+            source_ssh_key_file=source_ssh_key_file,
+            args=[
+                "instance-migrate", "source-write-fallback",
+                "--root", source_root_clean,
+                "--canonical-domain", domains[0],
+                "--active-host", _local_migration_host(config),
+                "--active-root", str(target_application_root),
+                "--migration-receipt-revision", provenance["migration_receipt_revision"],
+                "--migration-receipt-digest", provenance["migration_receipt_digest"],
+                "--json",
+            ],
+            timeout_sec=120,
+        )
+        try:
+            source_fallback = json.loads(source_fallback_raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("source migration fallback receipt is invalid") from exc
+        if not isinstance(source_fallback, dict) or source_fallback.get("status") != "succeeded":
+            raise RuntimeError("source migration fallback receipt is unsuccessful")
+        target_fallback = _write_target_migration_fallback(
+            config,
+            target=target,
+            domains=domains,
+            install_type=None,
+            provenance=provenance,
+        )
+        result["instance_fallbacks"] = {"source": source_fallback, "target": target_fallback}
         _finish_migration_target(target)
         print("progress: 100 migration complete")
         return result

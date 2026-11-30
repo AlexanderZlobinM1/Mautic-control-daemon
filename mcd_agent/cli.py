@@ -109,6 +109,7 @@ from mcd_agent.instance_migrate import (
     stream_source_db,
     stream_source_files,
     stream_source_letsencrypt,
+    write_source_migration_fallback,
 )
 from mcd_agent.source_operation import source_operation_lease
 from mcd_agent.inventory import InstanceInventory, ensure_seeded
@@ -2783,6 +2784,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             "source-stream-files",
             "source-stream-db",
             "source-stream-letsencrypt",
+            "source-write-fallback",
             "target-preflight",
             "target-receive-files",
             "target-receive-letsencrypt",
@@ -2808,6 +2810,11 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     inst_migrate.add_argument("--runtime")
     inst_migrate.add_argument("--install-type")
     inst_migrate.add_argument("--image-ref")
+    inst_migrate.add_argument("--canonical-domain")
+    inst_migrate.add_argument("--active-host")
+    inst_migrate.add_argument("--active-root")
+    inst_migrate.add_argument("--migration-receipt-revision")
+    inst_migrate.add_argument("--migration-receipt-digest")
     inst_migrate.add_argument("--wipe-target", action="store_true")
     inst_migrate.add_argument("--wipe-target-db", action="store_true")
     inst_migrate.add_argument("--json", action="store_true")
@@ -5127,6 +5134,33 @@ def main() -> int:
 
     if args.cmd == "instance-migrate":
         cfg = load_config(args.config)
+        if args.op == "source-write-fallback":
+            missing = [
+                name
+                for name, value in {
+                    "root": args.root,
+                    "canonical-domain": args.canonical_domain,
+                    "active-host": args.active_host,
+                    "active-root": args.active_root,
+                    "migration-receipt-revision": args.migration_receipt_revision,
+                    "migration-receipt-digest": args.migration_receipt_digest,
+                }.items()
+                if not str(value or "").strip()
+            ]
+            if missing:
+                raise RuntimeError("missing required source-write-fallback arguments: " + ", ".join(missing))
+            payload = write_source_migration_fallback(
+                cfg,
+                source_root=str(args.root or "").strip(),
+                canonical_domain=str(args.canonical_domain or "").strip(),
+                active_host=str(args.active_host or "").strip(),
+                active_root=str(args.active_root or "").strip(),
+                install_type=str(args.install_type or "").strip() or None,
+                migration_receipt_revision=str(args.migration_receipt_revision or "").strip(),
+                migration_receipt_digest=str(args.migration_receipt_digest or "").strip(),
+            )
+            print(json.dumps(payload, ensure_ascii=True, indent=2))
+            return 0 if payload.get("status") == "succeeded" else 1
         if args.op == "source-stream-files":
             return stream_source_files(cfg, selector=args.root, output=sys.stdout.buffer)
         if args.op == "source-stream-db":

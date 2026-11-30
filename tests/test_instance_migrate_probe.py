@@ -403,6 +403,9 @@ class InstanceMigrateProbeTests(unittest.TestCase):
 
         def fake_remote_mcd(**kwargs):
             args = list(kwargs.get("args") or [])
+            if args[:2] == ["instance-migrate", "source-write-fallback"]:
+                events.append("source_fallback")
+                return '{"status":"succeeded","role":"migration_artifact"}'
             if "off" in args:
                 events.append("maintenance_off")
             else:
@@ -440,6 +443,8 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                 patch.object(instance_migrate, "_copy_letsencrypt", return_value=False),
                 patch.object(instance_migrate, "_external_write_nginx_vhost", return_value="/etc/nginx/sites-available/example.conf"),
                 patch.object(instance_migrate, "_target_healthcheck", return_value=[]),
+                patch.object(instance_migrate, "_fallback_application_root", side_effect=lambda root: Path(root)),
+                patch.object(instance_migrate, "_write_target_migration_fallback", return_value={"status": "succeeded", "role": "active"}),
                 patch.object(instance_migrate, "InstanceInventory", FakeInventory),
             ):
                 result = instance_migrate.run_target_pull_migration(
@@ -460,10 +465,58 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["source_maintenance_active"])
         self.assertTrue(result["source_maintenance_restored"])
+        self.assertEqual(result["instance_fallbacks"]["source"]["role"], "migration_artifact")
+        self.assertEqual(result["instance_fallbacks"]["target"]["role"], "active")
         self.assertEqual([x for x in events if x.startswith("db_import:")], ["db_import:single"])
         self.assertLess(events.index("maintenance_on"), events.index("db_import:single"))
         self.assertLess(events.index("db_import:single"), events.index("patch_db"))
         self.assertLess(events.index("patch_db"), events.index("maintenance_off"))
+        self.assertLess(events.index("maintenance_off"), events.index("source_fallback"))
+
+    def test_source_fallback_is_explicit_and_uses_only_migration_bindings(self) -> None:
+        instance = MauticInstall(
+            instance_uid="source-uid",
+            name="source-code",
+            root="/var/www/source/public_html",
+            console_path="/var/www/source/public_html/bin/console",
+            primary_domain="source.example.com",
+            install_type="composer",
+        )
+
+        class FakeInventory:
+            def __init__(self, _path: str) -> None:
+                self.closed = False
+
+            def list_instances(self):
+                return [instance]
+
+            def close(self):
+                self.closed = True
+
+        captured: dict[str, object] = {}
+        with (
+            patch.object(instance_migrate, "InstanceInventory", FakeInventory),
+            patch.object(instance_migrate, "ensure_seeded", return_value=None),
+            patch.object(instance_migrate, "_fallback_application_root", return_value=Path(instance.root)),
+            patch.object(instance_migrate, "_local_migration_host", return_value="source-host"),
+            patch.object(instance_migrate, "write_fallback", side_effect=lambda **kwargs: captured.update(kwargs) or {"status": "succeeded"}),
+        ):
+            receipt = instance_migrate.write_source_migration_fallback(
+                type("Cfg", (), {"state_db_path": "/tmp/mcd-state.sqlite", "mcc_host_name": "source-host"})(),
+                source_root=instance.root,
+                canonical_domain="example.com",
+                active_host="target-host",
+                active_root="/var/www/example/public_html",
+                install_type=None,
+                migration_receipt_revision="mcd-instance-migration-result-v1",
+                migration_receipt_digest="sha256:" + "a" * 64,
+            )
+
+        self.assertEqual(receipt["status"], "succeeded")
+        self.assertEqual(captured["role"], "migration_artifact")
+        self.assertEqual(captured["instance_uid"], "source-uid")
+        self.assertEqual(captured["local_host"], "source-host")
+        self.assertEqual(captured["active_host"], "target-host")
 
 
 

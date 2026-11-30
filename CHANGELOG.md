@@ -8968,6 +8968,14 @@
   checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
   rescans retry only transient lock errors with bounded backoff and close their
   handles explicitly; no WAL deletion or destructive checkpoint is used.
+## 1.7.66 - 2026-11-30
+
+- Added `mcd-instance-fallback-v1` for future successful instance migrations.
+  MCD atomically writes only static, root-owned target/source bindings beside
+  the application root and emits paired typed receipts.  The fallback is never
+  used for DNS, routine discovery, health, cache, metrics, or version state;
+  no historical instance is scanned or rewritten.
+
 ## 1.7.65 - 2026-11-30
 
 - Hardened equal-version runtime cleanup: a legacy `src` tree is accepted only

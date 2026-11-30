@@ -46,6 +46,11 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
         return {"ok": True, "catchup_ok": True, "adapter": name, "operation": operation}
 
     monkeypatch.setattr(instance_migrate, "run_runtime_adapter", fake_run)
+    monkeypatch.setattr(
+        instance_migrate,
+        "_write_target_migration_fallback",
+        lambda *_args, **_kwargs: {"status": "succeeded", "role": "active"},
+    )
     result = instance_migrate.finalize_target_relay(
         type("Config", (), {"state_db_path": str(tmp_path / "state.db")})(),
         target_root=str(tmp_path / "instances/newlook"),

@@ -1,0 +1,42 @@
+{
+  "schema": "mcd-instance-fallback-v1",
+  "purpose": "static migration recovery binding only",
+  "path": "<parent-of-application-root>/.mcd/instance-state.json",
+  "writer": {
+    "authority": "mcd",
+    "when": "only after successful migration completion",
+    "atomic": true,
+    "owner": "root:root",
+    "mode": "0600"
+  },
+  "roles": [
+    "active",
+    "migration_artifact"
+  ],
+  "payload_fields": [
+    "schema",
+    "canonical_domain",
+    "instance_uid",
+    "instance_code",
+    "application_root",
+    "install_type",
+    "local.host",
+    "local.root",
+    "active.host",
+    "active.root",
+    "role",
+    "provenance.migration_receipt_revision",
+    "provenance.migration_receipt_digest"
+  ],
+  "prohibited_payload_classes": [
+    "credentials",
+    "dns_state",
+    "live_state",
+    "cache",
+    "metrics",
+    "version",
+    "health"
+  ],
+  "read_policy": "explicit recovery fallback only; never DNS inference, routine inventory, health, cache, metrics, or version discovery",
+  "receipt_schema": "mcd-instance-fallback-receipt-v1"
+}
