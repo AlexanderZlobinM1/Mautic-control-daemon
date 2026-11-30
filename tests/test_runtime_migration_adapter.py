@@ -49,7 +49,7 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
     monkeypatch.setattr(
         instance_migrate,
         "_write_target_migration_fallback",
-        lambda *_args, **_kwargs: {"status": "succeeded", "role": "active"},
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("fallback must wait for completion")),
     )
     result = instance_migrate.finalize_target_relay(
         type("Config", (), {"state_db_path": str(tmp_path / "state.db")})(),
@@ -68,6 +68,8 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
     assert captured["target_db_password"] == "secret"
     assert captured["runtime"] == "docker"
     assert captured["install_type"] == "composer"
+    assert result["fallback_completion"]["schema"] == "mcd-instance-fallback-completion-v1"
+    assert result["fallback_completion"]["status"] == "ready"
 
 
 def test_runtime_adapter_failure_never_wipes_target(tmp_path: Path, monkeypatch) -> None:

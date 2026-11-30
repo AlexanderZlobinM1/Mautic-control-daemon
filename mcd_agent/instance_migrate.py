@@ -79,6 +79,21 @@ def _migration_provenance(result: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _fallback_completion(result: dict[str, Any]) -> dict[str, str]:
+    """Return the shared post-success binding for a discrete relay.
+
+    A relay's target-finalize stage deliberately does not write either static
+    fallback.  MCC invokes the two fixed-role completion operations only after
+    its target TLS/DNS and source-finalization gates both succeed.
+    """
+
+    return {
+        "schema": "mcd-instance-fallback-completion-v1",
+        "status": "ready",
+        **_migration_provenance(result),
+    }
+
+
 def _local_migration_host(config: AgentConfig) -> str:
     return _mcc_wire_host_name(config) or (socket.gethostname() or "localhost").strip() or "localhost"
 
@@ -114,7 +129,7 @@ def _write_target_migration_fallback(
 ) -> dict[str, Any]:
     instance = _instance_at_root(config, target)
     root = _fallback_application_root(target)
-    domain = str((instance.primary_domain if instance is not None else "") or (domains[0] if domains else "")).strip()
+    domain = str((domains[0] if domains else "") or (instance.primary_domain if instance is not None else "")).strip()
     if not domain:
         raise RuntimeError("migration fallback canonical domain is unavailable")
     target_host = _local_migration_host(config)
@@ -130,6 +145,35 @@ def _write_target_migration_fallback(
         active_root=str(root),
         role="active",
         **provenance,
+    )
+
+
+def write_target_migration_fallback(
+    config: AgentConfig,
+    *,
+    target_root: str,
+    canonical_domain: str,
+    install_type: str | None,
+    migration_receipt_revision: str,
+    migration_receipt_digest: str,
+) -> dict[str, Any]:
+    """Write the active target receipt after external migration completion.
+
+    This command is intentionally separate from ``target-finalize``.  It is
+    called only after MCC has accepted target TLS/DNS and source-finalization
+    receipts; it performs no discovery outside the exact supplied target root.
+    """
+
+    target = Path(target_root).resolve()
+    return _write_target_migration_fallback(
+        config,
+        target=target,
+        domains=[canonical_domain],
+        install_type=install_type,
+        provenance={
+            "migration_receipt_revision": migration_receipt_revision,
+            "migration_receipt_digest": migration_receipt_digest,
+        },
     )
 
 
@@ -1118,14 +1162,7 @@ def finalize_target_relay(
             timeout_sec=1800,
         )
         if bool(result.get("ok")) and bool(result.get("catchup_ok", True)):
-            provenance = _migration_provenance(dict(result))
-            result["instance_fallback"] = _write_target_migration_fallback(
-                config,
-                target=target,
-                domains=domains,
-                install_type=install_type,
-                provenance=provenance,
-            )
+            result["fallback_completion"] = _fallback_completion(dict(result))
             _finish_migration_target(target)
         return result
     cert_live = _matching_live_certificate(domains, require_current=True)
@@ -1158,13 +1195,7 @@ def finalize_target_relay(
         "healthcheck_tail": health,
         "instances": instances,
     }
-    result["instance_fallback"] = _write_target_migration_fallback(
-        config,
-        target=target,
-        domains=domains,
-        install_type=install_type,
-        provenance=_migration_provenance(result),
-    )
+    result["fallback_completion"] = _fallback_completion(result)
     _finish_migration_target(target)
     return result
 
@@ -1448,39 +1479,7 @@ def run_target_pull_migration(
                 "instances": instances,
             }
         )
-        provenance = _migration_provenance(result)
-        target_application_root = _fallback_application_root(target)
-        source_fallback_raw = _remote_mcd(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            args=[
-                "instance-migrate", "source-write-fallback",
-                "--root", source_root_clean,
-                "--canonical-domain", domains[0],
-                "--active-host", _local_migration_host(config),
-                "--active-root", str(target_application_root),
-                "--migration-receipt-revision", provenance["migration_receipt_revision"],
-                "--migration-receipt-digest", provenance["migration_receipt_digest"],
-                "--json",
-            ],
-            timeout_sec=120,
-        )
-        try:
-            source_fallback = json.loads(source_fallback_raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("source migration fallback receipt is invalid") from exc
-        if not isinstance(source_fallback, dict) or source_fallback.get("status") != "succeeded":
-            raise RuntimeError("source migration fallback receipt is unsuccessful")
-        target_fallback = _write_target_migration_fallback(
-            config,
-            target=target,
-            domains=domains,
-            install_type=None,
-            provenance=provenance,
-        )
-        result["instance_fallbacks"] = {"source": source_fallback, "target": target_fallback}
+        result["fallback_completion"] = _fallback_completion(result)
         _finish_migration_target(target)
         print("progress: 100 migration complete")
         return result

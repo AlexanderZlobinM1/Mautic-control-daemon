@@ -4,7 +4,7 @@
   "path": "<parent-of-application-root>/.mcd/instance-state.json",
   "writer": {
     "authority": "mcd",
-    "when": "only after successful migration completion",
+    "when": "only through source-write-fallback or target-write-fallback after MCC accepts target TLS/DNS and source-finalization receipts",
     "atomic": true,
     "owner": "root:root",
     "mode": "0600"
@@ -38,5 +38,13 @@
     "health"
   ],
   "read_policy": "explicit recovery fallback only; never DNS inference, routine inventory, health, cache, metrics, or version discovery",
+  "completion_schema": "mcd-instance-fallback-completion-v1",
+  "completion_order": [
+    "target-finalize succeeds and returns shared migration_receipt_revision/digest",
+    "MCC accepts target TLS/DNS and source-finalization receipts",
+    "source-write-fallback emits role=migration_artifact",
+    "target-write-fallback emits role=active",
+    "MCC finalizes central identity/artifact only after both fallback receipts"
+  ],
   "receipt_schema": "mcd-instance-fallback-receipt-v1"
 }

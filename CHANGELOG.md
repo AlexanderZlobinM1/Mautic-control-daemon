@@ -8971,10 +8971,12 @@
 ## 1.7.66 - 2026-11-30
 
 - Added `mcd-instance-fallback-v1` for future successful instance migrations.
-  MCD atomically writes only static, root-owned target/source bindings beside
-  the application root and emits paired typed receipts.  The fallback is never
-  used for DNS, routine discovery, health, cache, metrics, or version state;
-  no historical instance is scanned or rewritten.
+  `target-finalize` now returns a shared completion binding without writing
+  fallback state.  Only the subsequent explicit source/target completion
+  operations, after MCC accepts target TLS/DNS and source-finalization, write
+  static root-owned bindings and emit paired typed receipts.  The fallback is
+  never used for DNS, routine discovery, health, cache, metrics, or version
+  state; no historical instance is scanned or rewritten.
 
 ## 1.7.65 - 2026-11-30
 

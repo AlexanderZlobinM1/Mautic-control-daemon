@@ -1292,13 +1292,15 @@ Mautic-командой и execution lock, восстанавливает durabl
    примерами, но расширяется только через explicit MCD lock/barrier.
    Это правило проверяется source, behavioral-тестами, runtime-артефактом и
    target receipt; любое расхождение блокирует acceptance.
-   Успешная future instance migration additionally writes the static
-   `mcd-instance-fallback-v1` beside its application root.  The target writes
-   role `active`; the source writes role `migration_artifact`.  Both receipts
-   bind the same migration receipt revision/digest before MCC finalizes central
-   identity.  This is explicit recovery-only state: no historical scan or
-   rewrite is permitted, and it is never used for DNS inference, ordinary
-   discovery, health, cache, metrics, or version reads.
+   Успешный `target-finalize` выдаёт только shared completion binding.
+   Лишь после MCC acceptance target TLS/DNS и source-finalization отдельные
+   `source-write-fallback`/`target-write-fallback` записывают static
+   `mcd-instance-fallback-v1` рядом с application root: source получает роль
+   `migration_artifact`, target — `active`. Оба receipt bind-ят одинаковые
+   migration revision/digest до атомарного central identity finalization в
+   MCC. Это explicit recovery-only state: no historical scan or rewrite is
+   permitted, and it is never used for DNS inference, ordinary discovery,
+   health, cache, metrics, or version reads.
 9. `runtime.mcd_update_defer_during_campaigns` сохраняется только для
    backward-compatible чтения конфигурации и не меняет admission. Это правило
    проверяется одновременно source, tests, systemd unit и runtime receipt.

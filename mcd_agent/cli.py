@@ -110,6 +110,7 @@ from mcd_agent.instance_migrate import (
     stream_source_files,
     stream_source_letsencrypt,
     write_source_migration_fallback,
+    write_target_migration_fallback,
 )
 from mcd_agent.source_operation import source_operation_lease
 from mcd_agent.inventory import InstanceInventory, ensure_seeded
@@ -2785,6 +2786,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             "source-stream-db",
             "source-stream-letsencrypt",
             "source-write-fallback",
+            "target-write-fallback",
             "target-preflight",
             "target-receive-files",
             "target-receive-letsencrypt",
@@ -5155,6 +5157,29 @@ def main() -> int:
                 canonical_domain=str(args.canonical_domain or "").strip(),
                 active_host=str(args.active_host or "").strip(),
                 active_root=str(args.active_root or "").strip(),
+                install_type=str(args.install_type or "").strip() or None,
+                migration_receipt_revision=str(args.migration_receipt_revision or "").strip(),
+                migration_receipt_digest=str(args.migration_receipt_digest or "").strip(),
+            )
+            print(json.dumps(payload, ensure_ascii=True, indent=2))
+            return 0 if payload.get("status") == "succeeded" else 1
+        if args.op == "target-write-fallback":
+            missing = [
+                name
+                for name, value in {
+                    "target-root": args.target_root,
+                    "canonical-domain": args.canonical_domain,
+                    "migration-receipt-revision": args.migration_receipt_revision,
+                    "migration-receipt-digest": args.migration_receipt_digest,
+                }.items()
+                if not str(value or "").strip()
+            ]
+            if missing:
+                raise RuntimeError("missing required target-write-fallback arguments: " + ", ".join(missing))
+            payload = write_target_migration_fallback(
+                cfg,
+                target_root=str(args.target_root or "").strip(),
+                canonical_domain=str(args.canonical_domain or "").strip(),
                 install_type=str(args.install_type or "").strip() or None,
                 migration_receipt_revision=str(args.migration_receipt_revision or "").strip(),
                 migration_receipt_digest=str(args.migration_receipt_digest or "").strip(),
