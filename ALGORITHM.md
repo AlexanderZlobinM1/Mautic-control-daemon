@@ -3150,3 +3150,10 @@ busy readers make it a no-op. WAL deletion and `TRUNCATE` recovery are not
 part of the algorithm. Inventory discovery remains outside the write
 transaction, and only transient SQLite lock/busy failures are retried with
 bounded backoff. Running Mautic tasks are not interrupted.
+## Runtime capability compatibility (1.6.166)
+
+An empty or null legacy `segment_lazy_update_enabled` field from MCC is absent
+data, not a requested false value and not a persistent rejection. MCD drops
+only that legacy empty representation before remote apply and observation;
+explicit `true`/`false` values remain typed and authoritative. This prevents a
+stale MCC snapshot from producing a repeated invalid-runtime loop.

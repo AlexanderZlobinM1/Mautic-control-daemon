@@ -9226,3 +9226,8 @@
   bounded timeouts, automatic checkpoint threshold, non-blocking PASSIVE
   checkpointing, explicit inventory close, and bounded lock retry for rescan.
   No WAL deletion or destructive checkpoint is used.
+## 1.6.166 - 2026-11-30
+
+- Treat legacy empty `segment_lazy_update_enabled` values from MCC as absent
+  compatibility data instead of a rejected desired setting, preventing repeated
+  invalid-runtime warnings and ACK retries while preserving explicit booleans.
