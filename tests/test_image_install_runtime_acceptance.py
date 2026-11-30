@@ -30,6 +30,16 @@ def scenario(tmp_path, monkeypatch):
     monkeypatch.setattr(install, "_download", download)
     monkeypatch.setattr(install, "_safe_extract", extract)
     monkeypatch.setattr(install, "_mysql_exec", lambda *a, **kw: "")
+    monkeypatch.setattr(
+        install,
+        "_inspect_database_artifact",
+        lambda *a: {
+            "format": "mydumper",
+            "source_engine": "mariadb",
+            "target_engine": "mysql",
+            "target_engine_version": "8.4.13",
+        },
+    )
     monkeypatch.setattr(install, "_mysql_import_artifact", lambda *a: events.append("db"))
     monkeypatch.setattr(install, "_patch_local_php", lambda *a: events.append("config"))
     monkeypatch.setattr(install, "_run", lambda *a, **kw: (0, ""))
@@ -54,6 +64,15 @@ def test_publish_and_success_follow_prod_warmup_and_https_acceptance(scenario):
     assert events.index("config") < events.index("warm") < events.index("vhost") < events.index("https") < events.index("rescan")
     assert result["runtime_warmup"]["status"] == "ok"
     assert result["runtime_verification"]["http_status"] == 200
+    assert result["database_import"] == {
+        "format": "mydumper",
+        "source_engine": "mariadb",
+        "target_engine": "mysql",
+        "target_engine_version": "8.4.13",
+        "allocated_database": "baza_verify",
+        "allocated_database_user": "korisnik_verify",
+        "status": "imported",
+    }
 
 
 def test_warmup_failure_rolls_back_before_vhost_and_inventory(scenario, monkeypatch):

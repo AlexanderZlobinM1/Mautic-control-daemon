@@ -303,6 +303,22 @@ def _db_user_exists(name: str) -> bool:
     return bool(out.strip())
 
 
+def _database_engine_from_version(value: str) -> str:
+    """Classify only the local target engine; unknown values remain explicit."""
+
+    normalized = str(value or "").strip().lower()
+    if "mariadb" in normalized:
+        return "mariadb"
+    if "mysql" in normalized or re.match(r"^8\.[0-9]+(?:\.[0-9]+)?(?:[-+].*)?$", normalized):
+        return "mysql"
+    return "unknown"
+
+
+def _target_database_engine() -> tuple[str, str]:
+    version = str(_mysql_exec("SELECT VERSION()")).strip()
+    return _database_engine_from_version(version), version
+
+
 def _quote_ident(value: str) -> str:
     return "`" + str(value).replace("`", "``") + "`"
 
@@ -355,6 +371,13 @@ def _selected_php_bin(plan: ImageInstallPlan) -> str:
     return f"/usr/bin/php{plan.php_version}"
 
 
+def _certificate_lineage_exists(plan: ImageInstallPlan) -> bool:
+    return bool(
+        (_LETSENCRYPT_LIVE / plan.domain).exists()
+        or (_LETSENCRYPT_RENEWAL / f"{plan.domain}.conf").exists()
+    )
+
+
 def _preflight(plan: ImageInstallPlan) -> list[str]:
     problems: list[str] = []
     if os.geteuid() != 0:
@@ -387,8 +410,6 @@ def _preflight(plan: ImageInstallPlan) -> list[str]:
         problems.append(f"nginx vhost already exists: {site_avail}")
     if site_enabled.exists() or site_enabled.is_symlink():
         problems.append(f"nginx enabled symlink already exists: {site_enabled}")
-    if (_LETSENCRYPT_LIVE / plan.domain).exists() or (_LETSENCRYPT_RENEWAL / f"{plan.domain}.conf").exists():
-        problems.append(f"certificate already exists: {plan.domain}")
     try:
         if _db_exists(plan.db_name):
             problems.append(f"database already exists: {plan.db_name}")
@@ -418,6 +439,7 @@ def _rollback_failed_install(
     user_created: bool,
     resources_started: bool,
     mail_requested: bool,
+    certificate_created: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     if mail_requested:
@@ -441,7 +463,7 @@ def _rollback_failed_install(
 
         cert_dir = _LETSENCRYPT_LIVE / plan.domain
         renewal = _LETSENCRYPT_RENEWAL / f"{plan.domain}.conf"
-        if cert_dir.exists() or renewal.exists():
+        if certificate_created and (cert_dir.exists() or renewal.exists()):
             rc, out = _run_certbot(
                 ["certbot", "delete", "--cert-name", plan.domain, "--non-interactive"],
                 timeout_sec=120,
@@ -658,10 +680,99 @@ def _find_mydumper_dump_dir(root: Path) -> Path:
     return candidates[0]
 
 
+_MARIADB_ONLY_ON_MYSQL = (
+    (re.compile(r"\bWITH\s+SYSTEM\s+VERSIONING\b", re.IGNORECASE), "mariadb_system_versioning"),
+    (re.compile(r"\bPERIOD\s+FOR\s+SYSTEM_TIME\b", re.IGNORECASE), "mariadb_system_time_period"),
+    (re.compile(r"\bENGINE\s*=\s*ARIA\b", re.IGNORECASE), "mariadb_aria_engine"),
+)
+_MYSQL_ONLY_ON_MARIADB = (
+    (re.compile(r"\bSECONDARY_ENGINE(?:_ATTRIBUTE)?\b", re.IGNORECASE), "mysql_secondary_engine"),
+    (re.compile(r"\bENGINE_ATTRIBUTE\b", re.IGNORECASE), "mysql_engine_attribute"),
+    (re.compile(r"\bENGINE\s*=\s*NDB(?:CLUSTER)?\b", re.IGNORECASE), "mysql_ndb_engine"),
+)
+
+
+def _dump_source_engine(dump_dir: Path) -> str:
+    """Read an engine marker when the logical dump supplies one; never infer it."""
+
+    metadata_files = sorted(
+        (item for item in dump_dir.iterdir() if item.is_file() and item.name.lower().startswith("metadata")),
+        key=lambda item: item.name,
+    )
+    for path in metadata_files:
+        try:
+            sample = path.read_bytes()[:262144].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        engine = _database_engine_from_version(sample)
+        if engine != "unknown":
+            return engine
+    return "unknown"
+
+
+def _validate_dump_sql_compatibility(dump_dir: Path, *, target_engine: str) -> None:
+    """Reject only explicit engine-incompatible DDL before target DB creation."""
+
+    candidates = sorted(
+        (
+            item
+            for item in dump_dir.rglob("*.sql")
+            if item.is_file() and ("schema" in item.name.lower() or "trigger" in item.name.lower())
+        ),
+        key=lambda item: str(item),
+    )
+    checks = _MARIADB_ONLY_ON_MYSQL if target_engine == "mysql" else (
+        _MYSQL_ONLY_ON_MARIADB if target_engine == "mariadb" else ()
+    )
+    if not checks:
+        return
+    for path in candidates:
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise RuntimeError("database artifact schema cannot be read") from exc
+        for pattern, feature in checks:
+            if pattern.search(content):
+                raise RuntimeError(f"database artifact is incompatible with target engine: {feature}")
+
+
+def _inspect_database_artifact(cfg: AgentConfig, path: Path) -> dict[str, str]:
+    """Validate logical dump format/DDL before any target DB or filesystem mutation."""
+
+    target_engine, target_version = _target_database_engine()
+    if tarfile.is_tarfile(path):
+        with tempfile.TemporaryDirectory(prefix="mcd-image-db-inspect-") as td:
+            extract_root = Path(td)
+            with tarfile.open(path, "r:*") as tf:
+                _safe_extract(tf, extract_root)
+            dump_dir = _find_mydumper_dump_dir(extract_root)
+            source_engine = _dump_source_engine(dump_dir)
+            _validate_dump_sql_compatibility(dump_dir, target_engine=target_engine)
+        return {
+            "format": "mydumper",
+            "source_engine": source_engine,
+            "target_engine": target_engine,
+            "target_engine_version": target_version,
+        }
+    try:
+        with path.open("rb") as handle:
+            gzip_magic = handle.read(2) == b"\x1f\x8b"
+    except OSError as exc:
+        raise RuntimeError("database artifact cannot be read") from exc
+    if not gzip_magic:
+        raise RuntimeError("database artifact format is unsupported")
+    return {
+        "format": "mysql_sql_gzip",
+        "source_engine": "unknown",
+        "target_engine": target_engine,
+        "target_engine_version": target_version,
+    }
+
+
 def _mysql_import_mydumper_tar(cfg: AgentConfig, path: Path, db_name: str) -> None:
     with tempfile.TemporaryDirectory(prefix="mcd-image-db-mydumper-") as td:
         extract_root = Path(td)
-        with tarfile.open(path, "r:gz") as tf:
+        with tarfile.open(path, "r:*") as tf:
             _safe_extract(tf, extract_root)
         dump_dir = _find_mydumper_dump_dir(extract_root)
         rc, out = _run(
@@ -877,6 +988,8 @@ def _run_certbot_http01(plan: ImageInstallPlan) -> None:
         [
             "certbot",
             "--nginx",
+            "--cert-name",
+            plan.domain,
             "-d",
             plan.domain,
             "--non-interactive",
@@ -1064,6 +1177,7 @@ def install_from_image(
     if not str(cfg.mcc_token or "").strip():
         raise RuntimeError("mcc.token is not configured")
 
+    certificate_preexisting = _certificate_lineage_exists(plan)
     print(f"Preflight: domain={plan.domain} webroot={plan.webroot} db={plan.db_name}")
     problems = _preflight(plan)
     if problems:
@@ -1083,8 +1197,11 @@ def install_from_image(
         database_created = False
         user_created = False
         resources_started = False
+        certificate_created = False
         mail_requested = bool(mail_profile_id or own_mail)
         try:
+            print("Validating database artifact against the local target engine")
+            database_import = _inspect_database_artifact(cfg, db_artifact)
             print("Creating database and user")
             _mysql_exec(f"CREATE DATABASE {_quote_ident(plan.db_name)} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
             database_created = True
@@ -1152,6 +1269,7 @@ def install_from_image(
                 else:
                     print("Running certbot via nginx HTTP-01")
                     _run_certbot_http01(plan)
+                certificate_created = not certificate_preexisting
 
             if mail_profile_id:
                 print("Applying MCC mail profile")
@@ -1203,6 +1321,7 @@ def install_from_image(
                 database_created=database_created,
                 user_created=user_created,
                 resources_started=resources_started,
+                certificate_created=certificate_created,
                 mail_requested=mail_requested,
             )
             final_evidence_path = _persist_image_failure_evidence(
@@ -1235,6 +1354,16 @@ def install_from_image(
         "domain": plan.domain,
         "webroot": str(plan.webroot),
         "db_name": plan.db_name,
+        "database_import": {
+            **database_import,
+            "allocated_database": plan.db_name,
+            "allocated_database_user": plan.db_user,
+            "status": "imported",
+        },
+        "certificate": {
+            "status": "issued" if run_certbot else "skipped",
+            "preexisting_lineage": certificate_preexisting,
+        },
         "php_version": plan.php_version,
         "mail_mode": "own_host" if own_mail or mail_profile_id else "external",
         "mail_profile_id": str(mail_profile_id or ""),

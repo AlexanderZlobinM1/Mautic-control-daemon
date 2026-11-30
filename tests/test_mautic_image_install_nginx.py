@@ -79,6 +79,67 @@ class MauticImageInstallNginxTests(unittest.TestCase):
         self.assertEqual(sql[0], "DROP DATABASE IF EXISTS `baza_shop`")
         self.assertEqual(sql[1], "DROP USER IF EXISTS 'korisnik_shop'@'localhost'")
 
+    def test_existing_certificate_lineage_is_not_a_preflight_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = image_install.build_plan(
+                image_ref="default7", domain="shop.sales-snap.com", php_version="invalid"
+            )
+            live = root / "live" / plan.domain
+            renewal = root / "renewal" / f"{plan.domain}.conf"
+            live.mkdir(parents=True)
+            renewal.parent.mkdir(parents=True)
+            renewal.write_text("legacy", encoding="utf-8")
+            with (
+                patch.object(image_install, "_LETSENCRYPT_LIVE", root / "live"),
+                patch.object(image_install, "_LETSENCRYPT_RENEWAL", root / "renewal"),
+                patch.object(image_install, "_db_exists", return_value=False),
+                patch.object(image_install, "_db_user_exists", return_value=False),
+            ):
+                problems = image_install._preflight(plan)
+
+        self.assertFalse(any("certificate already exists" in item for item in problems))
+
+    def test_http01_certbot_selects_the_exact_domain_lineage(self) -> None:
+        plan = image_install.build_plan(
+            image_ref="default7", domain="shop.sales-snap.com", php_version="8.4"
+        )
+        with patch.object(image_install, "_run_certbot", return_value=(0, "")) as certbot:
+            image_install._run_certbot_http01(plan)
+
+        command = certbot.call_args.args[0]
+        self.assertEqual(command[:4], ["certbot", "--nginx", "--cert-name", plan.domain])
+        self.assertEqual(command[command.index("-d") + 1], plan.domain)
+
+    def test_rollback_preserves_preexisting_certificate_lineage(self) -> None:
+        plan = image_install.build_plan(
+            image_ref="default7", domain="shop.sales-snap.com", php_version="8.4"
+        )
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan.webroot = root / "site" / "public_html"
+            plan.webroot.mkdir(parents=True)
+            live = root / "live" / plan.domain
+            live.mkdir(parents=True)
+            with (
+                patch.object(image_install, "_LETSENCRYPT_LIVE", root / "live"),
+                patch.object(image_install, "_LETSENCRYPT_RENEWAL", root / "renewal"),
+                patch.object(image_install, "_run", side_effect=lambda args, **_kw: calls.append(args) or (0, "")),
+            ):
+                errors = image_install._rollback_failed_install(
+                    SimpleNamespace(),
+                    plan,
+                    database_created=False,
+                    user_created=False,
+                    resources_started=True,
+                    certificate_created=False,
+                    mail_requested=False,
+                )
+
+        self.assertEqual(errors, [])
+        self.assertFalse(any(command[:2] == ["certbot", "delete"] for command in calls))
+
     def test_composer_docroot_is_used_as_nginx_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "public_html"
@@ -317,6 +378,78 @@ class MauticImageInstallMysqlCredentialTests(unittest.TestCase):
 
 
 class MauticImageInstallSqlImportTests(unittest.TestCase):
+    def _mydumper_artifact(self, root: Path, *, metadata: str, schema: str) -> Path:
+        source = root / "dump"
+        source.mkdir()
+        (source / "metadata").write_text(metadata, encoding="utf-8")
+        (source / "mautic-schema.sql").write_text(schema, encoding="utf-8")
+        artifact = root / "database.tar.gz"
+        with tarfile.open(artifact, "w:gz") as archive:
+            archive.add(source, arcname="dump")
+        return artifact
+
+    def test_mydumper_mariadb_source_is_accepted_for_mysql_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            artifact = self._mydumper_artifact(
+                Path(td),
+                metadata="Server version: 10.11.8-MariaDB\n",
+                schema="CREATE TABLE `leads` (`id` bigint NOT NULL) ENGINE=InnoDB;\n",
+            )
+            with patch.object(image_install, "_target_database_engine", return_value=("mysql", "8.4.13")):
+                receipt = image_install._inspect_database_artifact(SimpleNamespace(), artifact)
+
+        self.assertEqual(
+            receipt,
+            {
+                "format": "mydumper",
+                "source_engine": "mariadb",
+                "target_engine": "mysql",
+                "target_engine_version": "8.4.13",
+            },
+        )
+
+    def test_mydumper_mysql_source_is_accepted_for_mariadb_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            artifact = self._mydumper_artifact(
+                Path(td),
+                metadata="Server version: MySQL 8.4.13\n",
+                schema="CREATE TABLE `leads` (`id` bigint NOT NULL) ENGINE=InnoDB;\n",
+            )
+            with patch.object(image_install, "_target_database_engine", return_value=("mariadb", "10.11.8-MariaDB")):
+                receipt = image_install._inspect_database_artifact(SimpleNamespace(), artifact)
+
+        self.assertEqual(receipt["source_engine"], "mysql")
+        self.assertEqual(receipt["target_engine"], "mariadb")
+
+    def test_mydumper_import_uses_only_allocated_target_database_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            artifact = self._mydumper_artifact(
+                Path(td),
+                metadata="Server version: 10.11.8-MariaDB\n",
+                schema="CREATE TABLE `leads` (`id` bigint NOT NULL) ENGINE=InnoDB;\n",
+            )
+            calls: list[list[str]] = []
+            with (
+                patch.object(image_install, "_myloader_base_args", return_value=["myloader"]),
+                patch.object(image_install, "_run", side_effect=lambda args, **_kw: calls.append(args) or (0, "")),
+            ):
+                image_install._mysql_import_mydumper_tar(SimpleNamespace(), artifact, "db_0000e")
+
+        command = calls[0]
+        self.assertEqual(command[command.index("-B") + 1], "db_0000e")
+        self.assertNotIn("baza_gmt", command)
+
+    def test_mydumper_incompatible_schema_fails_before_database_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            artifact = self._mydumper_artifact(
+                Path(td),
+                metadata="Server version: 10.11.8-MariaDB\n",
+                schema="CREATE TABLE `history` (`id` bigint) WITH SYSTEM VERSIONING;\n",
+            )
+            with patch.object(image_install, "_target_database_engine", return_value=("mysql", "8.4.13")):
+                with self.assertRaisesRegex(RuntimeError, "mariadb_system_versioning"):
+                    image_install._inspect_database_artifact(SimpleNamespace(), artifact)
+
     def test_generated_column_insert_is_rewritten_without_generated_value(self) -> None:
         sql = [
             "CREATE TABLE `ss_email_stats` (\n",

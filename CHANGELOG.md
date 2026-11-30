@@ -1,3 +1,16 @@
+## 1.6.167 - 2026-11-30
+
+- Corrected the generic Mautic image-install path.  A pre-existing Certbot
+  lineage no longer blocks preflight; after the new nginx vhost is in place,
+  MCD invokes ordinary noninteractive Certbot for the exact domain.  Rollback
+  never deletes a lineage that existed before the operation.
+- Validate a downloaded logical database artifact before allocating the target
+  database.  Mydumper restores always bind myloader to the MCC-allocated
+  target DB and report dump format, detected source engine (or `unknown`),
+  target engine and allocated DB in the receipt.  Explicit incompatible DDL
+  fails before filesystem/database mutation, while MariaDB/MySQL logical
+  mydumper restores remain portable.
+
 ## 1.6.164 - 2026-11-28
 
 - Add explicit continuous-ring and nightly-window admission modes for maintenance cleanup.

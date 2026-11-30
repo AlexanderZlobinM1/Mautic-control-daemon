@@ -2539,6 +2539,17 @@ identity. The legacy path without the pair remains only for existing standalone
 or historical compatibility flows. A successful receipt includes the same pair
 and the actual root, webroot, database name and database user.
 
+An existing Certbot lineage is not an image-install preflight conflict. Root,
+managed-vhost and MCC-allocated database ownership remain strict preflight
+checks. After the new HTTP vhost and imported runtime are ready, MCD invokes
+ordinary noninteractive Certbot for the exact requested domain and verifies its
+normal receipt; rollback deletes only a lineage created by this operation, not
+a lineage that predated it. Before creating the allocated database, MCD
+inspects the downloaded logical dump and validates explicit engine-incompatible
+DDL against the detected target engine. Mydumper restores always pass only the
+allocated target DB to myloader and return the dump format, detected source
+engine (or `unknown`), target engine and allocated DB in the terminal receipt.
+
 The DNS-01 path has one ordered publication gate: after certbot succeeds, MCD
 reads the issued `fullchain.pem`, verifies that it is current and covers the
 requested FQDN, writes the combined HTTP/HTTPS vhost, runs `nginx -t`, checks
