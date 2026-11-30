@@ -4411,3 +4411,10 @@ only SQLite `busy`/`locked` errors. Existing Mautic tasks are not stopped or
 rewritten. Inventory and task-store handles expose explicit close/context
 semantics, while restart reads the same durable rows after the normal WAL
 reconciliation path.
+## Runtime capability compatibility (1.7.63)
+
+An empty or null legacy `segment_lazy_update_enabled` field from MCC is absent
+data, not a requested false value and not a persistent rejection. MCD drops
+only that legacy empty representation before remote apply and observation;
+explicit `true`/`false` values remain typed and authoritative. This prevents a
+stale MCC snapshot from producing a repeated invalid-runtime loop.

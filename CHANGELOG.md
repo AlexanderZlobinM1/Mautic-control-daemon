@@ -8968,3 +8968,8 @@
   checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
   rescans retry only transient lock errors with bounded backoff and close their
   handles explicitly; no WAL deletion or destructive checkpoint is used.
+## 1.7.63 - 2026-11-30
+
+- Treat legacy empty `segment_lazy_update_enabled` values from MCC as absent
+  compatibility data instead of a rejected desired setting, preventing repeated
+  invalid-runtime warnings and ACK retries while preserving explicit booleans.

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 pytestmark = pytest.mark.usefixtures("installed_workload_data")
 
 from mcd_agent import daemon
+from mcd_agent.runtime_overrides import apply_remote_overrides, normalize_runtime_override_payload
 from mcd_agent.config import (
     apply_runtime_overrides, load_config, upsert_section_values,
     runtime_overrides_from_config_file, upsert_runtime_values,
@@ -155,4 +156,20 @@ def test_blank_without_lower_value_is_not_advertised_as_local_change(tmp_path):
     assert restarted.segment_lazy_update_enabled is True
     assert restarted.monitored_email_parser_instance_settings == restored['monitored_email_parser_instance_settings']
     assert runtime_overrides_from_config_file(str(root)) == restored
+
+
+def test_legacy_empty_remote_lazy_capability_is_absent_not_rejected(tmp_path):
+    root = tmp_path / 'mcd.toml'
+    root.write_text('[profile]\nname="custom"\n')
+    cfg = load_config(str(root), allow_recover_from_mcc=False)
+    normalized, unsupported = normalize_runtime_override_payload(
+        {'segment_lazy_update_enabled': '', 'campaign_limit': 0}
+    )
+    assert normalized == {'campaign_limit': 0}
+    assert unsupported == []
+    applied = apply_remote_overrides(
+        cfg, {'segment_lazy_update_enabled': '', 'campaign_limit': 0}
+    )
+    assert 'segment_lazy_update_enabled' not in applied['blocked_keys']
+    assert applied['config'].campaign_limit == 0
 

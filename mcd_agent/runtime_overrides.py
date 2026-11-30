@@ -70,6 +70,23 @@ _SPECIAL_RING_RUNTIME_KEY = "segment_special_rings_v1"
 _RUNTIME_CAPABILITY_KEYS = frozenset({"segment_lazy_update_enabled"})
 
 
+def _drop_legacy_empty_runtime_values(values: dict[str, Any]) -> dict[str, Any]:
+    """Treat an old MCC empty capability field as absent, not as a setting.
+
+    Older MCC snapshots serialized the optional compatibility capability as an
+    empty string.  Keeping that value in the remote envelope makes every poll
+    look like a rejected desired change even though the local default is valid.
+    A real boolean remains authoritative; only the legacy empty representation
+    is removed before apply/observation.
+    """
+
+    if "segment_lazy_update_enabled" in values:
+        value = values["segment_lazy_update_enabled"]
+        if value is None or isinstance(value, str) and not value.strip():
+            values.pop("segment_lazy_update_enabled", None)
+    return values
+
+
 def _canonical_legacy_whitelist_value(value: object) -> object:
     if not isinstance(value, dict):
         return value
@@ -366,7 +383,7 @@ def normalize_runtime_override_payload(
     than acknowledging it as applied while silently dropping work.
     """
 
-    normalized = dict(runtime) if isinstance(runtime, dict) else {}
+    normalized = _drop_legacy_empty_runtime_values(dict(runtime) if isinstance(runtime, dict) else {})
     if _SPECIAL_RING_RUNTIME_KEY not in normalized:
         return normalized, []
     special = normalized.pop(_SPECIAL_RING_RUNTIME_KEY)
