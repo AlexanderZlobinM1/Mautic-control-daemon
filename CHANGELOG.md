@@ -8968,13 +8968,21 @@
   checkpoint threshold, and non-blocking PASSIVE checkpointing. Inventory
   rescans retry only transient lock errors with bounded backoff and close their
   handles explicitly; no WAL deletion or destructive checkpoint is used.
+## 1.7.67 - 2026-11-30
+
+- Corrected migration fallback ownership: the complete MCD-owned `.mcd`
+  namespace is now recursively private to the effective registered
+  Mautic/PHP runtime user and primary group.  The writer rejects unavailable
+  users, links and special objects rather than silently falling back to root.
+
 ## 1.7.66 - 2026-11-30
 
 - Added `mcd-instance-fallback-v1` for future successful instance migrations.
   `target-finalize` now returns a shared completion binding without writing
   fallback state.  Only the subsequent explicit source/target completion
   operations, after MCC accepts target TLS/DNS and source-finalization, write
-  static root-owned bindings and emit paired typed receipts.  The fallback is
+  static bindings owned by each instance's effective registered Mautic/PHP
+  runtime user and emit paired typed receipts.  The fallback is
   never used for DNS, routine discovery, health, cache, metrics, or version
   state; no historical instance is scanned or rewritten.
 

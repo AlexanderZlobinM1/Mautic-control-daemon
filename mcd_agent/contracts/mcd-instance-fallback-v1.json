@@ -6,7 +6,8 @@
     "authority": "mcd",
     "when": "only through source-write-fallback or target-write-fallback after MCC accepts target TLS/DNS and source-finalization receipts",
     "atomic": true,
-    "owner": "root:root",
+    "owner": "effective registered Mautic/PHP runtime user and primary gid, recursively across the MCD-owned .mcd namespace",
+    "directory_mode": "0700",
     "mode": "0600"
   },
   "roles": [

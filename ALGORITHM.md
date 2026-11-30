@@ -1296,7 +1296,9 @@ Mautic-командой и execution lock, восстанавливает durabl
    Лишь после MCC acceptance target TLS/DNS и source-finalization отдельные
    `source-write-fallback`/`target-write-fallback` записывают static
    `mcd-instance-fallback-v1` рядом с application root: source получает роль
-   `migration_artifact`, target — `active`. Оба receipt bind-ят одинаковые
+   `migration_artifact`, target — `active`; `.mcd` and its file belong to the
+   effective registered Mautic/PHP runtime user, never a hardcoded account.
+   Оба receipt bind-ят одинаковые
    migration revision/digest до атомарного central identity finalization в
    MCC. Это explicit recovery-only state: no historical scan or rewrite is
    permitted, and it is never used for DNS inference, ordinary discovery,

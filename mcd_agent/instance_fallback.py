@@ -2,7 +2,8 @@
 
 This module deliberately has no discovery, DNS, scheduler, cache, health or
 version logic.  A migration writes a small immutable identity binding only
-after its Mautic data path has succeeded.  Recovery consumers may read this
+after its Mautic data path has succeeded.  The effective Mautic/PHP runtime
+user owns the file so its recovery path can access it. Recovery consumers may read this
 file explicitly, but it must never be treated as a source of DNS truth.
 """
 
@@ -12,7 +13,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
+import stat
 import tempfile
 from typing import Any, Mapping
 
@@ -53,6 +56,65 @@ def _sha256(value: bytes) -> str:
 
 def _canonical_bytes(value: Mapping[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _owner(value: object) -> tuple[str, int, int]:
+    """Resolve the registered web-runtime identity without a fallback account."""
+
+    raw = _text(value, "instance_fallback_runtime_user_invalid", maximum=128)
+    try:
+        if re.fullmatch(r"[0-9]+:[0-9]+", raw):
+            uid_s, gid_s = raw.split(":", 1)
+            return raw, int(uid_s), int(gid_s)
+        if raw.isdigit():
+            account = pwd.getpwuid(int(raw))
+        else:
+            account = pwd.getpwnam(raw)
+    except KeyError as exc:
+        raise InstanceFallbackError("instance_fallback_runtime_user_unavailable") from exc
+    return raw, int(account.pw_uid), int(account.pw_gid)
+
+
+def _set_runtime_owner_tree(directory: Path, owner_uid: int, owner_gid: int) -> None:
+    """Make the MCD-owned ``.mcd`` namespace private to its runtime user.
+
+    This path is created and maintained exclusively by this module.  Reject
+    links and special files rather than following or changing an unexpected
+    object outside that namespace.
+    """
+
+    def _apply(path: Path, *, directory_entry: bool) -> None:
+        try:
+            metadata = path.lstat()
+        except OSError as exc:
+            raise InstanceFallbackError("instance_fallback_directory_invalid") from exc
+        expected = stat.S_ISDIR(metadata.st_mode) if directory_entry else stat.S_ISREG(metadata.st_mode)
+        if not expected or stat.S_ISLNK(metadata.st_mode):
+            raise InstanceFallbackError("instance_fallback_directory_invalid")
+        try:
+            os.chown(path, owner_uid, owner_gid, follow_symlinks=False)
+            path.chmod(0o700 if directory_entry else 0o600)
+        except OSError as exc:
+            raise InstanceFallbackError("instance_fallback_write_failed") from exc
+
+    def _walk(current: Path) -> None:
+        _apply(current, directory_entry=True)
+        try:
+            entries = list(os.scandir(current))
+        except OSError as exc:
+            raise InstanceFallbackError("instance_fallback_write_failed") from exc
+        for entry in entries:
+            child = Path(entry.path)
+            if entry.is_symlink():
+                raise InstanceFallbackError("instance_fallback_directory_invalid")
+            if entry.is_dir(follow_symlinks=False):
+                _walk(child)
+            elif entry.is_file(follow_symlinks=False):
+                _apply(child, directory_entry=False)
+            else:
+                raise InstanceFallbackError("instance_fallback_directory_invalid")
+
+    _walk(directory)
 
 
 def fallback_path(application_root: str | Path) -> Path:
@@ -124,13 +186,17 @@ def write_fallback(
     active_host: str,
     active_root: str,
     role: str,
+    runtime_user: str,
     migration_receipt_revision: str,
     migration_receipt_digest: str,
 ) -> dict[str, Any]:
-    """Atomically write a root-owned static migration fallback and receipt."""
+    """Atomically write a runtime-user-owned static migration fallback and receipt."""
 
     if os.geteuid() != 0:
         raise InstanceFallbackError("instance_fallback_root_required")
+    if role not in _ROLES:
+        raise InstanceFallbackError("instance_fallback_role_invalid")
+    owner_user, owner_uid, owner_gid = _owner(runtime_user)
     payload = _payload(
         canonical_domain=canonical_domain,
         instance_uid=instance_uid,
@@ -151,21 +217,19 @@ def write_fallback(
     if directory.exists() and (directory.is_symlink() or not directory.is_dir()):
         raise InstanceFallbackError("instance_fallback_directory_invalid")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chown(directory, 0, 0)
-    directory.chmod(0o700)
+    _set_runtime_owner_tree(directory, owner_uid, owner_gid)
     descriptor, temporary_name = tempfile.mkstemp(prefix=".instance-state.", dir=str(directory))
     temporary = Path(temporary_name)
     try:
         os.fchmod(descriptor, 0o600)
-        os.fchown(descriptor, 0, 0)
+        os.fchown(descriptor, owner_uid, owner_gid)
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        os.chown(path, 0, 0)
-        path.chmod(0o600)
+        _set_runtime_owner_tree(directory, owner_uid, owner_gid)
         try:
             directory_fd = os.open(directory, os.O_DIRECTORY)
             try:
@@ -189,6 +253,7 @@ def write_fallback(
         "path": str(path),
         "digest": "sha256:" + _sha256(raw),
         "role": role,
+        "owner": {"user": owner_user, "uid": owner_uid, "gid": owner_gid},
         "local": dict(payload["local"]),
         "active": dict(payload["active"]),
         "migration_receipt": dict(payload["provenance"]),

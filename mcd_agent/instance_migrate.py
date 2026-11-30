@@ -98,6 +98,13 @@ def _local_migration_host(config: AgentConfig) -> str:
     return _mcc_wire_host_name(config) or (socket.gethostname() or "localhost").strip() or "localhost"
 
 
+def _migration_runtime_user(config: AgentConfig, instance: MauticInstall | None) -> str:
+    user = str((instance.runtime_user if instance is not None else "") or getattr(config, "mautic_run_as_user", "") or "").strip()
+    if not user:
+        raise RuntimeError("migration fallback runtime user is unavailable")
+    return user
+
+
 def _instance_at_root(config: AgentConfig, root: Path) -> MauticInstall | None:
     inventory = InstanceInventory(config.state_db_path)
     try:
@@ -144,6 +151,7 @@ def _write_target_migration_fallback(
         active_host=target_host,
         active_root=str(root),
         role="active",
+        runtime_user=_migration_runtime_user(config, instance),
         **provenance,
     )
 
@@ -212,6 +220,7 @@ def write_source_migration_fallback(
         active_host=active_host,
         active_root=str(Path(active_root).resolve()),
         role="migration_artifact",
+        runtime_user=_migration_runtime_user(config, instance),
         migration_receipt_revision=migration_receipt_revision,
         migration_receipt_digest=migration_receipt_digest,
     )

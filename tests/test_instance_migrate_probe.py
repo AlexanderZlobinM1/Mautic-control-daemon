@@ -475,6 +475,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
             console_path="/var/www/source/public_html/bin/console",
             primary_domain="source.example.com",
             install_type="composer",
+            runtime_user="source-runtime",
         )
 
         class FakeInventory:
@@ -511,6 +512,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertEqual(captured["instance_uid"], "source-uid")
         self.assertEqual(captured["local_host"], "source-host")
         self.assertEqual(captured["active_host"], "target-host")
+        self.assertEqual(captured["runtime_user"], "source-runtime")
 
     def test_target_fallback_is_a_separate_post_success_operation(self) -> None:
         target = Path("/var/www/target/public_html")
@@ -521,6 +523,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
             console_path=str(target / "bin/console"),
             primary_domain="target.example.com",
             install_type="composer",
+            runtime_user="target-runtime",
         )
 
         class FakeInventory:
@@ -555,6 +558,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertEqual(captured["instance_uid"], "target-uid")
         self.assertEqual(captured["local_host"], "target-host")
         self.assertEqual(captured["active_host"], "target-host")
+        self.assertEqual(captured["runtime_user"], "target-runtime")
 
 
 
