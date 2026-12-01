@@ -190,6 +190,44 @@ def _docker_state() -> dict[str, Any]:
     }
 
 
+def _service_tool_state(
+    commands: tuple[str, ...],
+    services: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Return bounded install facts from the normal readiness collection.
+
+    This is intentionally an observation, not a package scan or a UI probe.
+    Command-line tools have no service state; daemon-backed components expose
+    ``active`` only after an existing systemd observation confirms it.
+    """
+    installed = False
+    version = ""
+    path = ""
+    for command in commands:
+        exists, observed = _cmd_version(command, ["--version"])
+        if not exists:
+            continue
+        installed = True
+        version = observed
+        path = shutil.which(command) or ""
+        break
+    result: dict[str, Any] = {"installed": installed, "version": version}
+    if path:
+        result["path"] = path
+    if services:
+        active = False
+        service = ""
+        for candidate in services:
+            rc, state = _run(["systemctl", "is-active", candidate], timeout_sec=4)
+            if rc == 0 and state.strip() == "active":
+                active = True
+                service = candidate
+                break
+        result["active"] = active
+        result["service"] = service or services[0]
+    return result
+
+
 def _path_state(path: str) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
@@ -261,6 +299,11 @@ def collect_mautic_install_readiness(cfg: Any | None = None) -> dict[str, Any]:
         },
         "npm": {"installed": bool(npm_exists), "version": npm_version, "path": shutil.which("npm") or ""},
         "certbot": {"installed": bool(certbot_exists), "version": certbot_version},
+        "redis": _service_tool_state(("redis-server", "redis"), ("redis-server", "redis")),
+        "rabbitmq": _service_tool_state(("rabbitmq-server", "rabbitmqctl"), ("rabbitmq-server",)),
+        "mydumper": _service_tool_state(("mydumper",)),
+        "myloader": _service_tool_state(("myloader",)),
+        "apache": _service_tool_state(("apache2", "httpd"), ("apache2", "httpd")),
         "docker": _docker_state(),
         "docker_runtime_capability": {"schema": "mcd-docker-runtime-capability-v1", "status": "unobserved", "reason": "requires selected instance container context"},
         "runtime_migration_adapters": installed_runtime_adapters(),

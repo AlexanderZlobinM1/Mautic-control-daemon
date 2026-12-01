@@ -1,3 +1,11 @@
+## 1.7.69 - 2026-12-02
+
+- Publish bounded Redis, RabbitMQ, mydumper, myloader and Apache readiness
+  facts through the existing MCD state-push envelope.  Service components add
+  active state; command-line tools report only installation and version.
+- Keep readiness timestamps out of state-push change detection, so unchanged
+  component facts do not create a noisy payload transition.
+
 ## 1.7.68 - 2026-12-01
 
 - Negotiate MCC desired-state delta protocol v1 on normal runtime pulls and

@@ -79,6 +79,64 @@ class AptExternalCallerTests(unittest.TestCase):
             result = install_readiness.collect_mautic_install_readiness(SimpleNamespace())
         self.assertEqual(result["zabbix_agent"], {"status": "external"})
 
+    def test_install_readiness_collects_bounded_optional_component_facts(self) -> None:
+        def version(command, _args):
+            return {
+                "redis-server": (True, "Redis server v=7.4.1"),
+                "rabbitmq-server": (True, "RabbitMQ 4.1.0"),
+                "mydumper": (True, "mydumper 0.16.7"),
+                "myloader": (False, ""),
+                "apache2": (True, "Server version: Apache/2.4.62"),
+                "httpd": (False, ""),
+            }.get(command, (False, ""))
+
+        def run(args, *, timeout_sec=8):
+            active = {
+                "redis-server": (0, "active"),
+                "rabbitmq-server": (1, "inactive"),
+                "apache2": (0, "active"),
+            }
+            return active.get(args[-1], (1, "inactive"))
+
+        with patch.object(install_readiness, "_cmd_version", side_effect=version), patch.object(
+            install_readiness, "_run", side_effect=run
+        ), patch.object(install_readiness.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), patch.object(
+            install_readiness, "reconcile_ipv6_runtime_from_intent"
+        ), patch.object(install_readiness, "_php_versions", return_value={}), patch.object(
+            install_readiness, "_docker_state", return_value={}
+        ), patch.object(install_readiness, "_database_state", return_value={}), patch.object(
+            install_readiness, "_ipv6_disabled", return_value=False
+        ), patch.object(install_readiness, "cloudflare_real_ip_state", return_value={}), patch.object(
+            install_readiness, "installed_runtime_adapters", return_value={}
+        ), patch.object(install_readiness, "_path_state", return_value={}), patch.object(
+            install_readiness, "_configured_external_operation", return_value={"status": "ok"}
+        ):
+            result = install_readiness.collect_mautic_install_readiness(SimpleNamespace())
+
+        self.assertEqual(result["redis"], {
+            "installed": True, "version": "Redis server v=7.4.1", "path": "/usr/bin/redis-server",
+            "active": True, "service": "redis-server",
+        })
+        self.assertEqual(result["rabbitmq"]["active"], False)
+        self.assertEqual(result["mydumper"], {
+            "installed": True, "version": "mydumper 0.16.7", "path": "/usr/bin/mydumper",
+        })
+        self.assertEqual(result["myloader"], {"installed": False, "version": ""})
+        self.assertTrue(result["apache"]["active"])
+
+    def test_readiness_timestamp_is_not_state_push_change_noise(self) -> None:
+        first = state_push.stable_change_payload(
+            {"mautic_install_readiness": {"checked_at_utc": "2026-12-02T10:00:00Z", "redis": {"installed": True, "version": "7.4", "active": True}}}
+        )
+        second = state_push.stable_change_payload(
+            {"mautic_install_readiness": {"checked_at_utc": "2026-12-02T10:05:00Z", "redis": {"installed": True, "version": "7.4", "active": True}}}
+        )
+        changed = state_push.stable_change_payload(
+            {"mautic_install_readiness": {"checked_at_utc": "2026-12-02T10:05:00Z", "redis": {"installed": True, "version": "7.4.1", "active": True}}}
+        )
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, changed)
+
     def test_cli_apt_upgrade_replays_events_and_prints_only_payload(self) -> None:
         cfg = SimpleNamespace()
         external = {
