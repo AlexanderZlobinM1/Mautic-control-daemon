@@ -1,3 +1,11 @@
+## 1.6.168 - 2026-12-02
+
+- Publish bounded Redis, RabbitMQ, mydumper, myloader and Apache readiness
+  facts through the existing MCD state-push envelope. Service components add
+  active state; command-line tools report only installation and version.
+- Keep readiness timestamps out of state-push change detection, so unchanged
+  component facts do not create a noisy payload transition.
+
 ## 1.6.167 - 2026-11-30
 
 - Corrected the generic Mautic image-install path.  A pre-existing Certbot
