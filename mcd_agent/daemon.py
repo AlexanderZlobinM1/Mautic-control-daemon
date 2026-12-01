@@ -271,6 +271,9 @@ _CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC = 30 * 60
 _CAMPAIGN_EMAIL_COUNTER_RECONCILE_MIN_INTERVAL_SEC = 6 * 3600
 _LOCAL_RUNTIME_PUSH_PENDING_KEY = "local_runtime_push_pending"
 _LOCAL_RUNTIME_ACCEPTED_KEY = "local_runtime_accepted"
+_RUNTIME_DELTA_ACCEPTED_KEY = "mcc_runtime_delta_accepted"
+_RUNTIME_DELTA_RECONCILIATION_KEY = "mcc_runtime_delta_reconciliation"
+_RUNTIME_DELTA_RESYNC_KEY = "mcc_runtime_delta_resync_pending"
 _MCD_RUNTIME_AGENT_VERSION_KEY = "mcd_runtime_agent_version"
 
 
@@ -1037,6 +1040,8 @@ def _runtime_response_is_authoritative_full_snapshot(response: Mapping[str, Any]
     missing host catalog.
     """
 
+    if str(response.get("delivery_mode") or "").strip().lower() == "full_reconciliation":
+        return True
     candidates: list[Mapping[str, Any]] = [response]
     desired = response.get("desired_state")
     if isinstance(desired, Mapping):
@@ -1058,6 +1063,248 @@ def _runtime_response_is_authoritative_full_snapshot(response: Mapping[str, Any]
             if str(candidate.get(mode_key, "") or "").strip().lower() == "full":
                 return True
     return False
+
+
+def _runtime_delta_tombstone_keys(raw: object) -> set[str]:
+    """Normalize the explicit, wire-level tombstones used by delta delivery."""
+    keys: set[str] = set()
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if value is True or value is None or isinstance(value, Mapping):
+                text = str(key).strip()
+                if text:
+                    keys.add(text)
+        return keys
+    if not isinstance(raw, list):
+        return keys
+    for item in raw:
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, Mapping):
+            text = str(item.get("key") or item.get("name") or "").strip()
+        else:
+            text = ""
+        if text:
+            keys.add(text)
+    return keys
+
+
+def _merge_runtime_delta(
+    baseline: Mapping[str, Any],
+    delivered: object,
+    tombstones: object,
+) -> dict[str, Any]:
+    """Overlay a sparse runtime delta without treating omission as deletion."""
+    merged = deepcopy(dict(baseline))
+    if isinstance(delivered, Mapping):
+        for key, value in delivered.items():
+            merged[str(key)] = deepcopy(value)
+    for key in _runtime_delta_tombstone_keys(tombstones):
+        merged.pop(key, None)
+    return merged
+
+
+def _normalize_runtime_delta_response(store: object, response: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn MCC's sparse delta envelope into a local complete snapshot.
+
+    MCC owns delivery selection.  MCD only overlays the fields it received and
+    keeps the original sparse rows for ACK, so an ordinary poll cannot erase
+    unrelated settings or re-ack an unchanged catalog lane.
+    """
+    normalized = deepcopy(dict(response))
+    if str(response.get("delivery_mode") or "").strip().lower() != "delta":
+        return normalized
+    if response.get("resync_required") is True:
+        # Never merge a delta whose MCC base is newer than our accepted
+        # snapshot. Persist a host-local recovery request; the next normal
+        # poll asks for the authoritative full envelope.
+        store.put_runtime_sync(
+            _RUNTIME_DELTA_RESYNC_KEY,
+            {"schema": "mcd-runtime-delta-resync-v1", "pending": True},
+        )
+        normalized["status"] = "resync_required"
+        normalized["reason"] = "runtime_delta_base_revision_mismatch"
+        return normalized
+
+    raw_desired = response.get("desired_state")
+    raw_desired = dict(raw_desired) if isinstance(raw_desired, Mapping) else {}
+    raw_instances = response.get("instance_desired_states")
+    raw_instances = dict(raw_instances) if isinstance(raw_instances, Mapping) else {}
+    previous = store.get_runtime_sync("mcc_runtime_desired_state")
+    previous = dict(previous) if isinstance(previous, Mapping) else {}
+    previous_host = previous.get("runtime_overrides")
+    previous_host = previous_host if isinstance(previous_host, Mapping) else {}
+    previous_instances = previous.get("instance_desired_states")
+    previous_instances = previous_instances if isinstance(previous_instances, Mapping) else {}
+
+    complete_host = _merge_runtime_delta(
+        previous_host,
+        response.get("runtime_overrides"),
+        raw_desired.get("tombstones"),
+    )
+    complete_desired = deepcopy(previous)
+    complete_desired.update(deepcopy(raw_desired))
+    complete_desired["runtime_overrides"] = complete_host
+    # Keep only explicit tombstones for provenance/metadata; they are never
+    # interpreted as an instruction to clear omitted keys.
+    if "tombstones" in raw_desired:
+        complete_desired["tombstones"] = deepcopy(raw_desired["tombstones"])
+
+    complete_instances = deepcopy(dict(previous_instances))
+    for raw_uid, raw_state in raw_instances.items():
+        if not isinstance(raw_state, Mapping):
+            continue
+        uid = str(raw_uid)
+        base_uid = _matching_instance_runtime_entry(complete_instances, uid) or uid
+        base_state = complete_instances.get(base_uid)
+        base_state = dict(base_state) if isinstance(base_state, Mapping) else {}
+        base_runtime = base_state.get("runtime_overrides")
+        base_runtime = base_runtime if isinstance(base_runtime, Mapping) else {}
+        next_state = deepcopy(base_state)
+        next_state.update(deepcopy(dict(raw_state)))
+        next_state["runtime_overrides"] = _merge_runtime_delta(
+            base_runtime,
+            raw_state.get("runtime_overrides"),
+            raw_state.get("tombstones"),
+        )
+        complete_instances[uid] = next_state
+        if base_uid != uid:
+            complete_instances.pop(base_uid, None)
+
+    ack_desired = deepcopy(raw_desired)
+    ack_host = ack_desired.get("runtime_overrides")
+    if not isinstance(ack_host, Mapping):
+        ack_host = response.get("runtime_overrides")
+    ack_host = dict(ack_host) if isinstance(ack_host, Mapping) else {}
+    for key in _runtime_delta_tombstone_keys(raw_desired.get("tombstones")):
+        ack_host.setdefault(key, None)
+    ack_desired["runtime_overrides"] = ack_host
+    ack_instances = deepcopy(raw_instances)
+    for raw_uid, raw_state in ack_instances.items():
+        if not isinstance(raw_state, dict):
+            continue
+        ack_runtime = raw_state.get("runtime_overrides")
+        ack_runtime = dict(ack_runtime) if isinstance(ack_runtime, Mapping) else {}
+        for key in _runtime_delta_tombstone_keys(raw_state.get("tombstones")):
+            ack_runtime.setdefault(key, None)
+        raw_state["runtime_overrides"] = ack_runtime
+    # A delta can advance an unrelated host/instance revision while carrying
+    # no fields for that scope.  Do not turn that into a whole-scope ACK.
+    if not ack_host:
+        ack_desired.pop("revision", None)
+    ack_instances = {
+        str(uid): row
+        for uid, row in ack_instances.items()
+        if isinstance(row, Mapping) and isinstance(row.get("runtime_overrides"), Mapping) and row["runtime_overrides"]
+    }
+
+    normalized["runtime_overrides"] = complete_host
+    normalized["desired_state"] = complete_desired
+    normalized["instance_desired_states"] = complete_instances
+    # ACK only the sparse delivery. These private fields never leave MCD
+    # except through the existing bounded ACK sender below.
+    normalized["_mcd_delta_ack_desired_state"] = ack_desired
+    normalized["_mcd_delta_ack_instance_states"] = ack_instances
+    return normalized
+
+
+def _runtime_delta_pull_context(
+    store: object,
+    host_scope_key: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[dict[str, Any], int | None]:
+    """Return the capability context and at-most-daily full reconciliation.
+
+    A first pull is full so there is a durable baseline.  Later pulls are
+    delta-only except at a deterministic UTC slot derived from the host scope.
+    The marker lives in the state DB and therefore survives daemon restarts.
+    """
+    accepted = store.get_runtime_sync(_RUNTIME_DELTA_ACCEPTED_KEY)
+    accepted = accepted if isinstance(accepted, Mapping) else {}
+    result: dict[str, Any] = {}
+    revision = accepted.get("host_revision")
+    if isinstance(revision, int) and not isinstance(revision, bool):
+        result["accepted_host_revision"] = int(revision)
+    revisions = accepted.get("instance_revisions")
+    if isinstance(revisions, Mapping):
+        result["accepted_instance_revisions"] = {
+            str(uid): int(value)
+            for uid, value in revisions.items()
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+    derived = accepted.get("derived_runtime_sha256")
+    if isinstance(derived, Mapping):
+        result["accepted_derived_runtime_sha256"] = {
+            str(name): str(value)
+            for name, value in derived.items()
+            if isinstance(name, str) and isinstance(value, str)
+        }
+
+    now_value = time.time() if now_ts is None else float(now_ts)
+    day = int(now_value // 86400)
+    marker = store.get_runtime_sync(_RUNTIME_DELTA_RECONCILIATION_KEY)
+    marker_day = marker.get("day") if isinstance(marker, Mapping) else None
+    resync = store.get_runtime_sync(_RUNTIME_DELTA_RESYNC_KEY)
+    if isinstance(resync, Mapping) and resync.get("pending") is True:
+        result["full_reconciliation"] = True
+        return result, day
+    # No accepted baseline must never be reconstructed from a delta.
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        result["full_reconciliation"] = True
+        return result, day
+    scope = str(host_scope_key or "mcd").encode("utf-8")
+    slot = int(hashlib.sha256(scope).hexdigest()[:8], 16) % 86400
+    if marker_day != day and (now_value - day * 86400) >= slot:
+        result["full_reconciliation"] = True
+        return result, day
+    return result, None
+
+
+def _mark_runtime_delta_accepted(
+    store: object,
+    response: Mapping[str, Any],
+    *,
+    reconciliation_day: int | None = None,
+) -> None:
+    """Persist the exact accepted delivery context after local apply succeeds."""
+    desired = response.get("desired_state")
+    if not isinstance(desired, Mapping):
+        return
+    revision = desired.get("revision")
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        return
+    states = response.get("instance_desired_states")
+    revisions = {
+        str(uid): int(row["revision"])
+        for uid, row in (states.items() if isinstance(states, Mapping) else [])
+        if isinstance(row, Mapping)
+        and isinstance(row.get("revision"), int)
+        and not isinstance(row.get("revision"), bool)
+    }
+    prior = store.get_runtime_sync(_RUNTIME_DELTA_ACCEPTED_KEY)
+    prior = prior if isinstance(prior, Mapping) else {}
+    derived = response.get("derived_runtime_sha256")
+    next_derived = dict(prior.get("derived_runtime_sha256") or {})
+    if isinstance(derived, Mapping):
+        next_derived.update({str(name): str(value) for name, value in derived.items() if isinstance(value, str)})
+    store.put_runtime_sync(
+        _RUNTIME_DELTA_ACCEPTED_KEY,
+        {
+            "schema": "mcd-runtime-delta-accepted-v1",
+            "host_revision": int(revision),
+            "instance_revisions": revisions,
+            "derived_runtime_sha256": next_derived,
+        },
+    )
+    if reconciliation_day is not None:
+        store.put_runtime_sync(
+            _RUNTIME_DELTA_RECONCILIATION_KEY,
+            {"schema": "mcd-runtime-delta-reconciliation-v1", "day": int(reconciliation_day)},
+        )
+    delete = getattr(store, "delete_runtime_sync", None)
+    if callable(delete):
+        delete([_RUNTIME_DELTA_RESYNC_KEY])
 
 
 def _runtime_response_has_explicit_field(response: Mapping[str, Any], key: str) -> bool:
@@ -1088,6 +1335,9 @@ def _runtime_response_explicit_field_value(
 def _runtime_response_has_host_tombstone(response: Mapping[str, Any], key: str) -> bool:
     """Whether MCC explicitly tombstones a host runtime field."""
 
+    desired = response.get("desired_state")
+    if isinstance(desired, Mapping) and key in _runtime_delta_tombstone_keys(desired.get("tombstones")):
+        return True
     raw_metadata = response.get("runtime_metadata")
     if raw_metadata is None:
         raw_metadata = response.get("field_metadata", response.get("runtime_overrides_metadata"))
@@ -1991,6 +2241,22 @@ def _runtime_metadata_from_response(
         default_revision=host_revision,
         default_updated_at=host_updated_at,
     )
+    # Delta delivery carries destructive intent independently from omitted
+    # values.  Preserve only those explicit tombstones in the LWW metadata.
+    if isinstance(desired, Mapping):
+        for key in _runtime_delta_tombstone_keys(desired.get("tombstones")):
+            _runtime_metadata_set(
+                metadata,
+                "host",
+                key,
+                _runtime_metadata_stamp(
+                    source="mcc",
+                    revision=host_revision,
+                    updated_at=host_updated_at,
+                    event_id=f"mcc:tombstone:host:{key}:{host_revision}",
+                    tombstone=True,
+                ),
+            )
     for key in sorted(_runtime_response_required_clear_keys(response)):
         existing = _runtime_metadata_get(metadata, "host", key)
         _runtime_metadata_set(
@@ -2042,6 +2308,23 @@ def _runtime_metadata_from_response(
             uid = str(raw_uid)
             row_revision = raw_state.get("revision", host_revision)
             row_updated = raw_state.get("updated_at", host_updated_at)
+            for key in _runtime_delta_tombstone_keys(raw_state.get("tombstones")):
+                _runtime_metadata_set(
+                    metadata,
+                    "instance",
+                    key,
+                    _runtime_metadata_stamp(
+                        source="mcc",
+                        revision=row_revision,
+                        updated_at=row_updated,
+                        event_id=f"mcc:tombstone:{uid}:{key}:{row_revision}",
+                        tombstone=True,
+                    ),
+                    uid,
+                )
+            # A delta row is sparse: omission means retain, never clear.
+            if str(response.get("delivery_mode") or "").strip().lower() == "delta":
+                continue
             known_fields = _runtime_snapshot_fields(known_local_runtime)
             for scope, key, field_uid in known_fields:
                 if scope != "instance" or field_uid.split("@", 1)[0] != uid.split("@", 1)[0]:
@@ -2436,6 +2719,8 @@ def _remote_runtime_response_is_stale(store: object, response: Mapping[str, Any]
     except Exception:
         return False
     if not isinstance(accepted, dict):
+        accepted = store.get_runtime_sync(_RUNTIME_DELTA_ACCEPTED_KEY)
+    if not isinstance(accepted, dict):
         return False
     accepted_host_revision = accepted.get("host_revision")
     desired_state = response.get("desired_state")
@@ -2744,6 +3029,20 @@ def _store_runtime_fetch_snapshot(
         state_for_store["instance_desired_states"] = deepcopy(instance_states)
     state_for_store["instance_revisions"] = revisions
     store.put_runtime_sync("mcc_runtime_desired_state", state_for_store)
+    ack_desired = response.get("_mcd_delta_ack_desired_state")
+    ack_instances = response.get("_mcd_delta_ack_instance_states")
+    if isinstance(ack_desired, dict) or isinstance(ack_instances, dict):
+        store.put_runtime_sync(
+            "mcc_runtime_delta_ack_pending",
+            {
+                "desired_state": deepcopy(ack_desired) if isinstance(ack_desired, dict) else {},
+                "instance_desired_states": deepcopy(ack_instances) if isinstance(ack_instances, dict) else {},
+            },
+        )
+    else:
+        delete = getattr(store, "delete_runtime_sync", None)
+        if callable(delete):
+            delete(["mcc_runtime_delta_ack_pending"])
 
 
 def _runtime_resolution_needs_full_snapshot(
@@ -2806,11 +3105,15 @@ def _bootstrap_remote_runtime_before_local_baseline(
     """Read canonical MCC state before startup can mistake a missing file row for deletion."""
     if not config.mcc_url or not config.mcc_token:
         return "disabled"
+    host_scope_key = _runtime_sync_v3_scope_key(config, store)
+    pull_context, reconciliation_day = _runtime_delta_pull_context(store, host_scope_key)
     response = fetch_runtime_overrides(
         config,
         instance_uids=instance_uids,
-        host_scope_key=_runtime_sync_v3_scope_key(config, store),
+        host_scope_key=host_scope_key,
+        **pull_context,
     )
+    response = _normalize_runtime_delta_response(store, response)
     status = str(response.get("status", "")).strip().lower()
     if status != "ok":
         return status or "error"
@@ -2898,6 +3201,11 @@ def _bootstrap_remote_runtime_before_local_baseline(
         store.put_runtime_sync(_LOCAL_RUNTIME_METADATA_KEY, resolved_metadata)
         _clear_local_runtime_push_pending(store)
         _clear_local_runtime_accepted(store)
+    _mark_runtime_delta_accepted(
+        store,
+        response,
+        reconciliation_day=reconciliation_day,
+    )
     return "applied"
 
 
@@ -2923,12 +3231,20 @@ def _apply_runtime_poll_trigger_now(
     host_runtime = desired_state.get("runtime_overrides")
     host_runtime = host_runtime if isinstance(host_runtime, dict) else {}
     effective_runtime = local_runtime_overrides(next_config)
+    delta_ack = store.get_runtime_sync("mcc_runtime_delta_ack_pending") or {}
+    ack_desired = delta_ack.get("desired_state") if isinstance(delta_ack, Mapping) else None
+    ack_instances = delta_ack.get("instance_desired_states") if isinstance(delta_ack, Mapping) else None
+    if not isinstance(ack_desired, dict):
+        ack_desired = desired_state
+    if not isinstance(ack_instances, dict):
+        ack_instances = instance_states
+    ack_runtime = ack_desired.get("runtime_overrides") if isinstance(ack_desired, dict) else host_runtime
     ack_failures = acknowledge_desired_runtime_states(
         next_config,
         store,
-        desired_state=desired_state,
-        host_runtime=host_runtime,
-        instance_states=instance_states,
+        desired_state=ack_desired,
+        host_runtime=ack_runtime if isinstance(ack_runtime, dict) else {},
+        instance_states=ack_instances,
         runtime_fingerprint=overrides_fingerprint(effective_runtime),
     )
     return {
@@ -3442,6 +3758,22 @@ def _store_desired_runtime_push_result(
             "host_revision": int(revision),
             "instance_revisions": instance_revisions,
             "metadata": accepted_metadata,
+        },
+    )
+    get_runtime_sync = getattr(store, "get_runtime_sync", None)
+    prior_delta = get_runtime_sync(_RUNTIME_DELTA_ACCEPTED_KEY) if callable(get_runtime_sync) else None
+    prior_derived = (
+        prior_delta.get("derived_runtime_sha256")
+        if isinstance(prior_delta, Mapping) and isinstance(prior_delta.get("derived_runtime_sha256"), Mapping)
+        else {}
+    )
+    store.put_runtime_sync(
+        _RUNTIME_DELTA_ACCEPTED_KEY,
+        {
+            "schema": "mcd-runtime-delta-accepted-v1",
+            "host_revision": int(revision),
+            "instance_revisions": instance_revisions,
+            "derived_runtime_sha256": deepcopy(dict(prior_derived)),
         },
     )
     return True
@@ -24033,11 +24365,14 @@ def run_loop(
             and not local_runtime_push_accepted_this_tick
             and not local_runtime_push_pending
         ):
+            pull_context, reconciliation_day = _runtime_delta_pull_context(store, host_scope_key, now_ts=now)
             ro = fetch_runtime_overrides(
                 config,
                 instance_uids=[str(getattr(inst, "instance_uid", "") or "") for inst in installs],
                 host_scope_key=host_scope_key,
+                **pull_context,
             )
+            ro = _normalize_runtime_delta_response(store, ro)
             status = str(ro.get("status", "")).strip().lower()
             poll_interval = max(15, min(300, int(config.mcc_push_interval_sec or config.poll_interval_sec or 60)))
             v3_state = _runtime_sync_v3_state(store)
@@ -24171,8 +24506,20 @@ def run_loop(
                             if isinstance(item, dict) and isinstance(item.get("revision"), int):
                                 revisions[str(uid)] = int(item["revision"])
                     state_for_store = dict(desired_state)
+                    if isinstance(instance_states, dict):
+                        state_for_store["instance_desired_states"] = deepcopy(instance_states)
                     state_for_store["instance_revisions"] = revisions
                     store.put_runtime_sync("mcc_runtime_desired_state", state_for_store)
+                    delta_ack_desired = ro.get("_mcd_delta_ack_desired_state")
+                    delta_ack_instances = ro.get("_mcd_delta_ack_instance_states")
+                    if isinstance(delta_ack_desired, dict) or isinstance(delta_ack_instances, dict):
+                        store.put_runtime_sync(
+                            "mcc_runtime_delta_ack_pending",
+                            {
+                                "desired_state": deepcopy(delta_ack_desired) if isinstance(delta_ack_desired, dict) else {},
+                                "instance_desired_states": deepcopy(delta_ack_instances) if isinstance(delta_ack_instances, dict) else {},
+                            },
+                        )
                     v3_state = _runtime_sync_v3_state(store)
                     if (
                         not _runtime_sync_v3_conflict_active(v3_state)
@@ -24350,9 +24697,11 @@ def run_loop(
                     # operator-owned structured keys. Chunking bounds the
                     # transport; projecting to desired_state.runtime_overrides
                     # here would silently drop keys that MCC still expects.
+                    ack_desired_state = ro.get("_mcd_delta_ack_desired_state", desired_state)
+                    ack_instance_states = ro.get("_mcd_delta_ack_instance_states", instance_states)
                     desired_state_runtime = (
-                        desired_state.get("runtime_overrides")
-                        if isinstance(desired_state, dict)
+                        ack_desired_state.get("runtime_overrides")
+                        if isinstance(ack_desired_state, dict)
                         else None
                     )
                     # ACK evidence must describe the canonical desired
@@ -24365,12 +24714,17 @@ def run_loop(
                     for failure in acknowledge_desired_runtime_states(
                         config,
                         store,
-                        desired_state=desired_state,
+                        desired_state=ack_desired_state,
                         host_runtime=desired_host_runtime,
-                        instance_states=instance_states,
+                        instance_states=ack_instance_states,
                         runtime_fingerprint=fp,
                     ):
                         logging.warning("runtime desired-state acknowledgement failed: %s", failure)
+                    _mark_runtime_delta_accepted(
+                        store,
+                        ro,
+                        reconciliation_day=reconciliation_day,
+                    )
                     startup_runtime_sync_pending = False
                     last_runtime_overrides_error = ""
                     next_runtime_overrides_poll_at = now + poll_interval

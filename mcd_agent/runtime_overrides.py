@@ -521,6 +521,10 @@ def fetch_runtime_overrides(
     *,
     instance_uids: list[str] | None = None,
     host_scope_key: str | None = None,
+    accepted_host_revision: int | None = None,
+    accepted_instance_revisions: dict[str, int] | None = None,
+    accepted_derived_runtime_sha256: dict[str, str] | None = None,
+    full_reconciliation: bool = False,
 ) -> dict[str, Any]:
     base = _api_base(cfg)
     if not base:
@@ -540,9 +544,28 @@ def fetch_runtime_overrides(
         "agent_hostname": str(ident.get("local_hostname") or ""),
         "configured_host_name": str(ident.get("configured_host_name") or ""),
         "desired_state_protocol": 1,
+        # Delta is the normal desired-state transport.  Older MCC versions
+        # ignore this capability and continue returning their full envelope.
+        "desired_state_delta_protocol": 1,
         "backup_profile_protocol": {"schema": "mcd-backup-profile-v1", "version": 1},
         "instance_uids": canonical_instance_uids,
     }
+    if isinstance(accepted_host_revision, int) and not isinstance(accepted_host_revision, bool):
+        payload["accepted_host_revision"] = int(accepted_host_revision)
+    if isinstance(accepted_instance_revisions, dict):
+        payload["accepted_instance_revisions"] = {
+            str(uid): int(revision)
+            for uid, revision in accepted_instance_revisions.items()
+            if isinstance(revision, int) and not isinstance(revision, bool)
+        }
+    if isinstance(accepted_derived_runtime_sha256, dict):
+        payload["accepted_derived_runtime_sha256"] = {
+            str(name): str(digest)
+            for name, digest in accepted_derived_runtime_sha256.items()
+            if isinstance(name, str) and isinstance(digest, str)
+        }
+    if full_reconciliation:
+        payload["full_reconciliation"] = True
     payload.update(agent_version_payload())
     url = base + "/api/v1/agent/runtime-overrides"
     try:

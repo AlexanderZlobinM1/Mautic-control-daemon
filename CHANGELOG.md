@@ -1,3 +1,13 @@
+## 1.7.68 - 2026-12-01
+
+- Negotiate MCC desired-state delta protocol v1 on normal runtime pulls and
+  retain the last atomically accepted host/instance revisions plus derived
+  catalog digests.
+- Merge sparse runtime deliveries without erasing omitted settings; only
+  explicit tombstones remove a field, and ACKs contain only delivered keys.
+- Reconcile the complete authoritative runtime state once per UTC day at a
+  deterministic per-host stagger, while MCC wake-ups remain host-local.
+
 ## 1.7.61 - 2026-11-29
 
 - Select upgrade targets only from MCC-synchronized eligible published

@@ -2359,6 +2359,26 @@ MCC применяется на хосте. Отсутствие поля в ч�
 обновляет baseline без повторной отправки того же состояния как новой локальной
 правки.
 
+### Delta delivery desired-runtime v1
+
+Normal MCD 1.7 runtime pulls advertise `desired_state_delta_protocol=1` and
+carry the host revision, per-instance revisions and derived-runtime digests
+from the last accepted local state. A `delivery_mode=delta` response is a
+sparse overlay: MCD merges only delivered `runtime_overrides` fields into its
+durable desired snapshot, preserves every omitted field, and removes a field
+only when MCC explicitly supplies a tombstone. The same sparse field set is
+the sole input to the existing bounded/chunked ACK; unchanged derived catalog
+lanes, including `plugin_operations`, are neither reapplied nor re-ACKed.
+
+MCD records the accepted revisions and derived digests only after the local
+runtime apply succeeds. An MCC wake-up invokes this normal host-local pull; it
+does not scan or wait for other hosts. To recover from a lost or divergent
+baseline, each host requests `full_reconciliation=true` once per UTC day at a
+deterministic digest-derived slot. The first pull is also full. The full reply
+uses the existing authoritative snapshot/LWW path. Older MCC deployments that
+do not implement the capability continue through their existing full-envelope
+behavior.
+
 Embedded Forms reconciles the effective `form_embed_instance_settings` after
 runtime adoption, independently of desired-state ACK delivery. A changed policy
 or inventory applies immediately; `runtime-overrides trigger` also reconciles

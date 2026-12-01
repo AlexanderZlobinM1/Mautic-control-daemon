@@ -3270,6 +3270,183 @@ class RuntimeOverrideDirectionTests(unittest.TestCase):
             "passive",
         )
 
+    def test_delta_fetch_advertises_last_accepted_state(self) -> None:
+        cfg = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="token")
+        identity = {
+            "effective_hostname": "host-1",
+            "effective_mcc_host_name": "farm-1",
+            "local_hostname": "host-1",
+            "configured_host_name": "farm-1",
+        }
+        with patch("mcd_agent.runtime_overrides.resolve_agent_identity", return_value=identity), patch(
+            "mcd_agent.runtime_overrides.agent_version_payload", return_value={}
+        ), patch("mcd_agent.runtime_overrides._post_json", return_value={"status": "ok"}) as post:
+            fetch_runtime_overrides(
+                cfg,
+                instance_uids=["app.example"],
+                accepted_host_revision=17,
+                accepted_instance_revisions={"app.example": 9},
+                accepted_derived_runtime_sha256={"plugin_operations": "a" * 64},
+                full_reconciliation=True,
+            )
+        payload = post.call_args.args[1]
+        self.assertEqual(payload["desired_state_delta_protocol"], 1)
+        self.assertEqual(payload["accepted_host_revision"], 17)
+        self.assertEqual(payload["accepted_instance_revisions"], {"app.example": 9})
+        self.assertEqual(payload["accepted_derived_runtime_sha256"], {"plugin_operations": "a" * 64})
+        self.assertTrue(payload["full_reconciliation"])
+
+    def test_delta_merge_preserves_omitted_values_and_applies_only_tombstones(self) -> None:
+        class MemoryStore:
+            def __init__(self):
+                self.values = {
+                    "mcc_runtime_desired_state": {
+                        "revision": 10,
+                        "runtime_overrides": {
+                            "keep": {"value": 1},
+                            "remove": True,
+                            "plugin_operations": {"old": {"enabled": True}},
+                        },
+                        "instance_desired_states": {
+                            "app.example": {
+                                "revision": 4,
+                                "runtime_overrides": {"instance_keep": 1, "instance_remove": 2},
+                            }
+                        },
+                    }
+                }
+
+            def get_runtime_sync(self, key):
+                return self.values.get(key)
+
+            def put_runtime_sync(self, key, value):
+                self.values[key] = value
+
+        response = {
+            "status": "ok",
+            "delivery_mode": "delta",
+            "runtime_overrides": {"new": 3, "plugin_operations": {"new": {"enabled": True}}},
+            "desired_state": {"revision": 11, "scope_key": "farm-1", "tombstones": [{"key": "remove"}]},
+            "instance_desired_states": {
+                "app.example": {
+                    "revision": 5,
+                    "runtime_overrides": {"instance_new": 3},
+                    "tombstones": [{"key": "instance_remove"}],
+                }
+            },
+            "derived_runtime_sha256": {"plugin_operations": "b" * 64},
+        }
+        normalized = daemon._normalize_runtime_delta_response(MemoryStore(), response)
+        self.assertEqual(normalized["runtime_overrides"]["keep"], {"value": 1})
+        self.assertNotIn("remove", normalized["runtime_overrides"])
+        self.assertEqual(normalized["runtime_overrides"]["new"], 3)
+        self.assertEqual(normalized["runtime_overrides"]["plugin_operations"], {"new": {"enabled": True}})
+        instance = normalized["instance_desired_states"]["app.example"]["runtime_overrides"]
+        self.assertEqual(instance["instance_keep"], 1)
+        self.assertEqual(instance["instance_new"], 3)
+        self.assertNotIn("instance_remove", instance)
+        self.assertEqual(
+            normalized["_mcd_delta_ack_desired_state"]["runtime_overrides"],
+            {"new": 3, "plugin_operations": {"new": {"enabled": True}}, "remove": None},
+        )
+        self.assertEqual(
+            normalized["_mcd_delta_ack_instance_states"]["app.example"]["runtime_overrides"],
+            {"instance_new": 3, "instance_remove": None},
+        )
+
+    def test_delta_ack_does_not_ack_empty_unrelated_scopes(self) -> None:
+        class MemoryStore:
+            def __init__(self):
+                self.values = {}
+
+            def get_runtime_sync(self, key):
+                return self.values.get(key)
+
+            def put_runtime_sync(self, key, value):
+                self.values[key] = dict(value)
+
+        response = daemon._normalize_runtime_delta_response(
+            MemoryStore(),
+            {
+                "status": "ok",
+                "delivery_mode": "delta",
+                "runtime_overrides": {},
+                "desired_state": {"revision": 4, "scope_key": "farm-1"},
+                "instance_desired_states": {"app.example": {"revision": 9, "runtime_overrides": {}}},
+            },
+        )
+        self.assertNotIn("revision", response["_mcd_delta_ack_desired_state"])
+        self.assertEqual(response["_mcd_delta_ack_instance_states"], {})
+
+    def test_delta_daily_reconciliation_is_stable_and_survives_restart(self) -> None:
+        class MemoryStore:
+            def __init__(self):
+                self.values = {
+                    daemon._RUNTIME_DELTA_ACCEPTED_KEY: {
+                        "host_revision": 8,
+                        "instance_revisions": {"app.example": 3},
+                        "derived_runtime_sha256": {"plugin_operations": "a" * 64},
+                    }
+                }
+
+            def get_runtime_sync(self, key):
+                return self.values.get(key)
+
+            def put_runtime_sync(self, key, value):
+                self.values[key] = dict(value)
+
+        store = MemoryStore()
+        day = 20000
+        slot = int(hashlib.sha256(b"farm-1").hexdigest()[:8], 16) % 86400
+        before, due_before = daemon._runtime_delta_pull_context(store, "farm-1", now_ts=day * 86400 + max(0, slot - 1))
+        self.assertNotIn("full_reconciliation", before)
+        self.assertIsNone(due_before)
+        due, due_day = daemon._runtime_delta_pull_context(store, "farm-1", now_ts=day * 86400 + slot)
+        self.assertTrue(due["full_reconciliation"])
+        self.assertEqual(due_day, day)
+        daemon._mark_runtime_delta_accepted(
+            store,
+            {"desired_state": {"revision": 8}, "instance_desired_states": {}},
+            reconciliation_day=due_day,
+        )
+        after_restart, due_after_restart = daemon._runtime_delta_pull_context(
+            store, "farm-1", now_ts=day * 86400 + slot + 1
+        )
+        self.assertNotIn("full_reconciliation", after_restart)
+        self.assertIsNone(due_after_restart)
+        self.assertEqual(after_restart["accepted_host_revision"], 8)
+        self.assertEqual(after_restart["accepted_derived_runtime_sha256"], {"plugin_operations": "a" * 64})
+
+    def test_delta_base_mismatch_defers_without_mutating_and_forces_next_full_pull(self) -> None:
+        class MemoryStore:
+            def __init__(self):
+                self.values = {
+                    daemon._RUNTIME_DELTA_ACCEPTED_KEY: {"host_revision": 4},
+                    "mcc_runtime_desired_state": {"runtime_overrides": {"keep": 1}},
+                }
+
+            def get_runtime_sync(self, key):
+                return self.values.get(key)
+
+            def put_runtime_sync(self, key, value):
+                self.values[key] = dict(value)
+
+        store = MemoryStore()
+        response = daemon._normalize_runtime_delta_response(
+            store,
+            {
+                "status": "ok",
+                "delivery_mode": "delta",
+                "resync_required": True,
+                "runtime_overrides": {"would_not_apply": 2},
+                "desired_state": {"revision": 9},
+            },
+        )
+        self.assertEqual(response["status"], "resync_required")
+        self.assertEqual(store.values["mcc_runtime_desired_state"]["runtime_overrides"], {"keep": 1})
+        context, _ = daemon._runtime_delta_pull_context(store, "farm-1", now_ts=1_800_000_000)
+        self.assertTrue(context["full_reconciliation"])
+
 
 if __name__ == "__main__":
     unittest.main()
