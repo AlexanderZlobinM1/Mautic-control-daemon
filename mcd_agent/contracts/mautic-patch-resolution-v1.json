@@ -1,6 +1,6 @@
 {
   "schema": "mcd-mautic-patch-resolution-v1",
-  "minimum_agent_version": "1.7.79",
+  "minimum_agent_version": "1.7.80",
   "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true, "declared_doctrine_migrations_v1": true},
   "prepared_target_input": {
     "schema": "mcd-mautic-prepared-target-input-v1",
@@ -50,12 +50,16 @@
     "required_keys": ["schema", "observation_binding", "observations_sha256", "records", "invocation", "invocation_sha256"],
     "additional_properties": false,
     "canonicalization": {"encoding": "UTF-8", "sort_keys": true, "ensure_ascii": true, "separators": [",", ":"], "trailing_bytes_hex": "0a", "digest": "SHA-256 lowercase hex", "duplicate_keys": "reject", "nonfinite_numbers": "reject"},
-    "binding_required_keys": ["schema", "execution_context", "database_binding_sha256", "plan_sha256", "run_id", "source_version", "target_version", "trigger", "plan_phase", "observation"],
+    "binding_required_keys": ["schema", "execution_context", "database_transport", "database_binding_sha256", "plan_sha256", "run_id", "source_version", "target_version", "trigger", "plan_phase", "observation"],
+    "database_transport": {
+      "tcp": {"required_keys": ["transport", "host", "port"], "transport": "tcp", "semantics": "configured non-localhost host string and integer port are used exactly; no socket fallback"},
+      "unix_socket": {"required_keys": ["transport", "configured_host", "socket_path", "socket_device", "socket_inode"], "transport": "unix_socket", "semantics": "exact configured localhost requires one independently verified S_ISSOCK endpoint; path is canonical, symlink-equivalent sockets deduplicate by device/inode, and missing/ambiguous/drift fails closed without TCP fallback"}
+    },
     "observation_required_keys": ["schema", "database_identity", "database_identity_sha256", "table_prefix", "facts", "all_matched"],
     "observation_schema": "mcd-mautic-patch-facts-v1",
     "database_identity_required_keys": ["database_name", "server_version", "server_name", "server_port", "driver"],
     "database_identity_types": {"database_name": "string", "server_version": "string", "server_name": "string", "server_port": "integer, not boolean", "driver": "mysql_protocol"},
-    "database_binding_sha256_input": {"driver": "mysql_protocol", "host": "independently discovered configured host string", "port": "configured integer port", "database": "independently discovered configured database name"},
+    "database_binding_sha256_input": "one flat object containing driver=mysql_protocol, database=independently discovered configured database name, and every exact key/value from database_transport",
     "plan_sha256_input": "original immutable selected plan with operation replaced by apply; all other fields unchanged",
     "observations_sha256_input": "complete observation_binding object",
     "database_identity_sha256_input": "complete database_identity object",
