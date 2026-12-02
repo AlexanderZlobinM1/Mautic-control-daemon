@@ -1,3 +1,6 @@
+## 1.7.80 - 2026-12-02
+- Reuse the existing MCD instance database runtime for typed patch facts and declared migration-state observations instead of opening a parallel direct PyMySQL connection; `localhost` therefore follows the same already-supported socket/TCP behavior as ordinary MCD instance operations.
+
 ## 1.7.79 - 2026-12-02
 - Reuse the same fail-closed local.php table-prefix normalizer during typed fact observation as during context discovery: an omitted or PHP NULL prefix is accepted only when independent discovery proves the authoritative prefix is exactly empty; non-empty and conflicting values still require an explicit exact match.
 
