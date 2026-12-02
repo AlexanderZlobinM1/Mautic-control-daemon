@@ -1,3 +1,6 @@
+## 1.6.176 - 2026-12-02
+- Preserve the MCC-derived `patch_inventory_catalog` from the effective top-level runtime envelope when adopting desired-state protocol v1, including an explicit empty catalog, so stable agents perform the initial or replacement inventory scan instead of discarding it before reconcile.
+
 ## 1.6.175 - 2026-12-02
 - Bound explicit runtime-poll application to the stable branch's combined segment/campaign super-priority refresh contract and added paired regression coverage with 1.7.
 

@@ -2192,6 +2192,74 @@ class RuntimeOverrideDirectionTests(unittest.TestCase):
         self.assertEqual(fetched["runtime_overrides"]["plugin_operations"], materialized_catalog)
         self.assertEqual(fetched["runtime_overrides"]["scheduler_host_max_parallel"], 8)
 
+    def test_nested_desired_state_preserves_derived_patch_inventory_catalog(self) -> None:
+        uid = "testdrive7.sales-snap.com"
+        patch_catalog = {
+            "schema": "mcd-patch-inventory-catalog-v1",
+            "revision": 876895199932553508,
+            "sha256": "5d3a9137" + "0" * 56,
+            "packages": [
+                {
+                    "id": "M7-IMPORT-TAG-DETACH",
+                    "package_fingerprint": "a" * 64,
+                    "applicability": {"mautic_versions": ["7.2.3"], "install_types": ["composer"]},
+                    "signatures": {"vulnerable": [], "fixed": []},
+                }
+            ],
+        }
+        cfg = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="token")
+        response = {
+            "status": "ok",
+            "runtime_overrides": {
+                "patch_inventory_catalog": patch_catalog,
+                "scheduler_host_max_parallel": 2,
+            },
+            "desired_state": {
+                "revision": 206,
+                "runtime_overrides": {"scheduler_host_max_parallel": 8},
+            },
+        }
+        identity = {
+            "effective_hostname": "host-46-224-209-196",
+            "effective_mcc_host_name": "host-46-224-209-196",
+            "local_hostname": "host-46-224-209-196",
+            "configured_host_name": "",
+        }
+        with patch(
+            "mcd_agent.runtime_overrides.resolve_agent_identity",
+            return_value=identity,
+        ), patch("mcd_agent.runtime_overrides._post_json", return_value=response):
+            fetched = fetch_runtime_overrides(cfg, instance_uids=[uid])
+
+        self.assertEqual(fetched["runtime_overrides"]["patch_inventory_catalog"], patch_catalog)
+        self.assertEqual(fetched["runtime_overrides"]["scheduler_host_max_parallel"], 8)
+
+    def test_nested_desired_state_preserves_explicit_empty_patch_inventory_catalog(self) -> None:
+        cfg = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="token")
+        response = {
+            "status": "ok",
+            "runtime_overrides": {"patch_inventory_catalog": {}},
+            "desired_state": {
+                "revision": 207,
+                "runtime_overrides": {
+                    "patch_inventory_catalog": {"revision": 1, "packages": [{"id": "stale"}]},
+                },
+            },
+        }
+        identity = {
+            "effective_hostname": "host-46-224-209-196",
+            "effective_mcc_host_name": "host-46-224-209-196",
+            "local_hostname": "host-46-224-209-196",
+            "configured_host_name": "",
+        }
+        with patch(
+            "mcd_agent.runtime_overrides.resolve_agent_identity",
+            return_value=identity,
+        ), patch("mcd_agent.runtime_overrides._post_json", return_value=response):
+            fetched = fetch_runtime_overrides(cfg, instance_uids=[])
+
+        self.assertEqual(fetched["runtime_overrides"]["patch_inventory_catalog"], {})
+
     def test_instance_state_uses_uid_and_reapplies_after_root_move(self) -> None:
         inst = SimpleNamespace(
             instance_uid="app.sales-snap.com",

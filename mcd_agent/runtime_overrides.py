@@ -29,6 +29,7 @@ _RUNTIME_ACK_SAFE_BYTES = 240 * 1024
 _RUNTIME_ACK_MAX_KEYS = 128
 _RUNTIME_DIGEST_ENCODING = "canonical-json-sha256"
 _PLUGIN_OPERATIONS_RUNTIME_KEY = "plugin_operations"
+_PATCH_INVENTORY_CATALOG_RUNTIME_KEY = "patch_inventory_catalog"
 
 
 def _post_json(url: str, payload: dict[str, Any], token: str | None, timeout_sec: int = 12) -> dict[str, Any]:
@@ -586,6 +587,15 @@ def fetch_runtime_overrides(
                 effective_catalog = effective_runtime.get(_PLUGIN_OPERATIONS_RUNTIME_KEY)
                 if isinstance(effective_catalog, dict) and effective_catalog:
                     runtime[_PLUGIN_OPERATIONS_RUNTIME_KEY] = effective_catalog
+                # Patch inventory definitions are also MCC-derived runtime
+                # data, not operator-owned canonical desired settings.  Keep
+                # the exact top-level catalog (including an empty catalog)
+                # when adopting desired_state protocol v1 so the initial or
+                # replacement scan cannot be discarded before reconcile.
+                if _PATCH_INVENTORY_CATALOG_RUNTIME_KEY in effective_runtime:
+                    patch_catalog = effective_runtime.get(_PATCH_INVENTORY_CATALOG_RUNTIME_KEY)
+                    if isinstance(patch_catalog, dict):
+                        runtime[_PATCH_INVENTORY_CATALOG_RUNTIME_KEY] = patch_catalog
                 out["runtime_overrides"] = runtime
             desired_instances = desired_state.get("instance_desired_states")
             if isinstance(desired_instances, dict):
