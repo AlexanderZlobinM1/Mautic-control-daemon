@@ -1,3 +1,6 @@
+## 1.6.179 - 2026-12-02
+- Reuse the same fail-closed local.php table-prefix normalizer during typed fact observation as during context discovery: an omitted or PHP NULL prefix is accepted only when independent discovery proves the authoritative prefix is exactly empty; non-empty and conflicting values still require an explicit exact match.
+
 ## 1.6.178 - 2026-12-02
 - Added bounded declarative exact Doctrine migration execution to immutable v3 patch records. MCD observes exact migration state, runs only the declared FQCN with `doctrine:migrations:execute --up`, verifies execution, and emits per-migration before/after/rc evidence.
 - Preserve a source-fixed/migration-pending package as resumable state without source rollback or reapply; broad migrations, undeclared migrations, automatic down migrations and raw SQL remain forbidden.
