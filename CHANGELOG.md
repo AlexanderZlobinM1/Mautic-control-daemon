@@ -1,3 +1,6 @@
+## 1.6.170 - 2026-12-02
+- Accept an omitted `db_table_prefix` in read-only Mautic local-context discovery only when the independently discovered instance proves the authoritative database prefix is empty. Composer project and split-docroot layouts now expose the same canonical typed context for unprefixed schemas, while non-empty mismatches and DB-bound fact observation remain fail-closed.
+
 ## 1.6.169 - 2026-12-02
 
 - Normalize canonical FQDN, local UID, root, and legacy `instance@host` plugin

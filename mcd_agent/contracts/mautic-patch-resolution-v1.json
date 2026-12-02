@@ -1,6 +1,6 @@
 {
   "schema": "mcd-mautic-patch-resolution-v1",
-  "minimum_agent_version": "1.6.169",
+  "minimum_agent_version": "1.6.170",
   "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true},
   "prepared_target_input": {
     "schema": "mcd-mautic-prepared-target-input-v1",
@@ -40,7 +40,7 @@
     "required_keys": ["instance_uid", "application_root", "table_prefix"],
     "additional_properties": false,
     "types": {"instance_uid": "nonempty string", "application_root": "canonical absolute application-root string", "table_prefix": "string: empty or [A-Za-z_][A-Za-z0-9_]{0,63}"},
-    "authority": "MCD independently discovers the selected instance and requires explicit local db_table_prefix and db_name matching discovery; missing/unknown context is omitted, never null or guessed. Empty prefix is allowed only when explicitly proved locally.",
+    "authority": "MCD independently discovers the selected instance and requires db_name matching discovery. A missing local.php db_table_prefix is normalized to empty only when the authoritative independently discovered instance prefix is exactly empty; non-empty, conflicting or unknown prefixes remain fail-closed. Missing/unknown context is omitted, never null or guessed.",
     "producer": "authenticated MCC verifies selected instance UID and canonical application root; typed plans require both advertised features and agent >=1.2.65, persist and echo exact request context. Missing or changed context blocks typed apply/rollback. Legacy file-only plans remain compatible.",
     "consumer": "MCD rejects typed response context unequal to fresh request context and independently rediscovers it again during read-only observation; database identity is not an MCC-supplied input."
   },
