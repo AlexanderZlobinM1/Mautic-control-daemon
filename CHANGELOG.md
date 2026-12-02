@@ -1,3 +1,6 @@
+## 1.6.175 - 2026-12-02
+- Bound explicit runtime-poll application to the stable branch's combined segment/campaign super-priority refresh contract and added paired regression coverage with 1.7.
+
 ## 1.6.174 - 2026-12-02
 - Added patch inventory to the existing desired-state/state-push lane: MCC supplies an immutable typed signature catalog and MCD publishes cached per-instance observations without a separate status job.
 - Added package-native file gates and bounded typed read-only database predicates with fail-closed installed/missing/unknown classification and durable last-known preservation.

@@ -3179,3 +3179,5 @@ stale MCC snapshot from producing a repeated invalid-runtime loop.
 - A package is `installed` only when every fixed predicate matches and no vulnerable predicate matches. It is `missing` only for the inverse complete proof. Mixed evidence is `unknown`; scan failure preserves the durable last-known fact.
 - MCD scans only on an initial/new package fingerprint, explicit catalog rescan revision, an operation that can mutate files/DB/version, an unresolved scan error, or the stable per-host daily reconciliation. Ordinary polling and UI reads only publish cached facts.
 - Observations use the normal instance state push. Successful patch, upgrade, install, migration, restore, and plugin operations mark only affected instances dirty and request the existing fast state push; there is no patch-status command or second transport.
+
+Explicit runtime-poll application refreshes both stable dedicated super-priority worker snapshots through the stable branch adapter before ACK/state push.
