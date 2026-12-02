@@ -27,6 +27,7 @@ from mcd_agent.daemon import (
     _CAMPAIGN_TRIGGER_STUCK_UNTIL,
     _SegmentSuperPriorityLoop,
     _refresh_segment_super_priority_workers,
+    _refresh_runtime_poll_super_priority_workers,
     _PriorityTaskExecutor,
     _TASK_LOCK_BUSY_RC,
     _campaign_pressure_active,
@@ -2171,7 +2172,7 @@ class CampaignRingDispatchTests(unittest.TestCase):
             self.assertEqual(loop.run_once(now_ts=120.0), 0)
         self.assertEqual(dispatch.call_count, 1)
 
-    def test_runtime_apply_refreshes_dedicated_segment_super_worker_snapshot(self) -> None:
+    def test_runtime_poll_apply_refreshes_17_segment_super_worker_snapshot(self) -> None:
         config = SimpleNamespace(cluster_id=None)
         installs = [SimpleNamespace(root="/var/www/electronic/public_html")]
         segment_loop = Mock()
@@ -2179,7 +2180,7 @@ class CampaignRingDispatchTests(unittest.TestCase):
         running = {}
         popens = {}
 
-        _refresh_segment_super_priority_workers(
+        _refresh_runtime_poll_super_priority_workers(
             config=config,
             installs=installs,
             store=store,

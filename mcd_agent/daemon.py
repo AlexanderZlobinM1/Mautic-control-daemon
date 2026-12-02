@@ -18225,6 +18225,27 @@ def _refresh_segment_super_priority_workers(
     )
 
 
+def _refresh_runtime_poll_super_priority_workers(
+    *,
+    config: AgentConfig,
+    installs: list[object],
+    store: TaskStore,
+    running: dict[str, RunningTask],
+    popens: dict[str, subprocess.Popen[bytes]],
+    segment_loop: _SegmentSuperPriorityLoop,
+) -> None:
+    """Refresh the 1.7 segment-super lane after an explicit runtime poll."""
+
+    _refresh_segment_super_priority_workers(
+        config=config,
+        installs=installs,
+        store=store,
+        running=running,
+        popens=popens,
+        segment_loop=segment_loop,
+    )
+
+
 def _is_running(running: dict[str, RunningTask], root: str, task_type: str, entity_id: int | None) -> bool:
     if task_type in {"segment", "segment_sql"} and entity_id is not None:
         if _segment_sql_worker_running(root, int(entity_id)):
@@ -23460,14 +23481,13 @@ def run_loop(
                             )
                             if config.disable_whitelist:
                                 campaign_whitelist = set()
-                            _refresh_dedicated_super_priority_workers(
+                            _refresh_runtime_poll_super_priority_workers(
                                 config=config,
                                 installs=list(installs),
                                 store=store,
                                 running=running,
                                 popens=popens,
                                 segment_loop=segment_super_priority_loop,
-                                campaign_loop=campaign_super_priority_loop,
                             )
                             effective = result.get("effective_runtime")
                             effective = effective if isinstance(effective, dict) else local_runtime_overrides(config)
