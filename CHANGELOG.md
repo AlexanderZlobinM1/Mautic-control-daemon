@@ -1,3 +1,6 @@
+## 1.7.81 - 2026-12-02
+- Preserve every ordinary Mautic command-template value as one exact argv element during rendering, so declared Doctrine migration FQCN backslashes reach `bin/console` unchanged while existing numeric parameters retain their current syntax.
+
 ## 1.7.80 - 2026-12-02
 - Reuse the existing MCD instance database runtime for typed patch facts and declared migration-state observations instead of opening a parallel direct PyMySQL connection; `localhost` therefore follows the same already-supported socket/TCP behavior as ordinary MCD instance operations.
 

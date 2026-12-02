@@ -113,7 +113,12 @@ def render_mautic_command(
     else:
         render_params.setdefault("campaign_limit_arg", "")
 
-    rendered = template.format(**render_params)
+    format_params = {key: shlex.quote(str(value)) for key, value in render_params.items()}
+    # This value is an intentionally generated optional argument fragment, not
+    # caller-controlled data. All ordinary template values remain one argv
+    # element after shlex parsing.
+    format_params["campaign_limit_arg"] = str(render_params["campaign_limit_arg"])
+    rendered = template.format(**format_params)
     parts = shlex.split(rendered)
     if has_campaign_limit_param and _is_disabled_limit(campaign_limit):
         parts = _strip_option(parts, "--campaign-limit")
@@ -232,15 +237,16 @@ def execute_mautic_command_template(
     command_env: dict[str, str] | None = None,
     **params: object,
 ) -> tuple[int, str]:
-    rendered = str(template).format(**params)
+    rendered = str(template).format(**{key: shlex.quote(str(value)) for key, value in params.items()})
     command_name = _template_command_name(rendered)
     try:
         cmd = render_mautic_command(
             php_bin=php_bin,
             root=root,
-            template=rendered,
+            template=template,
             run_as_user=run_as_user,
             command_env=command_env,
+            **params,
         )
     except FileNotFoundError as e:
         return 3, str(e)
