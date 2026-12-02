@@ -9247,7 +9247,6 @@ _SCHEDULER_PRIORITY_SEGMENT_TASK_TYPES = frozenset(
 _SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES = frozenset(
     {"campaign_update", "campaign_rebuild", "campaign_trigger", "campaign_super_priority", "campaign_native_fallback"}
 )
-_SCHEDULER_SEGMENT_RR_CAMPAIGN_EXEMPT_TASK_TYPES = _SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES
 _SCHEDULER_PRIORITY_WORK_TASK_TYPES = (
     _SCHEDULER_PRIORITY_SEGMENT_TASK_TYPES | _SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES
 )
@@ -9421,10 +9420,7 @@ def _scheduler_shared_admission_allowed(root: str, task_type: str) -> bool:
     normalized = str(task_type or "").strip().lower()
     if normalized in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES:
         return True
-    if (
-        normalized in _SCHEDULER_SEGMENT_RR_CAMPAIGN_EXEMPT_TASK_TYPES
-        or normalized.startswith("job:plugin_operation")
-    ):
+    if normalized.startswith("job:plugin_operation"):
         return True
     with _SCHEDULER_DISTRIBUTION_LOCK:
         ready = set(_SCHEDULER_DISTRIBUTION_READY_ROOTS)
@@ -9444,10 +9440,7 @@ def _scheduler_shared_admission_ready(root: str, task_type: str) -> bool:
     normalized = str(task_type or "").strip().lower()
     if normalized in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES:
         return True
-    if (
-        normalized in _SCHEDULER_SEGMENT_RR_CAMPAIGN_EXEMPT_TASK_TYPES
-        or normalized.startswith("job:plugin_operation")
-    ):
+    if normalized.startswith("job:plugin_operation"):
         return True
     with _SCHEDULER_DISTRIBUTION_LOCK:
         ready = set(_SCHEDULER_DISTRIBUTION_READY_ROOTS)
@@ -9461,10 +9454,7 @@ def _mark_scheduler_shared_admission(root: str, task_type: str) -> None:
     normalized = str(task_type or "").strip().lower()
     if normalized in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES:
         return
-    if (
-        normalized in _SCHEDULER_SEGMENT_RR_CAMPAIGN_EXEMPT_TASK_TYPES
-        or normalized.startswith("job:plugin_operation")
-    ):
+    if normalized.startswith("job:plugin_operation"):
         return
     with _SCHEDULER_DISTRIBUTION_LOCK:
         if str(root) in _SCHEDULER_DISTRIBUTION_READY_ROOTS:
@@ -9485,10 +9475,7 @@ def _mark_scheduler_shared_admission_skip(root: str, task_type: str) -> None:
     normalized = str(task_type or "").strip().lower()
     if normalized in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES:
         return
-    if (
-        normalized in _SCHEDULER_SEGMENT_RR_CAMPAIGN_EXEMPT_TASK_TYPES
-        or normalized.startswith("job:plugin_operation")
-    ):
+    if normalized.startswith("job:plugin_operation"):
         return
     normalized_root = str(root)
     with _SCHEDULER_DISTRIBUTION_LOCK:

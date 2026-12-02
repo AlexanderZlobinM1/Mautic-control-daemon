@@ -389,27 +389,53 @@ class CampaignRingDispatchTests(unittest.TestCase):
         self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(roots[1], "segment"))
         _set_scheduler_distribution_roots([], worker_slots=1)
 
-    def test_campaign_and_plugin_admission_bypass_segment_rr_without_consuming_turn(self) -> None:
+    def test_campaign_and_segment_admission_share_one_root_turn(self) -> None:
         roots = ["/var/www/a", "/var/www/b"]
         _set_scheduler_distribution_roots(roots, worker_slots=2, cursor=0)
-        daemon_mod._mark_scheduler_shared_admission(roots[0], "segment")
 
-        # Ordinary campaigns and every plugin-operation task use their own
-        # lanes/caps. A served segment root must not starve them, and their
-        # admissions must not consume the segment root's fair-turn receipt.
+        # A campaign launch consumes the same host-wide root turn as regular
+        # segment work. A campaign-heavy root cannot immediately claim the
+        # next free worker while another root still has an unserved segment.
+        self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(roots[0], "campaign_rebuild"))
+        daemon_mod._mark_scheduler_shared_admission(roots[0], "campaign_rebuild")
         for task_type in (
             "campaign_trigger",
             "campaign_rebuild",
             "campaign_update",
             "campaign_native_fallback",
+            "segment",
+        ):
+            self.assertFalse(daemon_mod._scheduler_shared_admission_allowed(roots[0], task_type))
+        self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(roots[1], "segment"))
+
+        # Plugin operations retain their separate safety queue and do not
+        # consume or reset scheduler round-robin receipts.
+        for task_type in (
             "job:plugin_operation:woocommerce-sync",
             "job:plugin_operation_bootstrap:woocommerce-sync",
         ):
             self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(roots[0], task_type))
             daemon_mod._mark_scheduler_shared_admission(roots[0], task_type)
-
         self.assertFalse(daemon_mod._scheduler_shared_admission_allowed(roots[0], "segment"))
-        self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(roots[1], "segment"))
+        _set_scheduler_distribution_roots([], worker_slots=1)
+
+    def test_campaign_root_yields_then_reenters_after_segment_root_turn(self) -> None:
+        campaign_root = "/var/www/campaign-heavy"
+        segment_root = "/var/www/regular-segment"
+        _set_scheduler_distribution_roots([campaign_root, segment_root], worker_slots=1, cursor=0)
+
+        daemon_mod._mark_scheduler_shared_admission(campaign_root, "campaign_trigger")
+        self.assertFalse(
+            daemon_mod._scheduler_shared_admission_allowed(campaign_root, "campaign_rebuild")
+        )
+        self.assertTrue(daemon_mod._scheduler_shared_admission_allowed(segment_root, "segment"))
+        daemon_mod._mark_scheduler_shared_admission(segment_root, "segment")
+
+        # Both roots completed the round, so the next campaign turn opens
+        # immediately; there is no interval or scheduler-tick dependency.
+        self.assertTrue(
+            daemon_mod._scheduler_shared_admission_allowed(campaign_root, "campaign_rebuild")
+        )
         _set_scheduler_distribution_roots([], worker_slots=1)
 
     def test_distribution_round_reopens_free_capacity_after_full_root_scan(self) -> None:
