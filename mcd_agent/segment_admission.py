@@ -297,6 +297,7 @@ def ordinary_snapshot_order(
     stale_after_sec: int = 24 * 60 * 60,
     now_ts: float,
     include_fresh_remaining: bool = False,
+    observed_ids_are_due: bool = False,
     groups: dict[str, list[int]] | None = None,
 ) -> list[int]:
     """Build the deterministic ordinary snapshot.
@@ -330,6 +331,7 @@ def ordinary_snapshot_order(
 
     excluded = set(normalize_ids(static_priority_ids))
     observed = normalize_ids(observed_ids)
+    observed_due = set(observed) if observed_ids_are_due else set()
     retry = set(normalize_ids(retry_ids))
     baseline = (
         _normalize_baseline(baseline_snapshot)
@@ -352,6 +354,11 @@ def ordinary_snapshot_order(
             return 0  # never-built
         if sid in retry:
             return 1  # retry a terminal error before stale work
+        if sid in observed_due:
+            # The configured due SQL is itself the authoritative eligibility
+            # decision. It includes contact/membership/audit changes that are
+            # intentionally not reducible to lead_lists row timestamps.
+            return 1
         modified = _row_timestamp(row, "date_modified", "modified_ts")
         if baseline is None:
             changed = modified is not None and modified > built

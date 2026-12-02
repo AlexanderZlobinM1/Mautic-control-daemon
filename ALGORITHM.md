@@ -849,7 +849,10 @@ Mautic-командой и execution lock, восстанавливает durabl
    Поэтому один host может одновременно иметь `lazy=true`, `false`, `true`
    для трёх разных roots. Явный lazy-флаг instance `true` переключает только
    новый план этого root на due-only SQL и исключает fresh/current remaining
-   IDs из этого нового admission. Пустой lazy-plan является штатным результатом и не имеет
+   IDs из этого нового admission. IDs, выбранные due-only SQL из-за изменений
+   контактов, membership, audit или DNC, являются authoritative due-set и не
+   отбрасываются повторно по timestamps строки определения сегмента. Пустой
+   lazy-plan является штатным результатом и не имеет
    fallback на fresh/current tail. Full mode, напротив, имеет fail-safe fallback:
    если observed published IDs есть, а вторичное snapshot/definition чтение
    вернуло пустой список, observed IDs всё равно материализуются в durable plan,

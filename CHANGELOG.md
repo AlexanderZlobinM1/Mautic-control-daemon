@@ -1,3 +1,11 @@
+## 1.6.173 - 2026-12-02
+
+- Preserve exact IDs selected by the authoritative lazy segment due query
+  through ordinary-cycle admission, including contact, membership, audit and
+  DNC-driven changes that do not alter the segment definition timestamp.
+- Keep full-scan discovery-only fresh segments excluded from the lazy ring;
+  cleanup, campaign, priority and super-priority lanes are unchanged.
+
 ## 1.6.172 - 2026-12-02
 
 - Reconstruct ordinary segment cycles immediately after daemon restart using
