@@ -1,3 +1,6 @@
+## 1.7.77 - 2026-12-02
+- Treat an explicitly delivered `patch_inventory_catalog` with its dedicated derived digest as authoritative even when the operator-owned host revision is unchanged, so changed package fingerprints are persisted and enter the existing bounded inventory refresh path.
+
 ## 1.7.76 - 2026-12-02
 - Fixed explicit runtime-poll application to refresh the 1.7 segment super-priority worker through the branch-native refresh contract instead of a stable-only undefined helper, allowing newly delivered patch inventory catalogs to complete their initial scan/state push.
 

@@ -866,6 +866,7 @@ def _iter_instances_with_root_dispatch_gate(
 _MCC_RUNTIME_METADATA_KEY = "mcc_runtime_metadata"
 _RUNTIME_METADATA_SCHEMA = "mcd-runtime-sync-metadata-v1"
 _PLUGIN_OPERATIONS_RUNTIME_KEY = "plugin_operations"
+_PATCH_INVENTORY_CATALOG_RUNTIME_KEY = "patch_inventory_catalog"
 
 
 def _runtime_sync_v3_state(store: object) -> dict[str, Any]:
@@ -1207,6 +1208,32 @@ def _normalize_runtime_delta_response(store: object, response: Mapping[str, Any]
     normalized["_mcd_delta_ack_desired_state"] = ack_desired
     normalized["_mcd_delta_ack_instance_states"] = ack_instances
     return normalized
+
+
+def _runtime_authoritative_derived_paths(
+    response: Mapping[str, Any],
+) -> set[tuple[str, str, str]]:
+    """Return explicitly delivered MCC-derived fields that own their value.
+
+    A derived catalog can change while the operator-owned host revision stays
+    unchanged.  Such a sparse delivery is selected by its independently
+    acknowledged digest, so replaying the old host LWW stamp must not keep the
+    previously persisted catalog.  Keep this authority narrow: only the
+    dedicated patch inventory lane is covered here.
+    """
+
+    runtime = response.get("runtime_overrides")
+    derived = response.get("derived_runtime_sha256")
+    if not isinstance(runtime, Mapping) or not isinstance(derived, Mapping):
+        return set()
+    digest = derived.get(_PATCH_INVENTORY_CATALOG_RUNTIME_KEY)
+    if (
+        _PATCH_INVENTORY_CATALOG_RUNTIME_KEY in runtime
+        and isinstance(digest, str)
+        and bool(digest.strip())
+    ):
+        return {("host", _PATCH_INVENTORY_CATALOG_RUNTIME_KEY, "")}
+    return set()
 
 
 def _runtime_delta_pull_context(
@@ -2040,6 +2067,8 @@ def _resolve_runtime_snapshots(
     remote_runtime: Mapping[str, Any],
     local_metadata: Mapping[str, Any],
     remote_metadata: Mapping[str, Any],
+    *,
+    authoritative_remote_paths: set[tuple[str, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Resolve host and instance fields with durable last-write-wins metadata."""
     remote_runtime = _merge_legacy_priority_alias_with_metadata(remote_runtime, remote_metadata)
@@ -2084,6 +2113,7 @@ def _resolve_runtime_snapshots(
     local_wins: list[tuple[str, str, str]] = []
     remote_wins: list[tuple[str, str, str]] = []
     local_push: list[tuple[str, str, str]] = []
+    authoritative_paths = authoritative_remote_paths or set()
     for logical_path in sorted(all_logical):
         scope, key, logical_uid = logical_path
         local_paths = local_groups.get(logical_path, [])
@@ -2103,7 +2133,9 @@ def _resolve_runtime_snapshots(
             or bool(remote_stamp and remote_stamp.get("tombstone"))
         ):
             continue
-        if local_present and not remote_present and not (remote_stamp and remote_stamp.get("tombstone")):
+        if logical_path in authoritative_paths and remote_present:
+            winner = "remote"
+        elif local_present and not remote_present and not (remote_stamp and remote_stamp.get("tombstone")):
             winner = "local"
         elif remote_present and not local_present and not (local_stamp and local_stamp.get("tombstone")):
             winner = "remote"
@@ -3170,6 +3202,7 @@ def _bootstrap_remote_runtime_before_local_baseline(
         remote_runtime,
         local_metadata,
         remote_metadata,
+        authoritative_remote_paths=_runtime_authoritative_derived_paths(response),
     )
     _store_runtime_fetch_snapshot(store, response, remote_runtime, remote_metadata)
     resolved_runtime = resolution["runtime"]
@@ -24496,6 +24529,7 @@ def run_loop(
                         remote_runtime,
                         local_metadata,
                         remote_metadata,
+                        authoritative_remote_paths=_runtime_authoritative_derived_paths(ro),
                     )
                     local_runtime_push_pending = _reconcile_pending_local_runtime_after_remote(
                         store,
