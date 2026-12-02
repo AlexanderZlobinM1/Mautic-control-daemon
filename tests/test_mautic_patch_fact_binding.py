@@ -1,6 +1,12 @@
 from types import SimpleNamespace
 import pytest
-from mcd_agent.mautic_patch_fact_binding import _select_instance, validate_context, discover_execution_context
+from mcd_agent.mautic_patch_fact_binding import (
+    _resolved_local_table_prefix,
+    _select_instance,
+    bound_provider,
+    discover_execution_context,
+    validate_context,
+)
 from mcd_agent.mautic_patch_facts import PatchFactsError
 
 
@@ -47,7 +53,7 @@ def test_malformed_records_fail_closed_with_stable_error():
 
 
 @pytest.mark.parametrize("prefix", ["", "ss_"])
-def test_resolve_context_requires_explicit_discovered_prefix(tmp_path, monkeypatch, prefix):
+def test_resolve_context_binds_discovered_prefix(tmp_path, monkeypatch, prefix):
     root = layout(tmp_path / "selected")
     db = SimpleNamespace(table_prefix=prefix, name="fixture_db")
     install = SimpleNamespace(root=str(root), instance_uid="uid", db=db, local_php_path="fixture.php")
@@ -57,7 +63,41 @@ def test_resolve_context_requires_explicit_discovered_prefix(tmp_path, monkeypat
     assert discover_execution_context(config, install) == {
         "instance_uid": "uid", "application_root": str(root), "table_prefix": prefix}
     monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda path: {"db_name": "fixture_db"})
-    assert discover_execution_context(config, install) is None
+    if prefix == "":
+        assert discover_execution_context(config, install) == {
+            "instance_uid": "uid", "application_root": str(root), "table_prefix": ""}
+    else:
+        assert discover_execution_context(config, install) is None
+
+
+@pytest.mark.parametrize(
+    ("local", "discovered", "expected"),
+    [
+        ({}, "", ""),
+        ({"db_table_prefix": ""}, "", ""),
+        ({"db_table_prefix": "ss_"}, "ss_", "ss_"),
+        ({}, "ss_", None),
+        ({"db_table_prefix": "other_"}, "ss_", None),
+        ({"db_table_prefix": "invalid-prefix"}, "invalid-prefix", None),
+    ],
+)
+def test_local_prefix_omission_is_valid_only_for_authoritative_empty_discovery(local, discovered, expected):
+    assert _resolved_local_table_prefix(local, discovered) == expected
+
+
+def test_db_bound_provider_keeps_missing_prefix_fail_closed(tmp_path, monkeypatch):
+    root = layout(tmp_path / "selected")
+    db = SimpleNamespace(table_prefix="", name="fixture_db")
+    install = SimpleNamespace(root=str(root), instance_uid="uid", db=db, local_php_path="fixture.php")
+    config = SimpleNamespace(discovery_roots=[], exclude_path_contains=[], supported_mautic_majors=[],
+                             custom_instances=[], mcc_host_name="")
+    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *args: [install])
+    monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda path: {"db_name": "fixture_db"})
+    monkeypatch.setattr("mcd_agent.mautic_patch_fact_binding.validate_context", lambda plan: None)
+    observe = bound_provider(config, str(root))
+    with pytest.raises(PatchFactsError, match="fact_local_database_binding_unknown"):
+        observe({"execution_context": {"instance_uid": "uid", "application_root": str(root),
+                                        "table_prefix": ""}, "patches": []}, "status", "post_source_install")
 
 
 def test_resolve_context_never_invents_legacy_identity():

@@ -64,11 +64,34 @@ def require_receipt(accepted: dict[str, Any], current: dict[str, Any]) -> None:
         raise PatchFactsError("fact_admission_or_binding_drift")
 
 
+def _resolved_local_table_prefix(local: dict[str, str], discovered_prefix: Any) -> str | None:
+    """Bind a local.php prefix to the authoritative discovered DB layout.
+
+    Mautic installations with an unprefixed schema may omit
+    ``db_table_prefix`` entirely.  That omission is equivalent to an empty
+    prefix only when the independently discovered instance already proves an
+    empty prefix.  A non-empty discovered prefix still requires an explicit,
+    exact local.php value; conflicting or malformed values remain fail-closed.
+    """
+
+    from mcd_agent.mautic_patch_facts import _IDENT
+
+    if not isinstance(discovered_prefix, str):
+        return None
+    raw_prefix = local.get("db_table_prefix")
+    if raw_prefix is None:
+        return "" if discovered_prefix == "" else None
+    if not isinstance(raw_prefix, str):
+        return None
+    if raw_prefix and not _IDENT.fullmatch(raw_prefix):
+        return None
+    return raw_prefix if raw_prefix == discovered_prefix else None
+
+
 def discover_execution_context(config: Any, selected: Any) -> dict[str, str] | None:
     """Supply a proven resolve context, never a discovery default or secret."""
     from mcd_agent.discovery import discover_mautic
     from mcd_agent.localphp import parse_local_php
-    from mcd_agent.mautic_patch_facts import _IDENT
     from mcd_agent.instance_uid import instance_uid_matches
     root = getattr(selected, "root", None)
     if not root or not hasattr(config, "discovery_roots"):
@@ -83,9 +106,8 @@ def discover_execution_context(config: Any, selected: Any) -> dict[str, str] | N
                 or db is None or not install.local_php_path):
             return None
         local = parse_local_php(install.local_php_path)
-        prefix = local.get("db_table_prefix")
-        if (not isinstance(prefix, str) or (prefix and not _IDENT.fullmatch(prefix))
-                or prefix != db.table_prefix or local.get("db_name") != db.name):
+        prefix = _resolved_local_table_prefix(local, db.table_prefix)
+        if prefix is None or local.get("db_name") != db.name:
             return None
         return {"instance_uid": selected.instance_uid, "application_root": str(app), "table_prefix": prefix}
     except (PatchFactsError, OSError, ValueError):

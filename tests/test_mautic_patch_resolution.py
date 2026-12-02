@@ -41,7 +41,7 @@ class MauticPatchResolutionTransportTests(unittest.TestCase):
             "effective_hostname": "fixture.example",
         }
 
-    def _resolve(self, response):
+    def _resolve(self, response, *, operation="apply"):
         with (
             patch.object(resolution, "resolve_agent_identity", side_effect=self._identity),
             patch.object(resolution.urllib.request, "urlopen", return_value=_Response(response)) as urlopen,
@@ -51,7 +51,7 @@ class MauticPatchResolutionTransportTests(unittest.TestCase):
                 self.install,
                 trigger="daemon_reconcile",
                 phase="before_plugin_reload",
-                operation="apply",
+                operation=operation,
                 observed_version="7.2.0",
                 observed_major=7,
                 install_type="composer",
@@ -146,6 +146,25 @@ class MauticPatchResolutionTransportTests(unittest.TestCase):
             with patch("mcd_agent.mautic_patch_fact_binding.discover_execution_context", return_value=fresh):
                 with self.assertRaisesRegex(resolution.MauticPatchResolutionError, "execution_context_mismatch"):
                     self._resolve(response)
+
+    def test_source_only_status_accepts_authoritative_empty_prefix_context(self):
+        context = {
+            "instance_uid": "fixture-instance-001",
+            "application_root": "/fixture/app",
+            "table_prefix": "",
+        }
+        response = json.loads(json.dumps(self.fixture["resolve_response"]))
+        response["plan"]["operation"] = "status"
+        response["plan"].pop("execution_context", None)
+        for record in response["plan"]["patches"]:
+            record.pop("preconditions", None)
+            record.pop("rollback_preconditions", None)
+        response["plan_sha256"] = resolution.canonical_json_sha256(response["plan"])
+        with patch("mcd_agent.mautic_patch_fact_binding.discover_execution_context", return_value=context):
+            result, call = self._resolve(response, operation="status")
+        self.assertEqual(result["status"], "selected")
+        self.assertNotIn("execution_context", result["plan"])
+        self.assertEqual(json.loads(call.call_args.args[0].data)["execution_context"], context)
 
     def test_rejects_unknown_record_fields(self):
         response = json.loads(json.dumps(self.fixture["resolve_response"]))
