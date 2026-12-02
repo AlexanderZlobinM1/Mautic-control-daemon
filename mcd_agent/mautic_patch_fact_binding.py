@@ -77,14 +77,15 @@ def require_receipt(accepted: dict[str, Any], current: dict[str, Any]) -> None:
         raise PatchFactsError("fact_admission_or_binding_drift")
 
 
-def _resolved_local_table_prefix(local: dict[str, str], discovered_prefix: Any) -> str | None:
+def _resolved_local_table_prefix(local: dict[str, Any], discovered_prefix: Any) -> str | None:
     """Bind a local.php prefix to the authoritative discovered DB layout.
 
     Mautic installations with an unprefixed schema may omit
-    ``db_table_prefix`` entirely.  That omission is equivalent to an empty
-    prefix only when the independently discovered instance already proves an
-    empty prefix.  A non-empty discovered prefix still requires an explicit,
-    exact local.php value; conflicting or malformed values remain fail-closed.
+    ``db_table_prefix`` or explicitly store PHP NULL.  Either form is
+    equivalent to an empty prefix only when the independently discovered
+    instance already proves an empty prefix.  A non-empty discovered prefix
+    still requires an explicit, exact local.php value; conflicting or malformed
+    values remain fail-closed.
     """
 
     from mcd_agent.mautic_patch_facts import _IDENT
@@ -149,10 +150,10 @@ def bound_provider(config: Any, selected_root: str):
                 or str(requested) != context["application_root"]
                 or db is None or db.table_prefix != context["table_prefix"] or not install.local_php_path):
             raise PatchFactsError("fact_independent_instance_binding_mismatch")
-        # Prefix omission is not proof of an empty prefix. Do not use discovery's
-        # historical default to fabricate a database binding for a typed plan.
         local = parse_local_php(install.local_php_path)
-        if local.get("db_table_prefix") != db.table_prefix or local.get("db_name") != db.name:
+        local_prefix = _resolved_local_table_prefix(local, db.table_prefix)
+        if (local_prefix is None or local_prefix != context["table_prefix"]
+                or local.get("db_name") != db.name):
             raise PatchFactsError("fact_local_database_binding_unknown")
         predicates: list[dict[str, Any]] = []
         indexes: dict[str, int] = {}
