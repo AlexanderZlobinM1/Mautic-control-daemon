@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from mcd_agent import mautic_patch_plan_v3 as executor
 
@@ -23,7 +25,152 @@ def _payload(plan, content: bytes) -> None:
     item["sha256"] = hashlib.sha256(content).hexdigest()
 
 
+MIGRATION = "Mautic\\Migrations\\Version20261118090000"
+
+
+class MigrationProvider:
+    def __init__(self, state="pending", fail_once=False):
+        self.states = {MIGRATION: state, "Mautic\\Migrations\\Version20200101000000": "pending"}
+        self.executed = []
+        self.fail_once = fail_once
+
+    def __call__(self, *_args, **_kwargs):
+        raise AssertionError("ordinary predicate provider must not run for declaration-only plans")
+
+    def observe_declared_migrations(self, plan, _operation, phase):
+        records = {}
+        for record in plan["patches"]:
+            if phase in record["phases"] and record.get("doctrine_migrations"):
+                records[record["id"]] = [
+                    {"fqcn": item["fqcn"], "state": self.states[item["fqcn"]]}
+                    for item in record["doctrine_migrations"]
+                ]
+        return {"schema": "mcd-mautic-patch-migrations-observation-v1", "records": records,
+                "observations_sha256": "0" * 64}
+
+    def execute_declared_migration(self, declaration):
+        self.executed.append(declaration["fqcn"])
+        if self.fail_once:
+            self.fail_once = False
+            return 1
+        self.states[declaration["fqcn"]] = "executed"
+        return 0
+
+
 class MauticPatchPlanV3Tests(unittest.TestCase):
+    def migration_plan(self, *, run_id="fixture-run"):
+        plan = _plan()
+        plan["run_id"] = run_id
+        plan["execution_context"] = {
+            "instance_uid": "fixture-instance",
+            "application_root": str(self.root),
+            "table_prefix": "",
+        }
+        migration_path = "docroot/app/migrations/Version20261118090000.php"
+        migration_file = self.root / migration_path
+        migration_file.parent.mkdir(parents=True, exist_ok=True)
+        migration_file.write_text("<?php final class Version20261118090000 {}\n", encoding="utf-8")
+        record = plan["patches"][0]
+        record["source_paths"].append(migration_path)
+        record["doctrine_migrations"] = [{
+            "fqcn": MIGRATION,
+            "source_path": migration_path,
+            "table_suffix": "migrations",
+            "version_column": "version",
+            "encoding": "fqcn_utf8",
+        }]
+        return plan
+
+    def test_declared_migration_runs_after_source_and_receipt_is_bounded(self):
+        plan = self.migration_plan()
+        provider = MigrationProvider()
+        result = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(self.source.read_bytes(), b"after\n")
+        self.assertEqual(provider.executed, [MIGRATION])
+        migration = result["patches"][0]["migrations"][0]
+        self.assertEqual(
+            migration,
+            {"fqcn": MIGRATION, "source_path": "docroot/app/migrations/Version20261118090000.php",
+             "before_state": "pending", "after_state": "executed", "rc": 0, "decision": "executed"},
+        )
+        repeated = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(repeated["patches"][0]["migrations"][0]["decision"], "already")
+        self.assertEqual(repeated["patches"][0]["migrations"][0]["after_state"], "executed")
+
+    def test_fixed_source_pending_migration_resumes_without_source_reapply(self):
+        plan = self.migration_plan()
+        self.source.write_bytes(b"after\n")
+        inode = self.source.stat().st_ino
+        provider = MigrationProvider()
+        status = executor.execute(str(self.root), dict(plan, operation="status"), facts_provider=provider)
+        self.assertEqual(status["patches"][0]["decision"], "migration_pending")
+        result = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(result["patches"][0]["decision"], "applied")
+        self.assertEqual(self.source.stat().st_ino, inode)
+        self.assertEqual(provider.executed, [MIGRATION])
+
+    def test_executed_declared_migration_is_idempotent_and_unrelated_is_untouched(self):
+        plan = self.migration_plan()
+        self.source.write_bytes(b"after\n")
+        provider = MigrationProvider(state="executed")
+        result = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(result["patches"][0]["decision"], "already")
+        self.assertEqual(provider.executed, [])
+        self.assertEqual(provider.states["Mautic\\Migrations\\Version20200101000000"], "pending")
+
+    def test_applied_ledger_rechecks_and_resumes_pending_migration(self):
+        plan = self.migration_plan(run_id="migration-ledger-recheck")
+        provider = MigrationProvider()
+        executor.execute(str(self.root), plan, facts_provider=provider)
+        provider.states[MIGRATION] = "pending"
+        result = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(provider.executed, [MIGRATION, MIGRATION])
+        self.assertEqual(result["patches"][0]["migrations"][0]["decision"], "executed")
+        self.assertEqual(result["patches"][0]["migrations"][0]["after_state"], "executed")
+
+    def test_failed_migration_preserves_fixed_source_and_same_run_resumes(self):
+        plan = self.migration_plan(run_id="migration-resume")
+        provider = MigrationProvider(fail_once=True)
+        with self.assertRaisesRegex(executor.PatchPlanV3Error, "declared_migration_failed"):
+            executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(self.source.read_bytes(), b"after\n")
+        result = executor.execute(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(provider.executed, [MIGRATION, MIGRATION])
+
+    def test_executed_migration_with_vulnerable_source_is_ambiguous(self):
+        plan = self.migration_plan()
+        provider = MigrationProvider(state="executed")
+        with self.assertRaisesRegex(executor.PatchPlanV3Error, "migration_source_state_ambiguous"):
+            executor.atomic_preflight(str(self.root), plan, facts_provider=provider)
+        self.assertEqual(self.source.read_bytes(), b"before\n")
+
+    def test_declared_migration_validation_rejects_mismatched_source_basename(self):
+        plan = self.migration_plan()
+        plan["patches"][0]["doctrine_migrations"][0]["source_path"] = "docroot/app/fixture.txt"
+        with self.assertRaisesRegex(executor.PatchPlanV3Error, "doctrine_migration_invalid"):
+            executor.execute(str(self.root), plan, facts_provider=MigrationProvider())
+
+    def test_bound_migration_executor_invokes_only_exact_up_command(self):
+        from mcd_agent.mautic_patch_fact_binding import bound_provider
+        (self.root / "bin").mkdir()
+        (self.root / "bin/console").write_text("fixture", encoding="utf-8")
+        (self.root / "composer.json").write_text("{}", encoding="utf-8")
+        (self.root / "docroot/plugins").mkdir(parents=True)
+        config = SimpleNamespace(php_bin="/usr/local/bin/php", command_timeout_sec=321,
+                                 mautic_run_as_user="www-data")
+        provider = bound_provider(config, str(self.root / "docroot"))
+        declaration = self.migration_plan()["patches"][0]["doctrine_migrations"][0]
+        with patch("mcd_agent.executor.execute_mautic_command_template", return_value=(0, "ignored")) as run:
+            self.assertEqual(provider.execute_declared_migration(declaration), 0)
+        self.assertEqual(run.call_args.kwargs, {
+            "php_bin": "/usr/local/bin/php",
+            "root": str(self.root.resolve()),
+            "template": "doctrine:migrations:execute {fqcn} --up",
+            "timeout_sec": 321,
+            "run_as_user": "www-data",
+            "fqcn": MIGRATION,
+        })
     def test_mixed_gate_groups_are_ambiguous_even_when_one_group_is_complete(self):
         path = self.root / "docroot/app/mixed.txt"
         path.write_bytes(b"vulnerable-a\nvulnerable-b\nfixed-a\n")

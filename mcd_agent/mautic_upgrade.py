@@ -2953,7 +2953,8 @@ def run_upgrade_apply(
             from mcd_agent.mautic_patch_stage import application_root
             from mcd_agent.mautic_patch_plan_v3 import verify_applied
             verification = verify_applied(str(application_root(install_root)), validated_patch_plan,
-                                          accepted_facts=getattr(target_stage, "facts_receipt", None))
+                                          accepted_facts=getattr(target_stage, "facts_receipt", None),
+                                          facts_provider=patch_facts_provider)
             if not patch_evidence_reported:
                 _report_upgrade_patch_evidence(
                     config, inst, patch_resolution, validated_patch_plan,

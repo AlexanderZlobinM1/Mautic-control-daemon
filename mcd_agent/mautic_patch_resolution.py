@@ -48,6 +48,7 @@ _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_MIGRATION_FQCN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\\[A-Za-z_][A-Za-z0-9_]*)+\Z")
 _MCC_403_DETAIL_RE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
 _IMPLEMENTED_EXECUTION_KINDS = {"git_patch_v1"}
 
@@ -299,6 +300,38 @@ def _validate_legacy_state(value: Any) -> None:
         raise MauticPatchResolutionError("legacy_state_kind_unsupported")
 
 
+def _validate_doctrine_migrations(value: Any, source_paths: set[str]) -> None:
+    if value is None:
+        return
+    if not isinstance(value, list) or not value or len(value) > 16:
+        raise MauticPatchResolutionError("patch_doctrine_migrations_invalid")
+    seen_fqcn: set[str] = set()
+    seen_paths: set[str] = set()
+    required = {"fqcn", "source_path", "table_suffix", "version_column", "encoding"}
+    for row in value:
+        if not isinstance(row, dict) or set(row) != required:
+            raise MauticPatchResolutionError("patch_doctrine_migration_fields_invalid")
+        fqcn = row.get("fqcn")
+        source_path = row.get("source_path")
+        basename = str(fqcn or "").rsplit("\\", 1)[-1]
+        if (
+            not isinstance(fqcn, str)
+            or not _MIGRATION_FQCN_RE.fullmatch(fqcn)
+            or len(fqcn.encode("utf-8")) > 1024
+            or fqcn in seen_fqcn
+            or not _safe_relative_path(source_path)
+            or source_path not in source_paths
+            or source_path in seen_paths
+            or Path(source_path).name != basename + ".php"
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(row.get("table_suffix", "")))
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(row.get("version_column", "")))
+            or row.get("encoding") != "fqcn_utf8"
+        ):
+            raise MauticPatchResolutionError("patch_doctrine_migration_invalid")
+        seen_fqcn.add(fqcn)
+        seen_paths.add(source_path)
+
+
 def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigger: str, phase: str) -> None:
     plan_fields = set(contract["plan_fields"])
     if not plan_fields.issubset(plan) or set(plan) - plan_fields - set(contract.get("plan_optional_fields", [])):
@@ -382,6 +415,7 @@ def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigg
             }:
                 raise MauticPatchResolutionError("patch_gate_logic_invalid")
             _validate_gates(record, set(source_paths))
+            _validate_doctrine_migrations(record.get("doctrine_migrations"), set(source_paths))
             payload_path = record.get("payload_path")
             if not _safe_relative_path(payload_path, suffix=".patch") or payload_path not in payload_by_path or payload_path in used_payload_paths:
                 raise MauticPatchResolutionError("patch_payload_reference_invalid")

@@ -2,12 +2,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+import copy
 from typing import Any
 
 from mcd_agent.mautic_patch_facts import PatchFactsError, ReadOnlyObserver, digest
 
 
 def needs_facts(plan: dict[str, Any]) -> bool:
+    records = plan.get("patches")
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise PatchFactsError("fact_records_invalid")
+    return any(
+        record.get("preconditions")
+        or record.get("rollback_preconditions")
+        or record.get("doctrine_migrations")
+        for record in records
+    )
+
+
+def needs_predicate_facts(plan: dict[str, Any]) -> bool:
     records = plan.get("patches")
     if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
         raise PatchFactsError("fact_records_invalid")
@@ -185,4 +198,52 @@ def bound_provider(config: Any, selected_root: str):
                    "observations_sha256": digest(binding), "records": matches_by_record}
         return dict(receipt, invocation={"operation": operation, "phase": phase},
                     invocation_sha256=digest({"receipt": receipt, "operation": operation, "phase": phase}))
+    def observe_declared_migrations(plan: dict[str, Any], operation: str, phase: str) -> dict[str, Any]:
+        synthetic = copy.deepcopy(plan)
+        records = []
+        bindings: list[tuple[str, str, str]] = []
+        for record in plan["patches"]:
+            if phase not in record["phases"]:
+                continue
+            for index, migration in enumerate(record.get("doctrine_migrations", [])):
+                synthetic_id = f"MIGRATION-{len(records):03d}"
+                predicate = {
+                    "kind": "migration_execution_state",
+                    "table_suffix": migration["table_suffix"],
+                    "version_column": migration["version_column"],
+                    "migration": migration["fqcn"],
+                    "encoding": migration["encoding"],
+                    "expected": "executed",
+                }
+                records.append({"id": synthetic_id, "preconditions": [predicate]})
+                bindings.append((record["id"], migration["fqcn"], synthetic_id))
+        if not records:
+            return {"schema": "mcd-mautic-patch-migrations-observation-v1", "records": {},
+                    "observations_sha256": digest({"records": {}})}
+        synthetic["patches"] = records
+        receipt = observe(synthetic, operation, phase)
+        result: dict[str, list[dict[str, str]]] = {}
+        for record_id, fqcn, synthetic_id in bindings:
+            executed = receipt["records"][synthetic_id]["preconditions"]
+            result.setdefault(record_id, []).append({"fqcn": fqcn, "state": "executed" if executed else "pending"})
+        binding = {"records": result, "database_binding_sha256": receipt["observation_binding"]["database_binding_sha256"]}
+        return {"schema": "mcd-mautic-patch-migrations-observation-v1", "records": result,
+                "observations_sha256": digest(binding)}
+
+    def execute_declared_migration(declaration: dict[str, Any]) -> int:
+        from mcd_agent.executor import execute_mautic_command_template
+        from mcd_agent.mautic_root_mapping import discover_root_mapping
+        project_root = discover_root_mapping(selected_root)["project_root"]
+        rc, _output = execute_mautic_command_template(
+            php_bin=str(getattr(config, "php_bin", "php") or "php"),
+            root=project_root,
+            template="doctrine:migrations:execute {fqcn} --up",
+            timeout_sec=int(getattr(config, "command_timeout_sec", 0) or 0),
+            run_as_user=str(getattr(config, "mautic_run_as_user", "www-data") or "www-data"),
+            fqcn=declaration["fqcn"],
+        )
+        return int(rc)
+
+    observe.observe_declared_migrations = observe_declared_migrations
+    observe.execute_declared_migration = execute_declared_migration
     return observe

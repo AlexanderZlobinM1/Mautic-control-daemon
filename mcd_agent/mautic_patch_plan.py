@@ -12,7 +12,9 @@ _RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
 class PatchPlanError(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, evidence: dict[str, Any] | None = None):
+        super().__init__(reason)
+        self.evidence = evidence if isinstance(evidence, dict) else None
 
 
 def contract() -> dict[str, Any]:
@@ -118,7 +120,7 @@ def _dispatch(root_value: str, raw_plan: str, run_id: str, operation: str, phase
             raise PatchPlanError("v3_invocation_argument_mismatch")
         return engine.execute(root_value, plan, phase=phase, **facts_options)
     except RuntimeError as exc:
-        raise PatchPlanError(str(exc)) from exc
+        raise PatchPlanError(str(exc), evidence=getattr(exc, "evidence", None)) from exc
 
 
 def atomic_preflight(root_value: str, raw_plan: str, run_id: str, **facts_options):

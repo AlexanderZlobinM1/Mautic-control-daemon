@@ -1,3 +1,8 @@
+## 1.7.78 - 2026-12-02
+- Added bounded declarative exact Doctrine migration execution to immutable v3 patch records. MCD observes exact migration state, runs only the declared FQCN with `doctrine:migrations:execute --up`, verifies execution, and emits per-migration before/after/rc evidence.
+- Preserve a source-fixed/migration-pending package as resumable state without source rollback or reapply; broad migrations, undeclared migrations, automatic down migrations and raw SQL remain forbidden.
+- Bind successful patch operations to the canonical instance root, durably mark patch inventory dirty, run the existing fast state push and include bounded reconciliation status in the terminal receipt.
+
 ## 1.7.77 - 2026-12-02
 - Treat an explicitly delivered `patch_inventory_catalog` with its dedicated derived digest as authoritative even when the operator-owned host revision is unchanged, so changed package fingerprints are persisted and enter the existing bounded inventory refresh path.
 

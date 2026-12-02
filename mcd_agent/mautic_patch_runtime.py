@@ -124,7 +124,8 @@ def run(config: Any, install: Any, *, phase: str, operation: str = "apply",
                     "status": result["status"], "selected": result.get("selected", []),
                     "records": [{"id": row["id"], "execution_kind": next(record["execution_kind"] for record in plan["patches"] if record["id"] == row["id"]),
                                  "decision": row["decision"], "gates": row.get("gates", []),
-                                 "before_sha256": row.get("before_sha256"), "after_sha256": row.get("after_sha256")}
+                                 "before_sha256": row.get("before_sha256"), "after_sha256": row.get("after_sha256"),
+                                 "migrations": row.get("migrations", [])}
                                 for row in result.get("patches", [])],
                     "rollback": {"available": bool(result.get("rollback_available")),
                                  "attempted": bool(result.get("rollback_attempted")),
@@ -175,6 +176,29 @@ def run(config: Any, install: Any, *, phase: str, operation: str = "apply",
                 except Exception as exc:
                     logging.error("[%s] patch delivery status persistence failed after completed execution: %s", root, exc)
                     metadata_warnings.append("delivery_receipt_update:" + type(exc).__name__)
+        patch_inventory_reconciliation: dict[str, Any] = {"status": "not_applicable", "instances": []}
+        if result.get("status") == "success" and operation in {"apply", "rollback"}:
+            try:
+                from mcd_agent.state_push import sync_patch_inventory_after_operation
+                patch_inventory_reconciliation = sync_patch_inventory_after_operation(
+                    config,
+                    reason=f"mautic-patch-runtime-{operation}",
+                    instance_uid=str(getattr(install, "instance_uid", "") or ""),
+                    root=str(app_root),
+                )
+            except Exception as exc:
+                patch_inventory_reconciliation = {
+                    "status": "pending",
+                    "instances": [str(getattr(install, "instance_uid", "") or "")],
+                    "reason": f"mautic-patch-runtime-{operation}",
+                    "last_error": type(exc).__name__,
+                }
+            receipt["patch_inventory_reconciliation"] = patch_inventory_reconciliation
+            if receipt_path is not None:
+                try:
+                    _save_local_receipt(app_root, str(plan["run_id"]), receipt)
+                except Exception as exc:
+                    metadata_warnings.append("inventory_reconciliation_receipt_update:" + type(exc).__name__)
         return dict(
             result,
             root=root,
@@ -182,10 +206,14 @@ def run(config: Any, install: Any, *, phase: str, operation: str = "apply",
             receipt_path=str(receipt_path) if receipt_path is not None else "",
             receipt_persistence=receipt_persistence,
             management_delivery=delivery,
+            patch_inventory_reconciliation=patch_inventory_reconciliation,
             metadata_warnings=metadata_warnings,
         )
     except (OSError, RuntimeError, ValueError) as exc:
-        return {"status": "error", "root": root, "reason": str(exc)}
+        result = {"status": "error", "root": root, "reason": str(exc)}
+        if isinstance(getattr(exc, "evidence", None), dict):
+            result["evidence"] = exc.evidence
+        return result
 
 
 def reconcile(config: Any, installs: list[Any], *, phase: str) -> list[dict[str, Any]]:

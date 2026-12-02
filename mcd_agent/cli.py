@@ -5494,12 +5494,22 @@ def main() -> int:
             result = rollback(args.root or "", args.plan_json, args.run_id, **options) if args.op == "rollback" else execute(args.root or "", args.plan_json, args.phase, args.run_id, args.op, **options)
         except PatchPlanError as exc:
             result = {"status": "error", "reason": str(exc)}
+            if exc.evidence is not None:
+                result["evidence"] = exc.evidence
         if result.get("status") == "success" and args.op in {"apply", "rollback"}:
-            sync_patch_inventory_after_operation(
-                cfg,
-                reason=f"mautic-patch-plan-{args.op}",
-                root=str(args.root or ""),
-            )
+            try:
+                result["patch_inventory_reconciliation"] = sync_patch_inventory_after_operation(
+                    cfg,
+                    reason=f"mautic-patch-plan-{args.op}",
+                    root=str(args.root or ""),
+                )
+            except Exception as exc:
+                result["patch_inventory_reconciliation"] = {
+                    "status": "pending",
+                    "instances": [],
+                    "reason": f"mautic-patch-plan-{args.op}",
+                    "last_error": type(exc).__name__,
+                }
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0 if result.get("status") == "success" else 2
 

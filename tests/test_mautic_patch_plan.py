@@ -52,3 +52,15 @@ def test_rejection_evidence_remains_terminal_and_reports_no_mutation():
     assert evidence['upgrade_started'] is False
     assert evidence['rollback_attempted'] is False
     assert evidence['selected'] == evidence['applied'] == []
+
+
+def test_v3_adapter_preserves_bounded_failure_evidence(tmp_path, monkeypatch):
+    value = plan()
+    from mcd_agent import mautic_patch_plan_v3
+    bounded = {"id": "FIXTURE-GENERIC-PATCH", "migrations": [{"rc": 1, "decision": "failed"}]}
+    monkeypatch.setattr(mautic_patch_plan_v3, "execute", lambda *_a, **_kw: (_ for _ in ()).throw(
+        mautic_patch_plan_v3.PatchPlanV3Error("patch_declared_migration_failed", evidence=bounded)
+    ))
+    with pytest.raises(patch.PatchPlanError, match="declared_migration_failed") as raised:
+        patch.execute(str(tmp_path), json.dumps(value), value["phase"], value["run_id"])
+    assert raised.value.evidence == bounded

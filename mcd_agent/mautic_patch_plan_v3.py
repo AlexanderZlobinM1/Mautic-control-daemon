@@ -240,6 +240,42 @@ def _validate_plan(plan: dict[str, Any]) -> str:
     return canonical_json_sha256(plan)
 
 
+def _declared_migrations(records: list[dict[str, Any]]) -> bool:
+    return any(record.get("doctrine_migrations") for record in records)
+
+
+def _observe_migrations(plan: dict[str, Any], provider, operation: str, phase: str) -> dict[str, Any] | None:
+    records = [record for record in plan["patches"] if phase in record["phases"]]
+    if not _declared_migrations(records):
+        return None
+    observer = getattr(provider, "observe_declared_migrations", None) if provider is not None else None
+    if not callable(observer):
+        raise PatchPlanV3Error("patch_migration_observer_required")
+    try:
+        return observer(plan, operation, phase)
+    except (ValueError, OSError) as exc:
+        raise PatchPlanV3Error(str(exc)) from exc
+
+
+def _bind_migration_states(outcomes: list[dict[str, Any]], observation: dict[str, Any] | None) -> None:
+    if observation is None:
+        return
+    records = observation.get("records")
+    if not isinstance(records, dict):
+        raise PatchPlanV3Error("patch_migration_observation_invalid")
+    for outcome in outcomes:
+        migrations = records.get(outcome["id"], [])
+        if not migrations:
+            continue
+        if any(row.get("state") not in {"pending", "executed"} for row in migrations):
+            raise PatchPlanV3Error("patch_migration_observation_invalid")
+        outcome["migrations"] = [dict(row) for row in migrations]
+        if outcome["decision"] == "candidate" and any(row["state"] == "executed" for row in migrations):
+            raise PatchPlanV3Error("patch_migration_source_state_ambiguous")
+        if outcome["decision"] == "already" and any(row["state"] == "pending" for row in migrations):
+            outcome["decision"] = "migration_pending"
+
+
 def _simulate(root: Path, plan: dict[str, Any], phase: str | None = None, facts: dict[str, Any] | None = None) -> tuple[Path, list[dict[str, Any]], dict[str, tuple[bytes | None, int]]]:
     temp = Path(tempfile.mkdtemp(prefix="mcd-patch-v3-"))
     try:
@@ -548,13 +584,23 @@ def atomic_preflight(root_value: str, plan_value: dict[str, Any] | str, *, facts
     facts = _observe_facts(plan, facts_provider, "verify", plan["phase"])
     temp, outcomes, _final = _simulate(root, plan, facts=facts)
     shutil.rmtree(temp, ignore_errors=True)
+    migration_phases = (
+        list(dict.fromkeys(item for record in plan["patches"] for item in record["phases"]))
+        if plan["trigger"] == "upgrade_lifecycle"
+        else [plan["phase"]]
+    )
+    for migration_phase in migration_phases:
+        _bind_migration_states(
+            outcomes,
+            _observe_migrations(plan, facts_provider, "verify", migration_phase),
+        )
     return {"schema": "mcd-mautic-patch-preflight-v3", "status": "success",
             "operation": "patch_preflight", "run_id": plan["run_id"],
             "plan_sha256": digest, "selected": [row["id"] for row in outcomes],
             "patches": outcomes, "facts_receipt": facts, "upgrade_started": False, "rollback_attempted": False}
 
 
-def verify_applied(root_value: str, plan_value: dict[str, Any] | str, *, accepted_facts=None) -> dict[str, Any]:
+def verify_applied(root_value: str, plan_value: dict[str, Any] | str, *, accepted_facts=None, facts_provider=None) -> dict[str, Any]:
     plan = json.loads(plan_value) if isinstance(plan_value, str) else plan_value
     digest = _validate_plan(plan)
     root = _root(root_value)
@@ -567,6 +613,10 @@ def verify_applied(root_value: str, plan_value: dict[str, Any] | str, *, accepte
         if state != "already":
             raise PatchPlanV3Error("patch_final_fixed_gate_failed")
         outcomes.append({"id": record["id"], "decision": "already", "gates": gates})
+    for phase in dict.fromkeys(phase for record in plan["patches"] for phase in record["phases"]):
+        _bind_migration_states(outcomes, _observe_migrations(plan, facts_provider, "verify", phase))
+    if any(outcome.get("decision") == "migration_pending" for outcome in outcomes):
+        raise PatchPlanV3Error("patch_final_declared_migration_pending")
     return {"status": "success", "operation": "verify_applied", "run_id": plan["run_id"],
             "plan_sha256": digest, "patches": outcomes}
 
@@ -606,6 +656,8 @@ def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | 
     if operation in {"status", "verify"}:
         temp, outcomes, _final = _simulate(root, plan, selected_phase, facts)
         shutil.rmtree(temp, ignore_errors=True)
+        migrations = _observe_migrations(plan, facts_provider, operation, selected_phase)
+        _bind_migration_states(outcomes, migrations)
         for outcome in outcomes:
             record = next(row for row in plan["patches"] if row["id"] == outcome["id"])
             if outcome["decision"] == "already" and record.get("legacy_state"):
@@ -624,6 +676,8 @@ def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | 
     if operation != "apply":
         raise PatchPlanV3Error("patch_operation_unsupported")
     temp, outcomes, final = _simulate(root, plan, selected_phase, facts)
+    migration_before = _observe_migrations(plan, facts_provider, "apply", selected_phase)
+    _bind_migration_states(outcomes, migration_before)
     try:
         records_by_path: dict[str, dict[str, Any]] = {}
         for record in records:
@@ -657,37 +711,99 @@ def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | 
                         snapshots.append(imported)
             ledger["snapshots"] = snapshots
         ledger_path = _ledger_path(root, ledger_run_id)
+        existing = None
         if ledger_path.exists():
             existing = _load_ledger(ledger_path)
             if existing.get("plan_sha256") != plan_sha:
                 raise PatchPlanV3Error("patch_run_id_reused")
-            if existing.get("status") != "applied" or any(_current_sha(_file(root, item["path"])) != item["after_sha256"] for item in existing.get("snapshots", [])):
+            if existing.get("status") not in {"source_applied", "applied"} or any(_current_sha(_file(root, item["path"])) != item["after_sha256"] for item in existing.get("snapshots", [])):
                 raise PatchPlanV3Error("patch_existing_ledger_state_mismatch")
-            return {"status": "success", "operation": "apply", "run_id": plan["run_id"], "plan_sha256": plan_sha, "patches": outcomes, "rollback_available": bool(existing.get("snapshots"))}
-        _save_ledger(ledger_path, ledger)
+            ledger = existing
+            snapshots = list(existing.get("snapshots", []))
+            if existing.get("status") == "applied" and not any(
+                outcome.get("decision") == "migration_pending" for outcome in outcomes
+            ):
+                current_migrations = (migration_before or {}).get("records", {})
+                for outcome in outcomes:
+                    record = next(record for record in records if record["id"] == outcome["id"])
+                    if record.get("doctrine_migrations"):
+                        states = {
+                            row["fqcn"]: row["state"]
+                            for row in current_migrations.get(record["id"], [])
+                        }
+                        outcome["migrations"] = [
+                            {"fqcn": item["fqcn"], "source_path": item["source_path"],
+                             "before_state": "executed", "after_state": "executed",
+                             "rc": 0, "decision": "already"}
+                            for item in record["doctrine_migrations"]
+                            if states.get(item["fqcn"]) == "executed"
+                        ]
+                return {"status": "success", "operation": "apply", "run_id": plan["run_id"], "plan_sha256": plan_sha, "patches": outcomes, "rollback_available": bool(existing.get("snapshots"))}
+        else:
+            _save_ledger(ledger_path, ledger)
         if facts is not None:
             from mcd_agent.mautic_patch_fact_binding import require_receipt
             try:
                 require_receipt(facts, _observe_facts(plan, facts_provider, "apply", selected_phase))
             except ValueError as exc:
                 raise PatchPlanV3Error(str(exc)) from exc
-        for item in snapshots:
-            path = _file(root, item["path"], create_parents=True)
-            expected_before = item.get("before_sha256")
-            if _current_sha(path) != expected_before:
-                raise PatchPlanV3Error("patch_source_changed_after_preflight")
-        for relative in records_by_path:
-            after_bytes, mode = final[relative]
-            if after_bytes is None:
-                raise PatchPlanV3Error("patch_delete_unsupported")
-            item = next(row for row in snapshots if row["path"] == relative)
-            path = _file(root, relative, create_parents=True)
-            _atomic_replace(path, after_bytes, mode, int(item["uid"]), int(item["gid"]))
+        if existing is None:
+            for item in snapshots:
+                path = _file(root, item["path"], create_parents=True)
+                expected_before = item.get("before_sha256")
+                if _current_sha(path) != expected_before:
+                    raise PatchPlanV3Error("patch_source_changed_after_preflight")
+            for relative in records_by_path:
+                after_bytes, mode = final[relative]
+                if after_bytes is None:
+                    raise PatchPlanV3Error("patch_delete_unsupported")
+                item = next(row for row in snapshots if row["path"] == relative)
+                path = _file(root, relative, create_parents=True)
+                _atomic_replace(path, after_bytes, mode, int(item["uid"]), int(item["gid"]))
         for item in snapshots:
             path = _file(root, item["path"])
             if _current_sha(path) != item["after_sha256"]:
                 raise PatchPlanV3Error("patch_after_hash_mismatch")
+        ledger["status"] = "source_applied"
+        _save_ledger(ledger_path, ledger)
+        migration_executor = getattr(facts_provider, "execute_declared_migration", None) if facts_provider is not None else None
+        migration_receipts: dict[str, list[dict[str, Any]]] = {}
+        before_by_id = (migration_before or {}).get("records", {})
+        for record in records:
+            declarations = record.get("doctrine_migrations", [])
+            if not declarations:
+                continue
+            if not callable(migration_executor):
+                raise PatchPlanV3Error("patch_migration_executor_required")
+            states = {row["fqcn"]: row["state"] for row in before_by_id.get(record["id"], [])}
+            rows = []
+            for declaration in declarations:
+                source, _st = _read(_file(root, declaration["source_path"]))
+                if source is None:
+                    raise PatchPlanV3Error("patch_migration_source_missing")
+                before_state = states.get(declaration["fqcn"])
+                if before_state not in {"pending", "executed"}:
+                    raise PatchPlanV3Error("patch_migration_observation_invalid")
+                rc = 0
+                decision = "already"
+                if before_state == "pending":
+                    rc = int(migration_executor(declaration))
+                    decision = "executed" if rc == 0 else "failed"
+                rows.append({"fqcn": declaration["fqcn"], "source_path": declaration["source_path"],
+                             "before_state": before_state, "after_state": None, "rc": rc, "decision": decision})
+                if rc != 0:
+                    raise PatchPlanV3Error("patch_declared_migration_failed", evidence={"id": record["id"], "migrations": rows})
+            migration_receipts[record["id"]] = rows
+        migration_after = _observe_migrations(plan, facts_provider, "verify", selected_phase)
+        after_by_id = (migration_after or {}).get("records", {})
+        for record_id, rows in migration_receipts.items():
+            states = {row["fqcn"]: row["state"] for row in after_by_id.get(record_id, [])}
+            for row in rows:
+                row["after_state"] = states.get(row["fqcn"])
+                if row["after_state"] != "executed":
+                    raise PatchPlanV3Error("patch_declared_migration_not_executed", evidence={"id": record_id, "migrations": rows})
         ledger["status"] = "applied"
+        ledger["migrations"] = migration_receipts
         _save_ledger(ledger_path, ledger)
         for outcome in outcomes:
             record = next(record for record in records if record["id"] == outcome["id"])
@@ -696,6 +812,10 @@ def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | 
             outcome["after_sha256"] = {item["path"]: item["after_sha256"] for item in related}
             if outcome["decision"] == "candidate":
                 outcome["decision"] = "applied"
+            elif outcome["decision"] == "migration_pending":
+                outcome["decision"] = "applied"
+            if outcome["id"] in migration_receipts:
+                outcome["migrations"] = migration_receipts[outcome["id"]]
         return {
             "schema": "mcd-mautic-patch-preflight-v3",
             "status": "success",
@@ -731,6 +851,8 @@ def _rollback(root_value: str, plan_value: dict[str, Any] | str, *, phase: str |
     except ValueError as exc:
         raise PatchPlanV3Error("patch_plan_invalid_json") from exc
     _validate_plan(plan)
+    if any(record.get("doctrine_migrations") for record in plan["patches"]):
+        raise PatchPlanV3Error("patch_migration_rollback_unsupported")
     if plan["operation"] != "rollback":
         raise PatchPlanV3Error("patch_rollback_operation_required")
     root = _root(root_value)
@@ -807,8 +929,8 @@ def _rollback(root_value: str, plan_value: dict[str, Any] | str, *, phase: str |
 
 
 def _observe_facts(plan, provider, operation, phase):
-    from mcd_agent.mautic_patch_fact_binding import needs_facts
-    if not needs_facts(plan):
+    from mcd_agent.mautic_patch_fact_binding import needs_predicate_facts
+    if not needs_predicate_facts(plan):
         return None
     if provider is None:
         raise PatchPlanV3Error("typed_facts_provider_required")
