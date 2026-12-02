@@ -1,3 +1,12 @@
+## 1.7.72 - 2026-12-02
+
+- Put ordinary campaign update, trigger, rebuild and native-fallback work in
+  the same host-wide root admission round as regular segment work. A busy
+  campaign root must yield the next free shared slot to every unserved root
+  before re-entering the round.
+- Preserve dedicated super-priority dispatch, plugin-operation isolation,
+  host/instance safety caps and the existing per-lane segment/campaign limits.
+
 ## 1.7.71 - 2026-12-02
 - Accept an omitted `db_table_prefix` in read-only Mautic local-context discovery only when the independently discovered instance proves the authoritative database prefix is empty. Composer project and split-docroot layouts now expose the same canonical typed context for unprefixed schemas, while non-empty mismatches and DB-bound fact observation remain fail-closed.
 
