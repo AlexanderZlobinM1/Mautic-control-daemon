@@ -1,3 +1,7 @@
+## 1.6.180 - 2026-12-02
+- Bind typed patch facts and declared migration-state observations to an explicit MySQL transport: exact local.php `localhost` uses one independently verified canonical Unix socket, while IP and remote hosts remain exact TCP.
+- Include non-secret transport/socket identity in the admission receipt and binding digest; missing, ambiguous or changed local sockets fail closed without TCP fallback.
+
 ## 1.6.179 - 2026-12-02
 - Reuse the same fail-closed local.php table-prefix normalizer during typed fact observation as during context discovery: an omitted or PHP NULL prefix is accepted only when independent discovery proves the authoritative prefix is exactly empty; non-empty and conflicting values still require an explicit exact match.
 
