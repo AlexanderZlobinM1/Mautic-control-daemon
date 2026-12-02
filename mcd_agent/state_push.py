@@ -2188,17 +2188,37 @@ def mark_patch_inventory_after_change(
         return []
     store, owned = _store_for_plugin_inventory(cfg, runtime_store)
     try:
+        from mcd_agent.mautic_patch_stage import application_root
+        wanted_uid = str(instance_uid or "").strip()
+        wanted_root = str(root or "").strip()
+        wanted_application_root = None
+        if wanted_root:
+            try:
+                wanted_application_root = application_root(wanted_root)
+            except Exception:
+                wanted_application_root = None
+        def matches_application_root(install_root: str) -> bool:
+            if wanted_application_root is None:
+                return False
+            try:
+                return application_root(install_root) == wanted_application_root
+            except Exception:
+                return False
         with InstanceInventory(cfg.state_db_path) as inv:
             ensure_seeded(inv, cfg)
-            wanted_uid = str(instance_uid or "").strip()
-            wanted_root = str(root or "").strip()
             selected = [
                 str(getattr(install, "instance_uid", "") or "").strip()
                 for install in inv.list_instances()
                 if (
                     (not wanted_uid and not wanted_root)
                     or (wanted_uid and str(getattr(install, "instance_uid", "") or "").strip() == wanted_uid)
-                    or (wanted_root and str(getattr(install, "root", "") or "").strip() == wanted_root)
+                    or (
+                        wanted_root
+                        and (
+                            str(getattr(install, "root", "") or "").strip() == wanted_root
+                            or matches_application_root(str(getattr(install, "root", "") or ""))
+                        )
+                    )
                 )
             ]
         selected = sorted({uid for uid in selected if uid})

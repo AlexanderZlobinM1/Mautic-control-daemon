@@ -23,7 +23,9 @@ def test_runtime_routes_authenticated_selected_plan_and_reports_immutable_eviden
          patch.object(runtime, 'read_mautic_version_evidence_read_only', return_value={'version':'7.2.0'}), \
          patch.object(runtime, 'confirmed_mautic_major', return_value=7), \
          patch.object(runtime, '_host_identity', return_value=('host','fixture.example')), \
-         patch('mcd_agent.mautic_patch_stage.application_root', return_value=tmp_path):
+         patch('mcd_agent.mautic_patch_stage.application_root', return_value=tmp_path), \
+         patch('mcd_agent.state_push.sync_patch_inventory_after_operation',
+               return_value={'status':'ok','instances':['fixture-instance-001']}) as inventory_sync:
         result = runtime.run(config, install, phase='before_plugin_reload')
     assert result['status']=='success'
     assert source.read_bytes()==b'after\n'
@@ -31,6 +33,8 @@ def test_runtime_routes_authenticated_selected_plan_and_reports_immutable_eviden
     assert report.call_args.kwargs['plan_sha256']==resolved['plan_sha256']
     assert report.call_args.kwargs['evidence']['records'][0]['decision']=='applied'
     assert report.call_args.kwargs['evidence']['run_id']==resolved['plan']['run_id']
+    assert result['patch_inventory_reconciliation']['status']=='ok'
+    assert inventory_sync.call_args.kwargs['instance_uid']=='fixture-instance-001'
 
 
 def test_blocked_catalog_never_uses_legacy_payload(tmp_path):

@@ -2845,7 +2845,8 @@ def run_upgrade_apply(
             from mcd_agent.mautic_patch_stage import application_root
             from mcd_agent.mautic_patch_plan_v3 import verify_applied
             verification = verify_applied(str(application_root(install_root)), validated_patch_plan,
-                                          accepted_facts=getattr(target_stage, "facts_receipt", None) or patch_facts_receipt)
+                                          accepted_facts=getattr(target_stage, "facts_receipt", None) or patch_facts_receipt,
+                                          facts_provider=patch_facts_provider)
         import_patch = {"status": "already", "reason": "runtime_reconciliation_uses_catalog_plan"}
         if import_patch.get("status") == "error":
             raise RuntimeError("Import tag patch after upgrade failed: " + str(import_patch.get("reason")))

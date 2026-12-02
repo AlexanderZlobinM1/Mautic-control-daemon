@@ -1,7 +1,7 @@
 {
   "schema": "mcd-mautic-patch-resolution-v1",
-  "minimum_agent_version": "1.6.177",
-  "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true},
+  "minimum_agent_version": "1.6.178",
+  "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true, "declared_doctrine_migrations_v1": true},
   "prepared_target_input": {
     "schema": "mcd-mautic-prepared-target-input-v1",
     "request_field": "prepared_target_json|prepared_target_file",
@@ -213,6 +213,7 @@
     "parameters",
     "allow_unknown_version",
     "legacy_state",
+    "doctrine_migrations",
     "preconditions",
     "rollback_preconditions"
   ],
@@ -233,6 +234,7 @@
         "parameters",
         "allow_unknown_version",
         "legacy_state",
+        "doctrine_migrations",
         "preconditions",
         "rollback_preconditions"
       ]
@@ -278,6 +280,15 @@
   },
   "dependency_resolution": "MCC returns the effective selected records in validated dependency and phase_order order; MCD does not independently select IDs or infer dependencies",
   "git_patch_parameters": "currently parameters must be absent or an empty object; unimplemented DB, dependency, policy and method predicates must never be hidden in ignored parameters. A nonempty object is rejected until a typed capability is published.",
+  "declared_doctrine_migrations_v1": {
+    "record_field": "optional doctrine_migrations on git_patch_v1 records; bounded to 16 unique declarations",
+    "declaration_fields": ["fqcn", "source_path", "table_suffix", "version_column", "encoding"],
+    "validation": "fqcn is an exact bounded PHP namespace class; source_path is a safe declared source_paths member whose basename exactly equals the FQCN basename plus .php; table_suffix and version_column are strict identifiers; encoding is fqcn_utf8",
+    "execution": "after atomic source installation MCD observes the exact migration row through the typed read-only database provider and invokes only doctrine:migrations:execute EXACT_FQCN --up --no-interaction as the registered runtime user when pending; broad migration commands, shell and catalog SQL are forbidden",
+    "idempotency": "executed is already; fixed source plus pending migration resumes only the exact migration without source rollback/reapply; vulnerable source plus an already-executed declaration is ambiguous and fails closed",
+    "receipt": "each declaration reports fqcn, source_path, before_state, after_state, rc and decision; success requires after_state=executed",
+    "rollback": "MCD never automatically executes --down; source rollback after a declared migration is fail-closed and requires an independently published forward repair"
+  },
   "registry_identity": "registry_commit is the opaque 40-hex ID of the exact effective merged snapshot used for selection; registry_sha256 hashes the exact immutable bytes for that same effective snapshot. catalog_revision/catalog_sha256 separately identify MCC operator Assets provenance. Upstream-only registry provenance must use separately named fields and must not replace effective registry identity.",
   "payload_contract": {
     "git_patch_v1": "bounded UTF-8 or Git-binary patch bytes in payloads with exact SHA-256; paths must be declared, relative, root-contained, and symlink-safe; deletion and rename are rejected",
@@ -374,6 +385,7 @@
   "status_semantics": "read-only; evaluate selected-record gates and report already-correct, candidate, ambiguous, or blocked without writing files or database rows",
   "verify_semantics": "read-only; validate the immutable selected plan, payload hashes, paths, source gates, and applicable patch preconditions without mutation",
   "apply_semantics": "idempotent; atomically apply the selected phase; already-correct state is a no-op; partial, mixed, unknown, stale, unsafe-path, or payload-integrity state fails closed",
+  "post_operation_inventory_semantics": "successful apply and rollback durably mark the exact canonical instance application root dirty, invoke the existing ordinary fast state push, and include bounded patch_inventory_reconciliation status/instances/reason/last_error in the terminal receipt; no UI scan or separate status job is used",
   "rollback_semantics": "bound to run_id and the persisted immutable plan/hash; restore original bytes, mode, uid, and gid or remove a created file only if its current SHA-256 equals the recorded after SHA-256; database rows restore only when their current value equals the recorded replacement; drift is never overwritten",
   "phase_atomicity": "runtime invocation is atomic per phase; upgrade preflight remains atomic across its declared internal phases; lifecycle phases are invoked separately by their owning workflow",
   "evidence_schema": "mcd-mautic-patch-evidence-v1",
@@ -414,7 +426,8 @@
     "decision",
     "gates",
     "before_sha256",
-    "after_sha256"
+    "after_sha256",
+    "migrations"
   ],
   "evidence_status_values": [
     "success",

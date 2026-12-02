@@ -353,6 +353,40 @@ def test_post_operation_refresh_marks_only_target_and_uses_fast_state_push(tmp_p
     assert push.call_args.kwargs["include_signals"] is False
 
 
+def test_post_operation_refresh_binds_split_application_root(tmp_path):
+    store = MemoryStore()
+    project = tmp_path / "project"
+    application = project / "docroot"
+    for path in (project / "bin", application / "app", application / "plugins"):
+        path.mkdir(parents=True, exist_ok=True)
+    (project / "bin/console").write_text("fixture", encoding="utf-8")
+    (project / "composer.json").write_text("{}", encoding="utf-8")
+    cfg = SimpleNamespace(state_db_path=str(tmp_path / "state.db"))
+    installs = [SimpleNamespace(instance_uid="instance-split", root=str(project))]
+
+    class Inventory:
+        def __init__(self, _path):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return None
+        def list_instances(self):
+            return installs
+
+    with patch("mcd_agent.state_push.InstanceInventory", Inventory), patch(
+        "mcd_agent.state_push.ensure_seeded"
+    ), patch("mcd_agent.state_push.push_state_now", return_value=(True, "ok")):
+        result = sync_patch_inventory_after_operation(
+            cfg, reason="mautic-patch-plan-apply", root=str(application), runtime_store=store
+        )
+    assert result["status"] == "ok"
+    assert result["instances"] == ["instance-split"]
+    assert store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)["uids"] == {
+        "instance-split": "mautic-patch-plan-apply"
+    }
+
+
 def test_contract_schema_is_valid_json():
     path = Path(__file__).parents[1] / "mcd_agent/contracts/mcd-patch-inventory-v1.json"
     contract = json.loads(path.read_text(encoding="utf-8"))
