@@ -477,6 +477,37 @@ class SegmentAdmissionTests(unittest.TestCase):
         self.assertEqual(full, [1, 2, 3, 4])
         self.assertEqual(full[: len(lazy)], lazy)
 
+    def test_lazy_due_query_keeps_fresh_row_selected_by_authoritative_sql(self) -> None:
+        rows = [
+            {"id": 4, "last_built_date": 190, "date_modified": 190},
+        ]
+
+        self.assertEqual(
+            ordinary_snapshot_order(
+                rows,
+                observed_ids=[4],
+                stale_after_sec=100,
+                now_ts=200,
+                observed_ids_are_due=True,
+            ),
+            [4],
+        )
+
+    def test_lazy_full_scan_still_excludes_fresh_non_due_tail(self) -> None:
+        rows = [
+            {"id": 4, "last_built_date": 190, "date_modified": 190},
+        ]
+
+        self.assertEqual(
+            ordinary_snapshot_order(
+                rows,
+                observed_ids=[4],
+                stale_after_sec=100,
+                now_ts=200,
+            ),
+            [],
+        )
+
     def test_active_cycle_follow_up_excludes_modified_existing_but_keeps_new(self) -> None:
         rows = [
             {

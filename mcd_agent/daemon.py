@@ -21244,6 +21244,7 @@ def run_loop(
                 ),
                 now_ts=float(now_plan),
                 include_fresh_remaining=not lazy_segment_plan,
+                observed_ids_are_due=bool(lazy_segment_plan),
                 groups=plan_groups,
             )
             if observed and not standard_ids and not lazy_segment_plan:
@@ -25633,10 +25634,19 @@ def run_loop(
                     and now - float(segment_last_full_scan_ts.get(root, 0.0)) >= float(full_scan_interval_sec)
                 ):
                     force_segment_full_scan = True
+                due_segment_ids: list[int] = []
                 if cluster_cron_allowed:
                     try:
                         if force_segment_full_scan or not lazy_segment_plan:
                             segment_ids = db.fetch_ids(_SQL_SEGMENTS_ALL_PUBLISHED, limit=5000, context=sql_ctx)
+                            if lazy_segment_plan:
+                                due_segment_ids = db.fetch_ids(
+                                    config.sql_segments_due,
+                                    limit=5000,
+                                    context=sql_ctx,
+                                )
+                            else:
+                                due_segment_ids = list(segment_ids or [])
                             segment_last_full_scan_ts[root] = now
                             logging.info(
                                 "[%s] segment full-scan planned (reason=%s pending_imports=%s interval=%ss)",
@@ -25648,8 +25658,15 @@ def run_loop(
                                 import_pending_now,
                                 full_scan_interval_sec,
                             )
+                            if lazy_segment_plan:
+                                logging.info(
+                                    "[%s] segment full-scan due candidates ids=%s",
+                                    root,
+                                    ",".join(str(x) for x in due_segment_ids[:100]) or "-",
+                                )
                         else:
                             segment_ids = db.fetch_ids(config.sql_segments_due, limit=5000, context=sql_ctx)
+                            due_segment_ids = list(segment_ids or [])
                     except Exception as e:
                         logging.warning("[%s] segment query failed: %s", root, e)
                         if _is_db_dispatch_pause_error(e):
@@ -25833,7 +25850,7 @@ def run_loop(
                         plan_groups: dict[str, list[int]] = {}
                         standard_segment_ids = _ordinary_segment_snapshot_order(
                             dep_rows,
-                            observed_segment_ids,
+                            due_segment_ids if lazy_segment_plan else observed_segment_ids,
                             static_priority_ids=static_excluded_ids,
                             baseline_snapshot=previous_cycle_baseline,
                             retry_ids=previous_cycle_retry_ids,
@@ -25843,6 +25860,7 @@ def run_loop(
                             ),
                             now_ts=float(now),
                             include_fresh_remaining=not lazy_segment_plan,
+                            observed_ids_are_due=bool(lazy_segment_plan),
                             groups=plan_groups,
                         )
                         if observed_segment_ids and not standard_segment_ids and not lazy_segment_plan:
