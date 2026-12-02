@@ -240,6 +240,7 @@ from mcd_agent.state_push import (
     read_pending_profile_event,
     should_poll_alert,
 )
+from mcd_agent.patch_inventory import request_full_reconciliation_refresh
 from mcd_agent.sql_time import campaign_sql_time_context, mautic_local_datetime
 from mcd_agent.state_backend import (
     ensure_mysql_state_schema,
@@ -24732,6 +24733,11 @@ def run_loop(
                     _mark_runtime_delta_accepted(
                         store,
                         ro,
+                        reconciliation_day=reconciliation_day,
+                    )
+                    request_full_reconciliation_refresh(
+                        store,
+                        [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
                         reconciliation_day=reconciliation_day,
                     )
                     startup_runtime_sync_pending = False

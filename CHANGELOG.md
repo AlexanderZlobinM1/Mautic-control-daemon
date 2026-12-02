@@ -1,3 +1,8 @@
+## 1.7.75 - 2026-12-02
+- Added patch inventory to the existing desired-state/state-push lane: MCC supplies an immutable typed signature catalog and MCD publishes cached per-instance observations without a separate status job.
+- Added package-native file gates and bounded typed read-only database predicates with fail-closed installed/missing/unknown classification and durable last-known preservation.
+- Added event-scoped refresh after patch/upgrade/install/migration/plugin changes, package fingerprint and explicit rescan revisions, plus the distributed daily full reconciliation trigger; ordinary pushes and UI reads do not scan.
+
 ## 1.7.74 - 2026-12-02
 
 - Preserve exact IDs selected by the authoritative lazy segment due query

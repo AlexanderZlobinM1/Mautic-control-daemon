@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MCD patch inventory catalog and observation",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "fileExactCountPredicate": {
+      "type": "object",
+      "required": ["kind", "path", "needle", "expected_count"],
+      "properties": {
+        "kind": {"const": "exact_count"},
+        "path": {"type": "string", "minLength": 1},
+        "needle": {"type": "string", "minLength": 1},
+        "expected_count": {"type": "integer", "minimum": 0},
+        "allow_missing_path": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "filePathStatePredicate": {
+      "type": "object",
+      "required": ["kind", "path", "expected_state"],
+      "properties": {
+        "kind": {"const": "path_state"},
+        "path": {"type": "string", "minLength": 1},
+        "expected_state": {"enum": ["present", "absent"]}
+      },
+      "additionalProperties": false
+    },
+    "fileSha256Predicate": {
+      "type": "object",
+      "required": ["kind", "path", "expected_sha256"],
+      "properties": {
+        "kind": {"const": "sha256"},
+        "path": {"type": "string", "minLength": 1},
+        "expected_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    },
+    "dbFilter": {
+      "type": "object",
+      "required": ["column", "op"],
+      "properties": {
+        "column": {"type": "string"},
+        "op": {"enum": ["eq", "ne", "lt", "lte", "gt", "gte", "is_null", "not_null"]},
+        "value": {"type": ["string", "integer", "number", "boolean", "null"]}
+      },
+      "additionalProperties": false
+    },
+    "dbPredicate": {
+      "type": "object",
+      "required": ["kind", "predicate", "table"],
+      "properties": {
+        "kind": {"const": "db"},
+        "predicate": {"enum": ["table_exists", "column_exists", "index_exists", "row_count"]},
+        "table": {"type": "string"},
+        "column": {"type": "string"},
+        "index": {"type": "string"},
+        "expected": {"type": "boolean"},
+        "comparison": {"enum": ["eq", "ne", "lt", "lte", "gt", "gte"]},
+        "expected_count": {"type": "integer", "minimum": 0, "maximum": 10000},
+        "max_rows": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "filters": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {"$ref": "#/$defs/dbFilter"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "predicate": {
+      "oneOf": [
+        {"$ref": "#/$defs/fileExactCountPredicate"},
+        {"$ref": "#/$defs/filePathStatePredicate"},
+        {"$ref": "#/$defs/fileSha256Predicate"},
+        {"$ref": "#/$defs/dbPredicate"}
+      ]
+    },
+    "patchResult": {
+      "type": "object",
+      "required": ["id", "package_fingerprint", "state", "evidence_digest"],
+      "properties": {
+        "id": {"type": "string"},
+        "package_fingerprint": {"$ref": "#/$defs/sha256"},
+        "state": {"enum": ["installed", "missing", "unknown"]},
+        "evidence_digest": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["schema", "revision", "sha256", "patches"],
+      "properties": {
+        "schema": {"const": "mcd-patch-inventory-catalog-v1"},
+        "revision": {"type": ["integer", "string"]},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "rescan_revision": {"type": ["integer", "string"]},
+        "patches": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "object",
+            "required": ["id", "package_fingerprint", "applicability", "detection"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1, "maxLength": 160},
+              "enabled": {"type": "boolean"},
+              "package_fingerprint": {"$ref": "#/$defs/sha256"},
+              "applicability": {
+                "type": "object",
+                "required": ["mautic_versions", "install_types"],
+                "properties": {
+                  "mautic_versions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                  "install_types": {"type": "array", "minItems": 1, "items": {"enum": ["composer", "zip"]}}
+                },
+                "additionalProperties": false
+              },
+              "detection": {
+                "type": "object",
+                "required": ["vulnerable", "fixed"],
+                "properties": {
+                  "vulnerable": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/predicate"}},
+                  "fixed": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/predicate"}}
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["schema", "instance_uid", "root", "catalog_revision", "catalog_sha256", "status", "complete", "last_known", "rescan_revision", "scan_reason", "dirty", "observed_at_utc", "last_known_observed_at_utc", "scan_error"],
+      "properties": {
+        "schema": {"const": "mcd-patch-inventory-observation-v1"},
+        "instance_uid": {"type": "string"},
+        "root": {"type": "string"},
+        "catalog_revision": {"type": ["integer", "string"]},
+        "catalog_sha256": {"type": "string"},
+        "status": {"enum": ["ok", "error"]},
+        "complete": {"type": "boolean"},
+        "last_known": {"type": "boolean"},
+        "rescan_revision": {"type": ["integer", "string"]},
+        "scan_reason": {"type": "string"},
+        "dirty": {"type": "boolean"},
+        "patches": {"type": "array", "items": {"$ref": "#/$defs/patchResult"}},
+        "observed_at_utc": {"type": "string"},
+        "last_known_observed_at_utc": {"type": "string"},
+        "scan_error": {"type": ["object", "null"]}
+      },
+      "additionalProperties": false
+    }
+  ]
+}

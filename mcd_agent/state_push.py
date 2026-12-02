@@ -53,6 +53,11 @@ from mcd_agent.plugin_inventory import (
     sync_payload as plugin_inventory_sync_payload,
     utc_now,
 )
+from mcd_agent.patch_inventory import (
+    observe as patch_inventory_observation,
+    operation_may_change_patch_state,
+    request_refresh as request_patch_inventory_refresh,
+)
 from mcd_agent.custom_scripts import external_component_capability_projection
 from mcd_agent.plugin_jobs import capability as plugin_job_capability
 from mcd_agent.plugin_jobs import recent_statuses as recent_plugin_job_statuses
@@ -220,6 +225,18 @@ def stable_change_payload(payload: dict[str, Any]) -> dict[str, Any]:
             else item
             for item in observations
         ]
+    patch_observations = out.get("patch_inventory_observations")
+    if isinstance(patch_observations, list):
+        out["patch_inventory_observations"] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key not in {"observed_at_utc", "last_known_observed_at_utc"}
+            }
+            if isinstance(item, dict)
+            else item
+            for item in patch_observations
+        ]
     sync = out.get("plugin_inventory_sync")
     if isinstance(sync, dict):
         stable_sync = dict(sync)
@@ -240,6 +257,12 @@ def stable_change_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 stable_plugin_inventory.pop("observed_at_utc", None)
                 stable_plugin_inventory.pop("last_known_observed_at_utc", None)
                 stable_item["plugin_inventory"] = stable_plugin_inventory
+            patch_inventory = stable_item.get("patch_inventory")
+            if isinstance(patch_inventory, dict):
+                stable_patch_inventory = dict(patch_inventory)
+                stable_patch_inventory.pop("observed_at_utc", None)
+                stable_patch_inventory.pop("last_known_observed_at_utc", None)
+                stable_item["patch_inventory"] = stable_patch_inventory
             stable_instances.append(stable_item)
         out["instances"] = stable_instances
     return out
@@ -1790,6 +1813,11 @@ def sync_plugin_inventory_after_operation(
             allow_missing_dir_empty=str(action or "").strip().lower() in {"remove", "purge"},
         )
         _queue_plugin_inventory_sync(store, observed, operation_id=operation_id)
+        request_patch_inventory_refresh(
+            store,
+            [str(getattr(install, "instance_uid", "") or "")],
+            reason=f"plugin_{str(action or 'operation').strip().lower()}",
+        )
         ok, message = push_state_now(cfg, include_signals=False, runtime_store=store)
         pending = _plugin_inventory_sync_pending(store)
         scan_failed = str(observed.get("status") or "") != "ok"
@@ -1825,6 +1853,72 @@ def sync_plugin_inventory_after_operation(
         }
     finally:
         if owned and store is not None:
+            store.close()
+
+
+def mark_patch_inventory_after_change(
+    cfg: AgentConfig,
+    *,
+    reason: str,
+    instance_uid: str = "",
+    root: str = "",
+    runtime_store: Any | None = None,
+) -> list[str]:
+    """Durably mark only affected instances for the next ordinary state push."""
+    if not operation_may_change_patch_state(reason):
+        return []
+    store, owned = _store_for_plugin_inventory(cfg, runtime_store)
+    try:
+        with InstanceInventory(cfg.state_db_path) as inv:
+            ensure_seeded(inv, cfg)
+            wanted_uid = str(instance_uid or "").strip()
+            wanted_root = str(root or "").strip()
+            selected = [
+                str(getattr(install, "instance_uid", "") or "").strip()
+                for install in inv.list_instances()
+                if (
+                    (not wanted_uid and not wanted_root)
+                    or (wanted_uid and str(getattr(install, "instance_uid", "") or "").strip() == wanted_uid)
+                    or (wanted_root and str(getattr(install, "root", "") or "").strip() == wanted_root)
+                )
+            ]
+        selected = sorted({uid for uid in selected if uid})
+        request_patch_inventory_refresh(store, selected, reason=reason)
+        return selected
+    finally:
+        if owned:
+            store.close()
+
+
+def sync_patch_inventory_after_operation(
+    cfg: AgentConfig,
+    *,
+    reason: str,
+    instance_uid: str = "",
+    root: str = "",
+    runtime_store: Any | None = None,
+) -> dict[str, Any]:
+    """Refresh affected patch facts through the normal fast state push."""
+    store, owned = _store_for_plugin_inventory(cfg, runtime_store)
+    try:
+        selected = mark_patch_inventory_after_change(
+            cfg,
+            reason=reason,
+            instance_uid=instance_uid,
+            root=root,
+            runtime_store=store,
+        )
+        if not selected:
+            return {"status": "not_applicable", "instances": []}
+        ok, message = push_state_now(cfg, include_signals=False, runtime_store=store)
+        return {
+            "status": "ok" if ok else "pending",
+            "instances": selected,
+            "reason": str(reason or "")[:120],
+            "last_error": "" if ok else str(message or "state_push_failed")[:300],
+        }
+    finally:
+        if owned:
             store.close()
 
 
@@ -2598,32 +2692,42 @@ class MCCStatePusher:
         from mcd_agent.mautic_release_authorization import runtime_capabilities as release_capabilities
         instances = []
         plugin_inventory_observations: list[dict[str, Any]] = []
+        patch_inventory_observations: list[dict[str, Any]] = []
         for i in installs:
             plugin_observation = _plugin_inventory_observation(i, self.runtime_store)
             plugins = canonical_inventory(plugin_observation.get("inventory"))
             plugin_inventory_observations.append(plugin_observation)
             sender = _detect_sender_profile(i.root, plugins)
             install_type = str(i.install_type or detect_install_type(i.root)).strip().lower() or "unknown"
+            mautic_version = collect_mautic_version(
+                i.root,
+                self.cfg.php_bin,
+                console_path=i.console_path,
+                run_as_user=self.cfg.mautic_run_as_user,
+                expected_major=i.mautic_major,
+            )
+            patch_observation = patch_inventory_observation(
+                install=i,
+                mautic_version=mautic_version,
+                install_type=install_type,
+                catalog_raw=getattr(self.cfg, "patch_inventory_catalog", {}),
+                store=self.runtime_store,
+            ) if self.runtime_store is not None else None
+            if isinstance(patch_observation, dict):
+                patch_inventory_observations.append(patch_observation)
             runtime_profile = build_runtime_profile(
                 runtime=i.runtime,
                 install_type=install_type,
                 capabilities=i.runtime_capabilities,
             )
-            instances.append(
-                {
+            instance_payload = {
                     "instance_uid": canonical_instance_uid(i.instance_uid),
                     "name": i.name,
                     "root": i.root,
                     "source": i.source,
                     "domains": list(i.domains or ([] if not i.primary_domain else [i.primary_domain])),
                     "mautic_major": i.mautic_major,
-                    "mautic_version": collect_mautic_version(
-                        i.root,
-                        self.cfg.php_bin,
-                        console_path=i.console_path,
-                        run_as_user=self.cfg.mautic_run_as_user,
-                        expected_major=i.mautic_major,
-                    ),
+                    "mautic_version": mautic_version,
                     "runtime": str(i.runtime or "host").strip().lower() or "host",
                     "install_type": install_type,
                     "runtime_capabilities": release_capabilities(i.runtime, install_type, runtime_profile.capabilities),
@@ -2645,7 +2749,9 @@ class MCCStatePusher:
                     "message_queue": collect_message_queue_snapshot(i),
                     "plugin_operations_runtime": self._plugin_operations_runtime(i.root),
                 }
-            )
+            if isinstance(patch_observation, dict):
+                instance_payload["patch_inventory"] = patch_observation
+            instances.append(instance_payload)
         instances.sort(key=lambda x: str(x["instance_uid"]))
 
         component_projection = external_component_capability_projection(self.cfg, refresh=True)
@@ -2665,6 +2771,7 @@ class MCCStatePusher:
             "inventory_sync_status": _plugin_inventory_sync_payload(self.runtime_store).get("status", "ok"),
             "plugin_inventory_sync": _plugin_inventory_sync_payload(self.runtime_store),
             "plugin_inventory_observations": plugin_inventory_observations,
+            "patch_inventory_observations": patch_inventory_observations,
             "docker_runtime_image_inventory_capability": docker_image_inventory_capability(),
             "docker_runtime_image_inventory": docker_image_inventory,
             **state_identity,

@@ -228,7 +228,12 @@ from mcd_agent.runtime_overrides import (
 from mcd_agent.shorteners import check_yourls_update, discover_yourls, update_yourls, yourls_version
 from mcd_agent.service_profiles import fetch_service_profile, service_profiles_apply_once, _configured_external_operation
 from mcd_agent.signals import collect_signals, format_signals_json, format_signals_text
-from mcd_agent.state_push import push_state_now, queue_profile_event
+from mcd_agent.state_push import (
+    mark_patch_inventory_after_change,
+    push_state_now,
+    queue_profile_event,
+    sync_patch_inventory_after_operation,
+)
 from mcd_agent.state_backend import create_state_database_with_admin, state_backend_status, state_database_exists
 from mcd_agent.self_update import apply_update, check_with_mcc, maybe_auto_update, update_status
 from mcd_agent.tuner import format_tune_result, tune_segments
@@ -263,6 +268,11 @@ def _to_bool(value: object) -> bool:
 
 def _push_state_after_change(cfg, reason: str, *, runtime_store=None) -> None:
     try:
+        mark_patch_inventory_after_change(
+            cfg,
+            reason=reason,
+            runtime_store=runtime_store,
+        )
         ok, msg = push_state_now(cfg, include_signals=False, runtime_store=runtime_store)
         if ok:
             logging.info("MCC immediate push (%s): %s", reason, msg)
@@ -3080,6 +3090,12 @@ def main() -> int:
             scenario_resolver=None,
             inventory_rescan=None,
         )
+        if result.get("status") == "succeeded":
+            sync_patch_inventory_after_operation(
+                cfg,
+                reason="mautic-upgrade-scenario",
+                instance_uid=str(value.get("instance_uid") or ""),
+            )
         print("MCD_SCENARIO_RECEIPT=" + json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
         return 0 if result.get("status") in {"succeeded", "no_update_available"} else 1
 
@@ -5292,6 +5308,8 @@ def main() -> int:
                 image_ref=str(args.image_ref or "").strip() or None,
                 install_type=str(args.install_type or "").strip() or None,
             )
+            if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
+                _push_state_after_change(cfg, "instance-migration-target-finalize")
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         if args.op == "target-pull":
@@ -5326,6 +5344,8 @@ def main() -> int:
                 print(json.dumps(payload, ensure_ascii=True, indent=2))
             else:
                 print(json.dumps(payload, ensure_ascii=True, indent=2))
+            if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
+                _push_state_after_change(cfg, "instance-migration-target-pull")
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         payload = collect_source_probe(cfg, selector=args.root)
         if args.json:
@@ -5450,6 +5470,7 @@ def main() -> int:
         return 0
 
     if args.cmd == "mautic-patch-plan":
+        cfg = load_config(args.config)
         if args.plan_file:
             if args.plan_json:
                 raise RuntimeError("Choose exactly one patch plan transport")
@@ -5473,6 +5494,12 @@ def main() -> int:
             result = rollback(args.root or "", args.plan_json, args.run_id, **options) if args.op == "rollback" else execute(args.root or "", args.plan_json, args.phase, args.run_id, args.op, **options)
         except PatchPlanError as exc:
             result = {"status": "error", "reason": str(exc)}
+        if result.get("status") == "success" and args.op in {"apply", "rollback"}:
+            sync_patch_inventory_after_operation(
+                cfg,
+                reason=f"mautic-patch-plan-{args.op}",
+                root=str(args.root or ""),
+            )
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0 if result.get("status") == "success" else 2
 

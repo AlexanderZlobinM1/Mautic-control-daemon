@@ -3119,6 +3119,16 @@ def run_upgrade_apply(
             str(exc),
             type(exc).__name__,
         ) from exc
+    try:
+        from mcd_agent.state_push import sync_patch_inventory_after_operation
+
+        sync_patch_inventory_after_operation(
+            config,
+            reason="mautic-upgrade-apply",
+            root=str(install_root),
+        )
+    except Exception as exc:
+        print(f"WARN patch inventory refresh after upgrade failed: {type(exc).__name__}")
     return 0
 
 

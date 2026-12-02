@@ -243,13 +243,23 @@ def execute_generic_primitive(
             rules = record["rules"]
             tokens = command_identity(rules)
             if requested_capability == capability_id(rules) and command == tokens[-1]:
-                return execute_scenario_command(
+                result = execute_scenario_command(
                     job,
                     config=config,
                     scenario_downloader=scenario_downloader,
                     scenario_resolver=scenario_resolver,
                     inventory_rescan=inventory_rescan,
                 )
+                if result.get("status") == "succeeded":
+                    from mcd_agent.state_push import sync_patch_inventory_after_operation
+
+                    value = job.get("input") if isinstance(job.get("input"), Mapping) else {}
+                    sync_patch_inventory_after_operation(
+                        config,
+                        reason="mautic-upgrade-scenario",
+                        instance_uid=str(value.get("instance_uid") or ""),
+                    )
+                return result
     value = job.get("input")
     capability_id = str((job.get("capability") or {}).get("capability_id") or "")
     if capability_id == "mautic_lifecycle":
