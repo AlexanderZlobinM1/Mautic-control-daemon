@@ -139,7 +139,6 @@ def bound_provider(config: Any, selected_root: str):
         from mcd_agent.localphp import parse_local_php
         from mcd_agent.mautic_patch_stage import application_root
         from mcd_agent.instance_uid import instance_uid_matches
-        from mcd_agent.mysql_transport import MySQLTransportError, resolve_mysql_transport
         validate_context(plan)
         installs = discover_mautic(config.discovery_roots, config.exclude_path_contains,
                                    config.supported_mautic_majors, config.custom_instances)
@@ -170,17 +169,13 @@ def bound_provider(config: Any, selected_root: str):
                         predicates.append(predicate)
                     mapping[field].append(indexes[key])
             record_indexes[record["id"]] = mapping
-        try:
-            transport = resolve_mysql_transport(db.host, db.port)
-        except MySQLTransportError as exc:
-            raise PatchFactsError(str(exc)) from exc
-        endpoint = {"driver": "mysql_protocol", "database": db.name, **transport.identity}
+        endpoint = {"driver": "mysql_protocol", "host": db.host, "port": db.port, "database": db.name}
         connection_binding = digest({"context": context, "endpoint": endpoint})
         if admitted_connection is not None and connection_binding != admitted_connection:
             raise PatchFactsError("fact_local_connection_binding_drift")
         try:
-            connection = pymysql.connect(database=db.name, user=db.user, password=db.password,
-                                         charset="utf8mb4", cursorclass=DictCursor, **transport.connect,
+            connection = pymysql.connect(host=db.host, port=db.port, database=db.name, user=db.user,
+                                         password=db.password, charset="utf8mb4", cursorclass=DictCursor,
                                          autocommit=True, connect_timeout=5, read_timeout=10, write_timeout=10)
             try:
                 observation = ReadOnlyObserver(connection, db.table_prefix).observe(predicates)
@@ -194,7 +189,6 @@ def bound_provider(config: Any, selected_root: str):
             raise PatchFactsError("fact_actual_database_binding_mismatch")
         admitted_connection = connection_binding
         binding = {"schema": "mcd-mautic-patch-facts-admission-v1", "execution_context": context,
-                   "database_transport": transport.identity,
                    "database_binding_sha256": digest(endpoint), "plan_sha256": digest(dict(plan, operation="apply")),
                    "run_id": plan["run_id"], "source_version": plan["source_version"], "target_version": plan["target_version"],
                    "trigger": plan["trigger"], "plan_phase": plan["phase"], "observation": observation}
