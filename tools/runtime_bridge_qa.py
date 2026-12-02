@@ -208,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         install = root / "install"
         (install / "var").mkdir(parents=True)
         (install / "etc").mkdir()
+        custom_cache = root / "custom-cache"
+        custom_cache.mkdir()
         (install / "etc" / "mcd.toml").write_text(
             '# MCD_CONFIG_ENTRYPOINT v1\n[include]\nfiles = ["mcd.local.toml"]\n',
             encoding="utf-8",
@@ -282,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             health_timeout_sec=10,
             no_systemd=True,
             sandbox=True,
+            custom_cache_dir=str(custom_cache),
         )
         receipt = bridge.bridge(args_ns)
         # Simulate a former bridge that put the exact same ready artifact in src.
