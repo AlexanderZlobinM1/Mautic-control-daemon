@@ -34,6 +34,7 @@ from mcd_agent.daemon import (
     _segment_full_scan_admission_enabled,
     _segment_next_cycle_due_at,
     _segment_cycle_planner_executor,
+    _segment_initial_plan_tick,
     _segment_plan_tick_transition,
     _fill_from_ring,
     _iter_instances_with_root_dispatch_gate,
@@ -73,41 +74,37 @@ class SegmentLivenessTests(unittest.TestCase):
         self.assertEqual(_segment_next_cycle_due_at(None), 0.0)
         self.assertEqual(_segment_next_cycle_due_at(active), float("inf"))
 
-    def test_instance_cycle_planning_is_serial_but_advances_without_another_tick(self) -> None:
+    def test_slow_instance_plan_does_not_block_another_root(self) -> None:
         executor = _segment_cycle_planner_executor()
         first_started = threading.Event()
         release_first = threading.Event()
         second_started = threading.Event()
-        order: list[str] = []
 
         def first() -> str:
             first_started.set()
             self.assertTrue(release_first.wait(timeout=2.0))
-            order.append("first")
             return "first"
 
         def second() -> str:
             second_started.set()
-            order.append("second")
             return "second"
 
         try:
             first_future = executor.submit(first)
             second_future = executor.submit(second)
             self.assertTrue(first_started.wait(timeout=1.0))
-            self.assertFalse(second_started.wait(timeout=0.05))
+            self.assertTrue(second_started.wait(timeout=1.0))
+            self.assertEqual(second_future.result(timeout=2.0), "second")
             release_first.set()
             self.assertEqual(first_future.result(timeout=2.0), "first")
-            self.assertEqual(second_future.result(timeout=2.0), "second")
-            self.assertEqual(order, ["first", "second"])
         finally:
             release_first.set()
             executor.shutdown(wait=True, cancel_futures=True)
 
-    def test_busy_previous_tick_defers_new_arrivals_to_the_following_tick(self) -> None:
+    def test_busy_root_does_not_close_next_tick_for_other_roots(self) -> None:
         observed, opened = _segment_plan_tick_transition(60.0, 120.1, pending_plans=True)
         self.assertEqual(observed, 120.0)
-        self.assertFalse(opened)
+        self.assertTrue(opened)
 
         observed, opened = _segment_plan_tick_transition(observed, 150.0, pending_plans=False)
         self.assertEqual(observed, 120.0)
@@ -115,6 +112,13 @@ class SegmentLivenessTests(unittest.TestCase):
 
         observed, opened = _segment_plan_tick_transition(observed, 180.0, pending_plans=False)
         self.assertEqual(observed, 180.0)
+        self.assertTrue(opened)
+
+    def test_restart_cycle_reconciliation_is_due_immediately(self) -> None:
+        initial = _segment_initial_plan_tick(125.0)
+        self.assertEqual(initial, 60.0)
+        observed, opened = _segment_plan_tick_transition(initial, 125.0, pending_plans=False)
+        self.assertEqual(observed, 120.0)
         self.assertTrue(opened)
 
     @staticmethod

@@ -5820,9 +5820,18 @@ def _segment_next_cycle_due_at(state: Mapping[str, object] | None) -> float:
 
 
 def _segment_cycle_planner_executor() -> ThreadPoolExecutor:
-    """Create the single serial DB planner shared by all instance roots."""
+    """Create the bounded root-local DB planner used for cycle admission.
 
-    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcd-root-plan-serial")
+    A single serial worker turns one slow instance database into a host-wide
+    restart barrier: no other root can reconstruct its ordinary cycle while
+    priority and liveness lanes continue independently. Keep planning bounded,
+    but allow unrelated roots to make progress in parallel.
+    """
+
+    return ThreadPoolExecutor(
+        max_workers=_CONTROL_EXECUTOR_MAX_WORKERS,
+        thread_name_prefix="mcd-root-plan",
+    )
 
 
 _CONTROL_EXECUTOR_MAX_WORKERS = 4
@@ -5845,12 +5854,24 @@ def _segment_plan_tick_transition(
     *,
     pending_plans: bool,
 ) -> tuple[float, bool]:
-    """Consume one minute boundary and open it only after the prior batch."""
+    """Open each minute boundary without waiting on another root's plan.
+
+    Per-root futures already prevent duplicate planning for an instance. A
+    host-wide pending-futures gate makes one slow database suppress all other
+    roots at every subsequent minute boundary.
+    """
 
     current_tick = int(float(now_ts) // 60.0) * 60.0
     if current_tick <= float(observed_tick):
         return float(observed_tick), False
-    return current_tick, not pending_plans
+    return current_tick, True
+
+
+def _segment_initial_plan_tick(now_ts: float) -> float:
+    """Return an already-expired tick so restart reconciliation starts now."""
+
+    current_tick = int(float(now_ts) // 60.0) * 60.0
+    return current_tick - 60.0
 
 
 def _segment_cycle_pending_order(
@@ -21056,7 +21077,7 @@ def run_loop(
         plan_futures: dict[str, Future[dict[str, object]]] = {}
         plan_executor = _segment_cycle_planner_executor()
         plan_last_submitted: dict[str, float] = {}
-        observed_plan_tick = int(time.time() // 60.0) * 60.0
+        observed_plan_tick = _segment_initial_plan_tick(time.time())
         last_error_log = 0.0
 
         def _observe_root(inst: object, admitted_at: float | None) -> dict[str, object]:
