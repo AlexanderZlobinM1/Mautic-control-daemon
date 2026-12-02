@@ -1,3 +1,12 @@
+## 1.6.172 - 2026-12-02
+
+- Reconstruct ordinary segment cycles immediately after daemon restart using
+  a bounded root-local planner pool. One slow instance database no longer
+  blocks regular planning and fairness-state refresh for every other root.
+- Keep minute admission ticks root-local while preserving one in-flight plan
+  per root. The independent continuous cleanup service ring does not consume
+  or modify regular segment/campaign admission turns.
+
 ## 1.6.171 - 2026-12-02
 
 - Put ordinary campaign update, trigger, rebuild and native-fallback work in

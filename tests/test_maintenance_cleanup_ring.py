@@ -100,6 +100,31 @@ def test_service_ring_admission_is_independent_of_scheduler_root_gate():
     assert list(ring) == [(inst.root, "empty_leads_cleanup")]
 
 
+def test_continuous_ring_for_34_instances_does_not_consume_regular_admission_turn():
+    store = _Store()
+    installs = [_inst(f"/var/www/instance-{index}") for index in range(34)]
+    ring = deque()
+    regular_root = installs[0].root
+    peer_root = installs[1].root
+    daemon._set_scheduler_distribution_roots([regular_root, peer_root], worker_slots=1, cursor=0)
+    try:
+        daemon._maintenance_cleanup_ring_admit(_config(), installs, store, ring, now=1000.0)
+        for _ in range(len(installs) * 2):
+            completed = ring[0]
+            daemon._maintenance_cleanup_ring_reconcile(
+                _config(),
+                ring,
+                installs,
+                completed_item=completed,
+            )
+
+        assert len(ring) == 34
+        assert daemon._scheduler_shared_admission_allowed(regular_root, "segment") is True
+        assert daemon._SCHEDULER_DISTRIBUTION_SERVED_ROOTS == set()
+    finally:
+        daemon._set_scheduler_distribution_roots([], worker_slots=1)
+
+
 def test_ring_survives_restart_and_runtime_sync_does_not_clear_it():
     store = _Store()
     original = deque([("/var/www/a", "empty_leads_cleanup"), ("/var/www/b", "page_hits_orphan_cleanup")])
