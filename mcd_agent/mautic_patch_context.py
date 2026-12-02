@@ -40,9 +40,13 @@ def preflight(config_path: str, root: str, instance_uid: str) -> dict[str, Any]:
         raise ValueError("patch_context_selection_invalid")
     try:
         config = load_readonly_discovery_config(config_path)
+        from mcd_agent.instance_uid import canonical_instance_uid
         from mcd_agent.mautic_patch_stage import application_root
         expected_application_root = str(application_root(root))
-        context = discover_execution_context(config, SimpleNamespace(root=root, instance_uid=instance_uid))
+        context = discover_execution_context(
+            config,
+            SimpleNamespace(root=root, instance_uid=canonical_instance_uid(instance_uid)),
+        )
     except Exception as exc:
         # Config and local PHP errors may contain secret-bearing text.
         raise ValueError("patch_context_discovery_unavailable") from exc

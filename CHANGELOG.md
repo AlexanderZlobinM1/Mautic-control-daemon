@@ -1,3 +1,11 @@
+## 1.6.169 - 2026-12-02
+
+- Normalize canonical FQDN, local UID, root, and legacy `instance@host` plugin
+  selectors through one local-instance resolver before durable enqueue.
+- Execute and receipt plugin operations with the resolved local UID; obsolete
+  host suffixes are accepted only as input metadata and never route locally.
+- Fail before mutation when a selector is absent or ambiguous.
+
 ## 1.6.168 - 2026-12-02
 
 - Publish bounded Redis, RabbitMQ, mydumper, myloader and Apache readiness

@@ -28,7 +28,7 @@
         "properties": {
           "instance_uid": {
             "type": "string",
-            "description": "MCC wire UID: native local instance_uid qualified as instance_uid@effective_mcc_host_name when an effective MCC host name exists; bare native UID is retained only for standalone/legacy same-host compatibility."
+            "description": "The stable local instance_uid is authoritative. Legacy instance_uid@host input is normalized to the bare local identity; the suffix is obsolete transport metadata and is never used for local routing."
           },
           "plugin_inventory": {
             "type": "object",

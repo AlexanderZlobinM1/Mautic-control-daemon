@@ -91,6 +91,34 @@ def test_machine_contract_emits_one_terminal_host_independent_result(monkeypatch
     assert receipt_sha == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def test_machine_contract_resolves_public_domain_to_local_uid(monkeypatch, capsys):
+    local_uid = "12abe974-a8cc-43e8-b57b-25a8ec746f3f"
+    monkeypatch.setattr(
+        plugins,
+        "_select_install_with_db",
+        lambda _config, _selector: SimpleNamespace(instance_uid=local_uid, root="/srv/tenant-one"),
+    )
+
+    def run(**kwargs):
+        assert kwargs["root"] == local_uid
+        print("MCD_PLUGIN_APPLY_RESULT=" + json.dumps(_terminal_v1(kwargs["operation_id"])))
+        return 0
+
+    monkeypatch.setattr(plugins, "run_plugins_interactive", run)
+    rc = plugins.run_plugins_machine(
+        config=SimpleNamespace(),
+        instance_uid="hopcroftpropertyexperts.sales-snap.com@old-host",
+        plugin_uids=["vendor.demo:7"],
+        action="auto",
+        operation_id="mcc-op-domain",
+    )
+
+    _output, result = _read_machine_result(capsys)
+    assert rc == 0
+    assert result["instance_uid"] == local_uid
+    assert result["status"] == "success"
+
+
 def test_machine_auto_result_reports_exact_package_skipped_by_policy(monkeypatch, capsys):
     monkeypatch.setattr(
         plugins,
@@ -127,11 +155,10 @@ def test_machine_auto_result_reports_exact_package_skipped_by_policy(monkeypatch
 @pytest.mark.parametrize(
     ("instance_uid", "legacy_root", "error_code"),
     [
-        ("tenant-one@host-a", None, "plugin_instance_uid_must_be_bare"),
         ("tenant-one", "/srv/tenant-one", "plugin_machine_root_forbidden"),
     ],
 )
-def test_machine_contract_rejects_host_qualified_or_root_identity(
+def test_machine_contract_rejects_root_identity(
     monkeypatch,
     capsys,
     instance_uid,
@@ -162,8 +189,14 @@ def test_machine_contract_rejects_host_qualified_or_root_identity(
     assert "/srv/tenant-one" not in output
 
 
-def test_bare_uid_selects_local_instance_and_legacy_same_host_remains_read_compatible(monkeypatch):
-    install = SimpleNamespace(instance_uid="tenant-one", root="/srv/tenant-one")
+def test_local_selector_accepts_uid_domain_and_legacy_host_suffix(monkeypatch):
+    install = SimpleNamespace(
+        instance_uid="12abe974-a8cc-43e8-b57b-25a8ec746f3f",
+        root="/srv/tenant-one",
+        name="tenant-one.example",
+        primary_domain="tenant-one.example",
+        domains=["tenant-one.example", "www.tenant-one.example"],
+    )
     monkeypatch.setattr(plugins, "discover_mautic", lambda *_args, **_kwargs: [install])
     monkeypatch.setattr(
         plugins,
@@ -177,10 +210,11 @@ def test_bare_uid_selects_local_instance_and_legacy_same_host_remains_read_compa
         custom_instances=[],
     )
 
-    assert plugins._select_install_with_db(config, "tenant-one") is install
-    assert plugins._select_install_with_db(config, "tenant-one@host-a") is install
+    assert plugins._select_install_with_db(config, install.instance_uid) is install
+    assert plugins._select_install_with_db(config, "tenant-one.example") is install
+    assert plugins._select_install_with_db(config, "www.tenant-one.example@retired-host") is install
     with pytest.raises(RuntimeError, match="not found"):
-        plugins._select_install_with_db(config, "tenant-one@host-b")
+        plugins._select_install_with_db(config, "other.example@host-a")
 
 
 def test_plugin_apply_selection_carries_stable_uid():

@@ -53,21 +53,15 @@ def canonical_instance_uid(instance_uid: str) -> str:
 
 
 def instance_uid_matches(requested: str, local: str, host_name: str | None) -> bool:
-    """Match canonical, legacy bare, and same-host qualified instance UIDs."""
+    """Match canonical or legacy host-qualified UIDs without routing by host."""
     requested_uid = str(requested or "").strip()
     local_uid = str(local or "").strip()
-    host = str(host_name or "").strip()
     if not requested_uid or not local_uid:
         return False
-    if "@" in local_uid:
-        local_base, local_host = local_uid.split("@", 1)
-    else:
-        local_base, local_host = local_uid, ""
-    if "@" in requested_uid:
-        requested_base, requested_host = requested_uid.split("@", 1)
-        if not host or requested_host.casefold() != host.casefold():
-            return False
-        return requested_base == local_base and (not local_host or local_host.casefold() == host.casefold())
-    if requested_uid != local_base:
+    requested_base, requested_sep, requested_host = requested_uid.partition("@")
+    local_base, local_sep, local_host = local_uid.partition("@")
+    if (requested_sep and (not requested_base or not requested_host or "@" in requested_host)):
         return False
-    return not local_host or not host or local_host.casefold() == host.casefold()
+    if local_sep and (not local_base or not local_host or "@" in local_host):
+        return False
+    return requested_base == local_base

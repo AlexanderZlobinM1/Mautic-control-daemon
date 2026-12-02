@@ -166,6 +166,38 @@ def test_enqueue_is_durable_and_idempotent_and_status_returns_terminal(tmp_path,
     assert status["notification_delivery_status"] == "disabled"
 
 
+def test_enqueue_resolves_domain_or_legacy_route_to_local_uid(tmp_path, monkeypatch, capsys) -> None:
+    store = MemoryStore()
+    cfg = SimpleNamespace(
+        state_db_path=str(tmp_path / "mcd-state.db"),
+        config_file_path=str(tmp_path / "mcd.toml"),
+        command_timeout_sec=0,
+        mcc_url=None,
+    )
+    monkeypatch.setattr(cli, "TaskStore", lambda *_args, **_kwargs: store)
+    monkeypatch.setattr(
+        cli,
+        "_select_instance_for_ops",
+        lambda _cfg, _selector: SimpleNamespace(
+            instance_uid="12abe974-a8cc-43e8-b57b-25a8ec746f3f",
+            root="/srv/instance-a",
+        ),
+    )
+    monkeypatch.setattr(cli.shutil, "which", lambda _name: "/opt/mcd/venv/bin/mcd-cli")
+    args = _job_args("enqueue")
+    args.instance_uid = "hopcroftpropertyexperts.sales-snap.com@retired-host"
+
+    assert cli._plugin_job_cli(cfg, args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "accepted"
+    assert len(store.enqueued) == 1
+    command = str(store.enqueued[0]["command_str"])
+    assert "12abe974-a8cc-43e8-b57b-25a8ec746f3f" in command
+    assert "hopcroftpropertyexperts.sales-snap.com" not in command
+    record = next(iter(store.runtime.values()))
+    assert record["request"]["instance_uid"] == "12abe974-a8cc-43e8-b57b-25a8ec746f3f"
+
+
 def test_operation_id_conflict_and_pending_cancel_are_typed(tmp_path, monkeypatch, capsys) -> None:
     store = MemoryStore()
     cfg = SimpleNamespace(

@@ -1,8 +1,6 @@
 import json
 from pathlib import Path
 
-import pytest
-
 from mcd_agent.instance_uid import instance_uid_matches, qualify_instance_uid
 from mcd_agent.mautic_patch_context import preflight
 from mcd_agent.instance_uid import build_domain_uid
@@ -27,20 +25,20 @@ def _fixture(tmp_path, monkeypatch):
     return config, root
 
 
-def test_demov6_wire_uid_is_host_qualified_and_cross_host_is_rejected():
+def test_legacy_host_suffix_is_accepted_as_transport_metadata():
     bare = "demov6.sales-snap.com"
     canonical = qualify_instance_uid(bare, "MauticFarm-02")
     assert canonical == "demov6.sales-snap.com@MauticFarm-02"
     assert instance_uid_matches(canonical, bare, "MauticFarm-02")
     assert instance_uid_matches(bare, bare, "MauticFarm-02")
-    assert not instance_uid_matches("demov6.sales-snap.com@MauticFarm-01", bare, "MauticFarm-02")
+    assert instance_uid_matches("demov6.sales-snap.com@MauticFarm-01", bare, "MauticFarm-02")
 
 
-def test_patch_context_preserves_canonical_uid_and_rejects_other_host(tmp_path, monkeypatch):
+def test_patch_context_normalizes_legacy_uid_regardless_of_old_host(tmp_path, monkeypatch):
     config, root = _fixture(tmp_path, monkeypatch)
     bare = build_domain_uid(domain=None, root=str(root), name=root.name)
     canonical = f"{bare}@MauticFarm-02"
     result = preflight(str(config), str(root), canonical)
-    assert result["execution_context"]["instance_uid"] == canonical
-    with pytest.raises(ValueError, match="unknown_or_mismatch"):
-        preflight(str(config), str(root), f"{bare}@MauticFarm-01")
+    assert result["execution_context"]["instance_uid"] == bare
+    old_host_result = preflight(str(config), str(root), f"{bare}@MauticFarm-01")
+    assert old_host_result["execution_context"]["instance_uid"] == bare
