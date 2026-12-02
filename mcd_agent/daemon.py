@@ -774,6 +774,7 @@ def _iter_instances_with_root_dispatch_gate(
 _MCC_RUNTIME_METADATA_KEY = "mcc_runtime_metadata"
 _RUNTIME_METADATA_SCHEMA = "mcd-runtime-sync-metadata-v1"
 _PLUGIN_OPERATIONS_RUNTIME_KEY = "plugin_operations"
+_PATCH_INVENTORY_CATALOG_RUNTIME_KEY = "patch_inventory_catalog"
 
 
 def _runtime_sync_v3_state(store: object) -> dict[str, Any]:
@@ -1561,12 +1562,21 @@ def _runtime_response_authoritative_declaration_keys(
     operation values remain independent bidirectional runtime settings.
     """
 
+    keys: set[str] = set()
     explicit, value = _runtime_response_explicit_field_value(
         response, _PLUGIN_OPERATIONS_RUNTIME_KEY
     )
     if explicit and isinstance(value, Mapping) and value:
-        return {_PLUGIN_OPERATIONS_RUNTIME_KEY}
-    return set()
+        keys.add(_PLUGIN_OPERATIONS_RUNTIME_KEY)
+    patch_explicit, patch_value = _runtime_response_explicit_field_value(
+        response, _PATCH_INVENTORY_CATALOG_RUNTIME_KEY
+    )
+    if patch_explicit and isinstance(patch_value, Mapping):
+        # Patch definitions are also MCC-derived catalog data. Preserve the
+        # exact declaration, including an explicit empty catalog, even while
+        # unrelated operator-owned runtime cells remain in v3 conflict.
+        keys.add(_PATCH_INVENTORY_CATALOG_RUNTIME_KEY)
+    return keys
 
 
 def _runtime_metadata_for_snapshot(

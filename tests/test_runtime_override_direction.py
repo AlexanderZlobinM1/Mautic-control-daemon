@@ -2703,6 +2703,130 @@ class RuntimeOverrideDirectionTests(unittest.TestCase):
         self.assertIn(("host", "plugin_operations", ""), resolved["remote_wins"])
         self.assertNotIn(("host", "plugin_operations", ""), resolved["local_push"])
 
+    def test_patch_catalog_bypasses_unrelated_v3_conflict_in_legacy_snapshot(self) -> None:
+        stale_catalog = {
+            "schema": "mcd-patch-inventory-catalog-v1",
+            "revision": 876895199932553508,
+            "sha256": "sha256:" + "2c6bfb" + "0" * 58,
+            "patches": [{"id": "M7-OLD", "package_fingerprint": "a" * 64}],
+        }
+        current_catalog = {
+            "schema": "mcd-patch-inventory-catalog-v1",
+            "revision": 421831210438474020,
+            "sha256": "sha256:" + "74830c" + "0" * 58,
+            "patches": [
+                {
+                    "id": "M7-USER-PREFERENCES-NULL-NORMALIZATION",
+                    "package_fingerprint": "5f54958ee0f380799a0ecddea1323ddf55c4f53ed8365db31b9eb7730c4efe5c",
+                }
+            ],
+        }
+        response = {
+            "status": "ok",
+            "delivery_mode": "legacy_snapshot",
+            "runtime_overrides": {
+                "patch_inventory_catalog": current_catalog,
+                "jobs_max_workers": 8,
+            },
+            "desired_state": {
+                "revision": 44,
+                "updated_at": 100.0,
+                "runtime_overrides": {"jobs_max_workers": 8},
+            },
+        }
+        cfg = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="token")
+        identity = {
+            "effective_hostname": "host-46-224-209-196",
+            "effective_mcc_host_name": "host-46-224-209-196",
+            "local_hostname": "host-46-224-209-196",
+            "configured_host_name": "",
+        }
+        with patch(
+            "mcd_agent.runtime_overrides.resolve_agent_identity",
+            return_value=identity,
+        ), patch("mcd_agent.runtime_overrides._post_json", return_value=response):
+            fetched = fetch_runtime_overrides(cfg, instance_uids=["default7c"])
+
+        self.assertEqual(
+            fetched["runtime_overrides"]["patch_inventory_catalog"],
+            current_catalog,
+        )
+        conflict = {
+            "base": {"jobs_max_workers": 4},
+            "central": {"jobs_max_workers": 8},
+            "host": {"jobs_max_workers": 6},
+            "conflicts": [
+                {
+                    "scope": "host",
+                    "keys": ["jobs_max_workers"],
+                    "base": {"jobs_max_workers": 4},
+                    "central": {"jobs_max_workers": 8},
+                    "host": {"jobs_max_workers": 6},
+                }
+            ],
+        }
+        local_runtime = {
+            "patch_inventory_catalog": stale_catalog,
+            "jobs_max_workers": 6,
+        }
+        conflict_safe = daemon._runtime_sync_v3_conflict_safe_runtime_from_central(
+            conflict,
+            fetched["runtime_overrides"],
+            local_runtime,
+        )
+        self.assertEqual(conflict_safe["jobs_max_workers"], 6)
+        self.assertEqual(conflict_safe["patch_inventory_catalog"], current_catalog)
+
+        local_metadata = daemon._runtime_metadata_empty()
+        for key in local_runtime:
+            daemon._runtime_metadata_set(
+                local_metadata,
+                "host",
+                key,
+                daemon._runtime_metadata_stamp(
+                    source="mcd",
+                    revision=99,
+                    updated_at=500.0,
+                    event_id=f"mcd:pending:{key}",
+                ),
+            )
+        remote_metadata = daemon._runtime_metadata_from_response(
+            fetched,
+            conflict_safe,
+            local_runtime,
+        )
+        remote_metadata = daemon._runtime_sync_v3_conflict_safe_metadata(
+            conflict,
+            remote_metadata,
+        )
+        resolved = daemon._resolve_runtime_snapshots(
+            local_runtime,
+            conflict_safe,
+            local_metadata,
+            remote_metadata,
+            remote_authoritative_keys=daemon._runtime_response_authoritative_declaration_keys(
+                fetched
+            ),
+        )
+
+        self.assertEqual(resolved["runtime"]["jobs_max_workers"], 6)
+        self.assertEqual(
+            resolved["runtime"]["patch_inventory_catalog"],
+            current_catalog,
+        )
+        self.assertIn(("host", "patch_inventory_catalog", ""), resolved["remote_wins"])
+        self.assertNotIn(("host", "patch_inventory_catalog", ""), resolved["local_push"])
+
+    def test_explicit_empty_patch_catalog_is_authoritative_declaration(self) -> None:
+        response = {
+            "runtime_overrides": {"patch_inventory_catalog": {}},
+            "desired_state": {"revision": 45, "runtime_overrides": {}},
+        }
+        self.assertEqual(
+            daemon._runtime_response_authoritative_declaration_keys(response),
+            {"patch_inventory_catalog"},
+        )
+
     def test_runtime_lww_mcc_newer_wins_and_offline_updated_at_is_primary(self) -> None:
         local_metadata = daemon._runtime_metadata_empty()
         remote_metadata = daemon._runtime_metadata_empty()

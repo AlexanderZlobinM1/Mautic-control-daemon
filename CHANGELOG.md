@@ -1,3 +1,6 @@
+## 1.6.177 - 2026-12-02
+- Apply an explicitly fetched MCC-derived `patch_inventory_catalog` through the stable legacy-snapshot LWW path even while unrelated operator-owned runtime cells remain in a durable sync-v3 conflict; conflict ownership and pending local deltas remain unchanged.
+
 ## 1.6.176 - 2026-12-02
 - Preserve the MCC-derived `patch_inventory_catalog` from the effective top-level runtime envelope when adopting desired-state protocol v1, including an explicit empty catalog, so stable agents perform the initial or replacement inventory scan instead of discarding it before reconcile.
 
