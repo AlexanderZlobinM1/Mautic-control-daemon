@@ -97,14 +97,14 @@ def test_local_prefix_omission_is_valid_only_for_authoritative_empty_discovery(l
 
 
 @pytest.mark.parametrize(
-    ("discovered_prefix", "local_prefix"),
-    [("", None), ("", "missing"), ("ss_", "ss_")],
+    ("discovered_prefix", "local_prefix", "db_host"),
+    [("", None, "localhost"), ("", "missing", "127.0.0.1"), ("ss_", "ss_", "db.internal")],
 )
 def test_db_bound_provider_uses_same_fail_closed_prefix_normalizer(
-        tmp_path, monkeypatch, discovered_prefix, local_prefix):
+        tmp_path, monkeypatch, discovered_prefix, local_prefix, db_host):
     root = layout(tmp_path / "selected")
     db = SimpleNamespace(table_prefix=discovered_prefix, name="fixture_db",
-                         host="127.0.0.1", port=3306,
+                         host=db_host, port=3306,
                          user="fixture", password="secret")
     install = SimpleNamespace(root=str(root), instance_uid="uid", db=db, local_php_path="fixture.php")
     config = SimpleNamespace(discovery_roots=[], exclude_path_contains=[], supported_mautic_majors=[],
@@ -115,7 +115,15 @@ def test_db_bound_provider_uses_same_fail_closed_prefix_normalizer(
         local["db_table_prefix"] = local_prefix
     monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda path: local)
     monkeypatch.setattr("mcd_agent.mautic_patch_fact_binding.validate_context", lambda plan: None)
-    monkeypatch.setattr("pymysql.connect", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    connections = []
+    monkeypatch.setattr(
+        "mcd_agent.db.MauticDB._connect",
+        lambda runtime_db: connections.append(runtime_db.cfg) or SimpleNamespace(close=lambda: None),
+    )
+    monkeypatch.setattr(
+        "pymysql.connect",
+        lambda **kwargs: pytest.fail("patch observer opened a parallel PyMySQL connection"),
+    )
     monkeypatch.setattr(
         "mcd_agent.mautic_patch_fact_binding.ReadOnlyObserver",
         lambda *_args: SimpleNamespace(
@@ -133,6 +141,7 @@ def test_db_bound_provider_uses_same_fail_closed_prefix_normalizer(
                        "phase": "post_source_install"},
                       "status", "post_source_install")
     assert receipt["records"] == {}
+    assert connections == [db]
 
 
 @pytest.mark.parametrize("local_prefix", [None, "", "other_", "invalid-prefix"])

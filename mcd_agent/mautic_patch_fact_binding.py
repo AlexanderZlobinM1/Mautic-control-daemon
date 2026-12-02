@@ -133,8 +133,7 @@ def bound_provider(config: Any, selected_root: str):
     admitted_connection = None
     def observe(plan: dict[str, Any], operation: str, phase: str) -> dict[str, Any]:
         nonlocal admitted_connection
-        import pymysql
-        from pymysql.cursors import DictCursor
+        from mcd_agent.db import MauticDB
         from mcd_agent.discovery import discover_mautic
         from mcd_agent.localphp import parse_local_php
         from mcd_agent.mautic_patch_stage import application_root
@@ -174,9 +173,7 @@ def bound_provider(config: Any, selected_root: str):
         if admitted_connection is not None and connection_binding != admitted_connection:
             raise PatchFactsError("fact_local_connection_binding_drift")
         try:
-            connection = pymysql.connect(host=db.host, port=db.port, database=db.name, user=db.user,
-                                         password=db.password, charset="utf8mb4", cursorclass=DictCursor,
-                                         autocommit=True, connect_timeout=5, read_timeout=10, write_timeout=10)
+            connection = MauticDB(db)._connect()
             try:
                 observation = ReadOnlyObserver(connection, db.table_prefix).observe(predicates)
             finally:
