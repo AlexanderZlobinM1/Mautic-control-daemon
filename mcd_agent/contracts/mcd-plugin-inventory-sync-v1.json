@@ -28,7 +28,7 @@
         "properties": {
           "instance_uid": {
             "type": "string",
-            "description": "Canonical public UID is the stable bare local instance_uid. Host identity is a separate routing coordinate. Legacy same-host instance_uid@host input may be admitted and immediately normalized to bare; a mismatched qualifier is rejected. Full removal of legacy qualified input is a synchronized MCC/MCD 1.8 migration target."
+            "description": "Canonical public UID is the stable bare local instance_uid. Host identity is a separate routing coordinate. Any legacy instance_uid@host input is immediately normalized to bare; the suffix is obsolete transport metadata and is never used for local routing."
           },
           "plugin_inventory": {
             "type": "object",

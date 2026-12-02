@@ -1,6 +1,6 @@
 {
   "schema": "mcd-mautic-patch-resolution-v1",
-  "minimum_agent_version": "1.7.69",
+  "minimum_agent_version": "1.7.70",
   "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true},
   "prepared_target_input": {
     "schema": "mcd-mautic-prepared-target-input-v1",
@@ -433,7 +433,7 @@
     "status"
   ],
   "evidence_integrity": "MCC verifies the authenticated host owns instance_uid and verifies registry, catalog, and plan hashes before recording evidence",
-  "host_identity": "MCD sends its configured mcc_host_name and hostname; it never supplies MCC Host.id. MCC resolves host identity server-side, returns the derived host_id in the resolve response, and requires that UUID together with the host names on evidence submission. Inventory and every public wire surface keep the stable bare instance_uid; host identity remains a separate routing coordinate. Legacy same-host instance_uid@host input is normalized immediately to bare and a qualifier for another host is rejected fail-closed. Full removal of legacy qualified input is a synchronized MCC/MCD 1.8 migration blocker.",
+  "host_identity": "MCD sends its configured mcc_host_name and hostname; it never supplies MCC Host.id. MCC resolves host identity server-side, returns the derived host_id in the resolve response, and requires that UUID together with the host names on evidence submission. Inventory and every public wire surface keep the stable bare instance_uid; host identity remains a separate routing coordinate. Any legacy instance_uid@host input is normalized immediately to bare because the suffix is obsolete transport metadata and is never used for local routing.",
   "cache_semantics": "catalog bytes are not an MCD source of truth; a cache hint is only catalog_revision plus catalog_sha256; a stale or unknown hint returns a complete immutable selected plan",
   "max_plan_bytes": 33554432,
   "max_payload_bytes": 16777216,

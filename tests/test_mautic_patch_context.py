@@ -113,7 +113,7 @@ def test_split_composer_context_roundtrip_readonly(tmp_path, monkeypatch):
     assert after == before
 
 
-def test_qualified_mcc_uid_is_preserved_and_other_host_is_rejected(tmp_path, monkeypatch):
+def test_qualified_mcc_uid_is_normalized_regardless_of_old_host(tmp_path, monkeypatch):
     config, roots = fixture(tmp_path, monkeypatch)
     config.write_text(config.read_text() + '\n[mcc]\nhost_name = "MauticFarm-02"\n')
     root = roots[0]
@@ -121,7 +121,6 @@ def test_qualified_mcc_uid_is_preserved_and_other_host_is_rejected(tmp_path, mon
     qualified_uid = f"{bare_uid}@MauticFarm-02"
 
     output = preflight(str(config), str(root), qualified_uid)
-    assert output["execution_context"]["instance_uid"] == qualified_uid
-
-    with pytest.raises(ValueError, match="unknown_or_mismatch"):
-        preflight(str(config), str(root), f"{bare_uid}@MauticFarm-01")
+    assert output["execution_context"]["instance_uid"] == bare_uid
+    old_host_output = preflight(str(config), str(root), f"{bare_uid}@MauticFarm-01")
+    assert old_host_output["execution_context"]["instance_uid"] == bare_uid

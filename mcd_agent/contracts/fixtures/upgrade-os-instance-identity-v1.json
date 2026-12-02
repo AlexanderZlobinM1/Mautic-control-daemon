@@ -15,8 +15,8 @@
     },
     {
       "input": "demov6.sales-snap.com@MauticFarm-01",
-      "accepted": false,
-      "error_code": "instance_uid_host_mismatch"
+      "accepted": true,
+      "canonical_instance_uid": "demov6.sales-snap.com"
     }
   ]
 }

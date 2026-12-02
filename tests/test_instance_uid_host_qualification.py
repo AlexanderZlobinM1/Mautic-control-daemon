@@ -25,12 +25,11 @@ def test_demov6_uid_is_bare_for_public_identity_and_legacy_input_normalizes() ->
     assert instance_uid_matches(local, local, host)
 
 
-def test_same_dns_on_another_host_is_not_an_alias() -> None:
-    with pytest.raises(ValueError, match="instance_uid_host_mismatch"):
-        normalize_instance_uid(
-            "demov6.sales-snap.com@MauticFarm-01", "MauticFarm-02"
-        )
-    assert not instance_uid_matches(
+def test_legacy_host_suffix_is_transport_metadata_only() -> None:
+    assert normalize_instance_uid(
+        "demov6.sales-snap.com@MauticFarm-01", "MauticFarm-02"
+    ) == "demov6.sales-snap.com"
+    assert instance_uid_matches(
         "demov6.sales-snap.com@MauticFarm-01",
         "demov6.sales-snap.com",
         "MauticFarm-02",
@@ -93,7 +92,7 @@ def test_instances_list_accepts_bare_or_legacy_uid_and_emits_bare(selector, monk
     assert payload[0]["root"] == row.root
 
 
-def test_instances_list_rejects_qualified_uid_for_another_host(monkeypatch, capsys) -> None:
+def test_instances_list_normalizes_qualified_uid_for_another_host(monkeypatch, capsys) -> None:
     row = MauticInstall(
         instance_uid="demov6.sales-snap.com",
         name="demov6",
@@ -130,5 +129,6 @@ def test_instances_list_rejects_qualified_uid_for_another_host(monkeypatch, caps
         ],
     )
 
-    assert cli.main() == 2
-    assert json.loads(capsys.readouterr().out) == []
+    assert cli.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["instance_uid"] == "demov6.sales-snap.com"

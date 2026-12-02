@@ -694,16 +694,23 @@ def _select_instance_for_ops(cfg, root: str | None):
         target = str(root or "").strip()
         if target:
             host_name = _mcc_host_name(cfg)
+            local_target = target if Path(target).is_absolute() else canonical_instance_uid(target)
+            folded_target = local_target.lower().rstrip(".")
+            matches = []
             for inst in installs:
                 domains = [str(x).strip().lower() for x in (getattr(inst, "domains", []) or [])]
                 if (
-                    inst.root == target
-                    or instance_uid_matches(target, inst.instance_uid, host_name)
-                    or inst.name == target
-                    or str(inst.primary_domain or "").strip().lower() == target.lower()
-                    or target.lower() in domains
+                    inst.root == local_target
+                    or instance_uid_matches(local_target, inst.instance_uid, host_name)
+                    or str(inst.name or "").strip().lower().rstrip(".") == folded_target
+                    or str(inst.primary_domain or "").strip().lower().rstrip(".") == folded_target
+                    or folded_target in {domain.rstrip(".") for domain in domains}
                 ):
-                    return inst
+                    matches.append(inst)
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise RuntimeError(f"Mautic install selector is ambiguous: {local_target}")
             raise RuntimeError(f"Mautic install not found for root: {target}")
         if not installs:
             raise RuntimeError("No Mautic install found")
@@ -898,16 +905,17 @@ def _plugin_job_cli(cfg, args) -> int:
                 raise PluginJobError(
                     str(component_status.get("reason") or "plugin_filesystem_component_unavailable")
                 )
+            inst = _select_instance_for_ops(cfg, str(args.instance_uid or ""))
+            actual_instance_uid = canonical_instance_uid(str(inst.instance_uid or ""))
+            if not actual_instance_uid:
+                raise PluginJobError("plugin_instance_uid_not_found")
             request = canonical_plugin_job_request(
-                instance_uid=str(args.instance_uid or ""),
+                instance_uid=actual_instance_uid,
                 plugin_uids=list(args.plugin_uid or []),
                 package_uids=list(args.package_uid or []),
                 action=str(args.action or ""),
                 operation_id=operation_id,
             )
-            inst = _select_instance_for_ops(cfg, request["instance_uid"])
-            if str(inst.instance_uid or "").strip() != request["instance_uid"]:
-                raise PluginJobError("plugin_instance_uid_not_found")
             digest = plugin_job_request_sha256(request)
             existing = store.get_runtime_sync(key)
             if isinstance(existing, dict) and existing:

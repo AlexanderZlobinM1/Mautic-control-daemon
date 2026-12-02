@@ -217,9 +217,27 @@ def _select_install_with_db(config: AgentConfig, root: str | None):
         except Exception:
             identity = {}
         host_name = str(identity.get("effective_mcc_host_name") or "").strip()
+        local_target = root if Path(root).is_absolute() else canonical_instance_uid(root)
+        folded_target = local_target.lower().rstrip(".")
+        matches = []
         for inst in installs:
-            if inst.root == root or instance_uid_matches(root, inst.instance_uid, host_name):
-                return inst
+            domains = {
+                str(value or "").strip().lower().rstrip(".")
+                for value in (getattr(inst, "domains", None) or [])
+                if str(value or "").strip()
+            }
+            if (
+                inst.root == local_target
+                or instance_uid_matches(local_target, inst.instance_uid, host_name)
+                or str(getattr(inst, "name", "") or "").strip().lower().rstrip(".") == folded_target
+                or str(getattr(inst, "primary_domain", "") or "").strip().lower().rstrip(".") == folded_target
+                or folded_target in domains
+            ):
+                matches.append(inst)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise RuntimeError(f"Mautic install selector is ambiguous: {local_target}")
         raise RuntimeError(f"Mautic install not found for root: {root}")
     if not installs:
         raise RuntimeError("No Mautic install found")
@@ -4035,9 +4053,13 @@ def run_plugins_machine(
     try:
         if str(legacy_root or "").strip():
             raise ValueError("plugin_machine_root_forbidden")
-        if not raw_instance_uid or "@" in raw_instance_uid:
-            raise ValueError("plugin_instance_uid_must_be_bare")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", raw_instance_uid):
+        normalized_selector = canonical_instance_uid(raw_instance_uid)
+        if (
+            not normalized_selector
+            or raw_instance_uid.count("@") > 1
+            or ("@" in raw_instance_uid and not raw_instance_uid.split("@", 1)[1])
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", normalized_selector)
+        ):
             raise ValueError("plugin_instance_uid_invalid")
         if not _PLUGIN_OPERATION_ID_RE.fullmatch(normalized_operation_id):
             raise ValueError("plugin_operation_id_invalid")
@@ -4052,13 +4074,14 @@ def run_plugins_machine(
 
         install = _select_install_with_db(config, raw_instance_uid)
         actual_uid = canonical_instance_uid(str(getattr(install, "instance_uid", "") or ""))
-        if not actual_uid or actual_uid != raw_instance_uid:
+        if not actual_uid:
             raise ValueError("plugin_instance_uid_not_found")
+        safe_instance_uid = actual_uid
 
         with redirect_stdout(captured):
             rc = run_plugins_interactive(
                 config=config,
-                root=raw_instance_uid,
+                root=actual_uid,
                 selection=None,
                 bundles=None,
                 plugin_uids=normalized_uids,

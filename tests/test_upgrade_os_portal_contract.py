@@ -38,7 +38,7 @@ def test_shared_depth_nine_fixture_is_rejected() -> None:
         _result(value, "portal_mcd_generic_terminal_receipt_invalid")
 
 
-def test_shared_identity_fixture_normalizes_legacy_same_host_only() -> None:
+def test_shared_identity_fixture_normalizes_all_legacy_host_suffixes() -> None:
     value = _load("upgrade-os-instance-identity-v1.json")
     host_name = value["host_name"]
     persisted = value["persisted_instance_uid"]
