@@ -9,6 +9,7 @@ import platform
 import re
 import shlex
 import signal
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -237,6 +238,7 @@ from mcd_agent.state_push import (
     read_pending_profile_event,
     should_poll_alert,
 )
+from mcd_agent.patch_inventory import request_daily_refresh_if_due
 from mcd_agent.sql_time import campaign_sql_time_context, mautic_local_datetime
 from mcd_agent.state_backend import (
     ensure_mysql_state_schema,
@@ -25250,6 +25252,12 @@ def run_loop(
                     ):
                         logging.warning("runtime desired-state acknowledgement failed: %s", failure)
                 if not local_runtime_push_pending:
+                    request_daily_refresh_if_due(
+                        store,
+                        [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
+                        host_key=str(getattr(config, "mcc_host_name", "") or socket.gethostname()),
+                        now_ts=now,
+                    )
                     startup_runtime_sync_pending = False
                     last_runtime_overrides_error = ""
                     next_runtime_overrides_poll_at = now + poll_interval

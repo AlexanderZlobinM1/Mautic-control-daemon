@@ -619,6 +619,7 @@ class AgentConfig:
     cache_warm_interval_sec: int
     cache_warm_quiet_hour: int
     cache_warm_quiet_window_min: int
+    patch_inventory_catalog: dict[str, Any]
     plugin_operations: dict[str, Any]
     plugin_operation_instance_settings: dict[str, Any]
     plugin_auto_update_instance_settings: dict[str, Any]
@@ -2501,6 +2502,7 @@ _RUNTIME_TO_ATTR: dict[str, str] = {
     "cache_warm_interval_sec": "cache_warm_interval_sec",
     "cache_warm_quiet_hour": "cache_warm_quiet_hour",
     "cache_warm_quiet_window_min": "cache_warm_quiet_window_min",
+    "patch_inventory_catalog": "patch_inventory_catalog",
     "plugin_operations": "plugin_operations",
     "plugin_operation_instance_settings": "plugin_operation_instance_settings",
     "plugin_auto_update_instance_settings": "plugin_auto_update_instance_settings",
@@ -3452,6 +3454,11 @@ def _load_config_inner(path: str) -> AgentConfig:
         cache_warm_interval_sec=int(runtime.get("cache_warm_interval_sec", 86_400)),
         cache_warm_quiet_hour=int(runtime.get("cache_warm_quiet_hour", 8)),
         cache_warm_quiet_window_min=int(runtime.get("cache_warm_quiet_window_min", 60)),
+        patch_inventory_catalog=(
+            dict(runtime.get("patch_inventory_catalog", {}))
+            if isinstance(runtime.get("patch_inventory_catalog", {}), dict)
+            else {}
+        ),
         plugin_operations=(
             dict(runtime.get("plugin_operations", {}))
             if isinstance(runtime.get("plugin_operations", {}), dict)

@@ -3171,3 +3171,11 @@ data, not a requested false value and not a persistent rejection. MCD drops
 only that legacy empty representation before remote apply and observation;
 explicit `true`/`false` values remain typed and authoritative. This prevents a
 stale MCC snapshot from producing a repeated invalid-runtime loop.
+
+# Patch inventory state lane (1.6.174)
+
+- `patch_inventory_catalog` is an ordinary desired-state runtime field. Its catalog revision/SHA and immutable package fingerprints select only signatures applicable to the instance's exact Mautic version and install type.
+- File detection accepts the existing package-native `exact_count`, `path_state`, and `sha256` gates. Database detection accepts only bounded typed metadata/count predicates; arbitrary SQL and shell are rejected.
+- A package is `installed` only when every fixed predicate matches and no vulnerable predicate matches. It is `missing` only for the inverse complete proof. Mixed evidence is `unknown`; scan failure preserves the durable last-known fact.
+- MCD scans only on an initial/new package fingerprint, explicit catalog rescan revision, an operation that can mutate files/DB/version, an unresolved scan error, or the stable per-host daily reconciliation. Ordinary polling and UI reads only publish cached facts.
+- Observations use the normal instance state push. Successful patch, upgrade, install, migration, restore, and plugin operations mark only affected instances dirty and request the existing fast state push; there is no patch-status command or second transport.
