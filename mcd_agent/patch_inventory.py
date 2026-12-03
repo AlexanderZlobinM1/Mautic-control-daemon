@@ -8,15 +8,21 @@ last successful observation durable for ordinary state-push publication.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
+from uuid import uuid4
 from typing import Any, Mapping, Sequence
 
 from mcd_agent.db import MauticDB
 from mcd_agent.mautic_patch_stage import application_root
+from mcd_agent.runtime_descriptor import RuntimeDescriptor, descriptor_for_root
+from mcd_agent.instance_uid import canonical_instance_uid
 
 
 PATCH_INVENTORY_CATALOG_SCHEMA = "mcd-patch-inventory-catalog-v1"
@@ -63,7 +69,7 @@ def runtime_key(instance_uid: str) -> str:
 def _normalize_file_predicate(raw: Mapping[str, Any]) -> dict[str, Any]:
     path = str(raw.get("path") or "").strip()
     pure = PurePosixPath(path)
-    if not path or pure.is_absolute() or ".." in pure.parts or path != pure.as_posix():
+    if not pure.parts or "\x00" in path or pure.is_absolute() or ".." in pure.parts or path != pure.as_posix():
         raise PatchInventoryError("patch_inventory_file_path_invalid")
     kind = str(raw.get("kind") or "").strip().lower()
     if kind == "path_state":
@@ -182,6 +188,28 @@ def _normalize_group(raw: object, *, name: str) -> list[dict[str, Any]]:
     return out
 
 
+def _targeted_requests(raw: object) -> list[dict]:
+    if not isinstance(raw, list) or len(raw) > 256:
+        raise PatchInventoryError("patch_inventory_targeted_rescans_invalid")
+    unique = {}
+    for row in raw:
+        if not isinstance(row, dict) or set(row) != {"instance_uid", "id", "package_fingerprint", "request_revision"}:
+            raise PatchInventoryError("patch_inventory_targeted_request_invalid")
+        uid, patch_id, fingerprint, revision = (
+            row["instance_uid"], row["id"], row["package_fingerprint"], row["request_revision"]
+        )
+        if not (isinstance(uid, str) and 0 < len(uid) <= 255 and uid == uid.strip() and "@" not in uid
+                and isinstance(patch_id, str) and 0 < len(patch_id) <= 160 and patch_id == patch_id.strip()
+                and isinstance(fingerprint, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", fingerprint)
+                and type(revision) is int and 0 < revision < 2**53):
+            raise PatchInventoryError("patch_inventory_targeted_request_invalid")
+        key = uid, patch_id
+        if key in unique and unique[key] != row:
+            raise PatchInventoryError("patch_inventory_targeted_request_conflict")
+        unique[key] = row
+    return [dict(unique[key]) for key in sorted(unique)]
+
+
 def normalize_catalog(raw: object) -> dict[str, Any] | None:
     if raw in (None, {}):
         return None
@@ -251,6 +279,7 @@ def normalize_catalog(raw: object) -> dict[str, Any] | None:
         "sha256": catalog_sha,
         "rescan_revision": rescan_revision,
         "patches": normalized,
+        "targeted_rescans": _targeted_requests(raw.get("targeted_rescans", [])),
     }
 
 
@@ -272,28 +301,102 @@ def _resolve_relative(root: Path, relative: str) -> Path:
     return path
 
 
-def _file_evidence(root: Path, predicate: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
-    path = _resolve_relative(root, str(predicate["path"]))
+def _file_probe_key(predicate: Mapping[str, Any]) -> tuple[str, str, str]:
+    return predicate["path"], predicate["kind"], predicate.get("needle", "")
+
+
+# The descriptor selects the app container and its runtime user. Only typed
+# measurements leave the container. Package strings are data on stdin.
+_CONTAINER_FILE_PROBE = r"""
+[$plugins, $console, $limit, $probes] = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
+$project = realpath(getcwd());
+if (!$project || !is_file($console)) exit(2);
+$roots = $plugins ? [dirname($plugins)] : [$project, "$project/docroot", "$project/public"];
+$roots = array_values(array_filter($roots, static function ($p) use ($project) {
+    return realpath($p) === $p && ($p === $project || strpos($p, $project . '/') === 0)
+        && is_dir("$p/app") && is_dir("$p/plugins");
+}));
+if (count($roots) !== 1) exit(2);
+$root = $roots[0];
+$results = [];
+foreach ($probes as [$relative, $kind, $needle]) {
+    $path = $root;
+    $present = true;
+    foreach (explode('/', $relative) as $part) {
+        if ($part === '' || $part === '.' || $part === '..') exit(2);
+        if (!is_dir($path) || !is_executable($path)) exit(2);
+        $path .= '/' . $part;
+        if (!file_exists($path) && !is_link($path)) { $present = false; break; }
+        $real = realpath($path);
+        if ($real === false || strpos($real, $root . '/') !== 0) exit(2);
+    }
+    $present = $present && is_file($path) && !is_link($path);
+    if ($kind === 'path_state') { $results[] = $present ? 'present' : 'absent'; continue; }
+    if (!$present) { $results[] = null; continue; }
+    $size = filesize($path);
+    if ($size === false || $size > $limit) exit(2);
+    $bytes = file_get_contents($path, false, null, 0, $limit + 1);
+    if ($bytes === false || strlen($bytes) !== $size) exit(2);
+    $results[] = $kind === 'sha256' ? 'sha256:' . hash('sha256', $bytes) : substr_count($bytes, $needle);
+    unset($bytes);
+}
+echo json_encode($results, JSON_THROW_ON_ERROR);
+"""
+
+
+def _container_readings(descriptor: RuntimeDescriptor, probes: list[tuple[str, str, str]]) -> dict:
+    if not descriptor.has_capability("console"):
+        raise PatchInventoryError("patch_inventory_runtime_read_unavailable")
+    prefix = descriptor.docker_exec_prefix()
+    command = [*prefix[:2], "-i", *prefix[2:-1], "-r", _CONTAINER_FILE_PROBE]
+    request = [descriptor.runtime_plugins_path, descriptor.console_path, _MAX_FILE_BYTES, probes]
+    try:
+        result = subprocess.run(command, input=json.dumps(request), text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=True, timeout=60)
+        values = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise PatchInventoryError("patch_inventory_runtime_read_unavailable") from exc
+    if not isinstance(values, list) or len(values) != len(probes):
+        raise PatchInventoryError("patch_inventory_runtime_result_invalid")
+    for (_, kind, _), value in zip(probes, values):
+        if kind == "path_state":
+            valid = value in ("present", "absent")
+        elif kind == "sha256":
+            valid = value is None or isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+        else:
+            valid = value is None or type(value) is int and value >= 0
+        if not valid:
+            raise PatchInventoryError("patch_inventory_runtime_result_invalid")
+    return dict(zip(probes, values))
+
+
+def _file_evidence(root: Path, predicate: Mapping[str, Any], readings=None) -> tuple[bool, dict[str, Any]]:
     kind = str(predicate["kind"])
-    regular_file = path.is_file() and not path.is_symlink()
+    if readings is not None:
+        actual = readings[_file_probe_key(predicate)]
+    else:
+        path = _resolve_relative(root, str(predicate["path"]))
+        present = path.is_file() and not path.is_symlink()
+        if kind == "path_state":
+            actual = "present" if present else "absent"
+        elif not present:
+            actual = None
+        elif path.stat().st_size > _MAX_FILE_BYTES:
+            raise PatchInventoryError("patch_inventory_file_too_large")
+        elif kind == "sha256":
+            actual = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            actual = path.read_bytes().count(str(predicate["needle"]).encode("utf-8"))
     evidence: dict[str, Any] = {"kind": kind, "path": str(predicate["path"])}
     if kind == "path_state":
-        actual = "present" if regular_file else "absent"
         expected = str(predicate["expected_state"])
         evidence.update(expected_state=expected, actual_state=actual, matched=actual == expected)
     elif kind == "sha256":
-        if regular_file and path.stat().st_size > _MAX_FILE_BYTES:
-            raise PatchInventoryError("patch_inventory_file_too_large")
-        actual_sha = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() if regular_file else ""
+        actual_sha = actual or ""
         expected_sha = str(predicate["expected_sha256"])
         evidence.update(expected_sha256=expected_sha, actual_sha256=actual_sha, matched=actual_sha == expected_sha)
     else:
-        if regular_file and path.stat().st_size > _MAX_FILE_BYTES:
-            raise PatchInventoryError("patch_inventory_file_too_large")
-        if not regular_file:
-            actual_count: int | None = 0 if bool(predicate.get("allow_missing_path")) else None
-        else:
-            actual_count = path.read_bytes().count(str(predicate["needle"]).encode("utf-8"))
+        actual_count = 0 if actual is None and predicate.get("allow_missing_path") else actual
         expected_count = int(predicate["expected_count"])
         evidence.update(
             needle_sha256="sha256:" + hashlib.sha256(str(predicate["needle"]).encode("utf-8")).hexdigest(),
@@ -400,12 +503,13 @@ def _evaluate_group(
     *,
     root: Path,
     db: MauticDB | None,
+    readings=None,
 ) -> tuple[bool, int, list[dict[str, Any]]]:
     matches = 0
     evidence: list[dict[str, Any]] = []
     for predicate in predicates:
         if predicate["kind"] in {"exact_count", "path_state", "sha256"}:
-            matched, row = _file_evidence(root, predicate)
+            matched, row = _file_evidence(root, predicate, readings)
         else:
             if db is None:
                 raise PatchInventoryError("patch_inventory_database_unavailable")
@@ -420,11 +524,12 @@ def scan_patch(
     *,
     root: Path,
     db: MauticDB | None,
+    readings=None,
 ) -> dict[str, Any]:
     vulnerable = package["detection"]["vulnerable"]
     fixed = package["detection"]["fixed"]
-    vulnerable_all, vulnerable_matches, vulnerable_evidence = _evaluate_group(vulnerable, root=root, db=db)
-    fixed_all, fixed_matches, fixed_evidence = _evaluate_group(fixed, root=root, db=db)
+    vulnerable_all, vulnerable_matches, vulnerable_evidence = _evaluate_group(vulnerable, root=root, db=db, readings=readings)
+    fixed_all, fixed_matches, fixed_evidence = _evaluate_group(fixed, root=root, db=db, readings=readings)
     if fixed_all and vulnerable_matches == 0:
         state = "installed"
     elif vulnerable_all and fixed_matches == 0:
@@ -456,18 +561,41 @@ def _public_observation(value: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value[key] for key in keys if key in value}
 
 
+@contextmanager
+def _inventory_lock(store, scope):
+    # Separate CLI and daemon processes share the same TaskStore. Lock only
+    # the affected scan, or the short read/modify/write of the dirty UID map.
+    path = getattr(store, "path", None)
+    if not isinstance(path, (str, Path)):
+        yield
+        return
+    lock = Path(str(path) + ".patch-" + hashlib.sha256(scope.encode()).hexdigest() + ".lock")
+    with lock.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def request_refresh(store: Any, instance_uids: Sequence[str], *, reason: str) -> None:
+    if instance_uids:
+        with _inventory_lock(store, "refresh"):
+            _mark_refresh(store, instance_uids, reason)
+
+
+def _mark_refresh(store: Any, instance_uids: Sequence[str], reason: str) -> None:
     current = store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)
     current = current if isinstance(current, Mapping) else {}
     pending = dict(current.get("uids") or {}) if isinstance(current.get("uids"), Mapping) else {}
+    generations = dict(current.get("generations") or {})
     for raw_uid in instance_uids:
         uid = str(raw_uid or "").strip()
         if uid:
             pending[uid] = str(reason or "state_change")[:120]
+            generations[uid] = uuid4().hex
     if pending:
         store.put_runtime_sync(
             PATCH_INVENTORY_REFRESH_KEY,
-            {"schema": "mcd-patch-inventory-refresh-v1", "uids": pending, "requested_at_utc": utc_now()},
+            {"schema": "mcd-patch-inventory-refresh-v1", "uids": pending, "generations": generations,
+             "requested_at_utc": utc_now()},
         )
 
 
@@ -508,13 +636,24 @@ def request_daily_refresh_if_due(
     return True
 
 
-def _refresh_reason(store: Any, uid: str) -> str:
+def _refresh_request(store: Any, uid: str) -> tuple[str, str]:
     current = store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)
     pending = current.get("uids") if isinstance(current, Mapping) else None
-    return str(pending.get(uid) or "") if isinstance(pending, Mapping) else ""
+    if not isinstance(pending, Mapping) or not pending.get(uid):
+        return "", ""
+    generation = (current.get("generations") or {}).get(uid) or current.get("requested_at_utc", "")
+    return str(pending[uid]), str(generation)
 
 
-def _consume_refresh(store: Any, uid: str) -> None:
+def _consume_refresh(store: Any, uid: str, request: tuple[str, str]) -> None:
+    if not request[0]:
+        return
+    with _inventory_lock(store, "refresh"):
+        if _refresh_request(store, uid) == request:
+            _remove_refresh(store, uid)
+
+
+def _remove_refresh(store: Any, uid: str) -> None:
     current = store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)
     if not isinstance(current, Mapping):
         return
@@ -523,6 +662,7 @@ def _consume_refresh(store: Any, uid: str) -> None:
     if pending:
         updated = dict(current)
         updated["uids"] = pending
+        updated["generations"] = {key: value for key, value in (current.get("generations") or {}).items() if key in pending}
         store.put_runtime_sync(PATCH_INVENTORY_REFRESH_KEY, updated)
     else:
         store.delete_runtime_sync([PATCH_INVENTORY_REFRESH_KEY])
@@ -537,36 +677,36 @@ def observe(
     store: Any,
 ) -> dict[str, Any] | None:
     uid = str(getattr(install, "instance_uid", "") or getattr(install, "root", "") or "").strip()
+    with _inventory_lock(store, "instance:" + uid):
+        return _observe(install, mautic_version, install_type, catalog_raw, store, uid)
+
+
+def _observe(install, mautic_version, install_type, catalog_raw, store, uid):
     root_value = str(getattr(install, "root", "") or "").strip()
     previous = store.get_runtime_sync(runtime_key(uid))
     previous = previous if isinstance(previous, Mapping) else None
-    if catalog_raw in (None, {}) and previous is None:
-        return None
+    if previous and previous.get("root") != root_value:
+        previous = None
+    if catalog_raw in (None, {}):
+        # A temporarily absent delivery has no catalog identity. A published
+        # empty catalog has a revision, a SHA and an explicit empty patch list.
+        return _public_observation(previous) if previous else None
     now = utc_now()
+    refresh = _refresh_request(store, uid)
+    attempt = None
+    pending = {}
+    targets = None
+    catalog = None
+    fingerprints = None
+    ledger = dict((previous or {}).get("targeted_request_ledger") or {})
+    requests = []
     try:
         catalog = normalize_catalog(catalog_raw)
-        if catalog is None:
-            current = {
-                "schema": PATCH_INVENTORY_SCHEMA,
-                "instance_uid": uid,
-                "root": root_value,
-                "catalog_revision": "",
-                "catalog_sha256": "",
-                "status": "ok",
-                "complete": True,
-                "last_known": False,
-                "patches": [],
-                "scan_fingerprints": {},
-                "rescan_revision": "",
-                "observed_at_utc": now,
-                "last_known_observed_at_utc": now,
-                "scan_error": None,
-                "scan_reason": "catalog_removed",
-                "dirty": False,
-            }
-            store.put_runtime_sync(runtime_key(uid), current)
-            _consume_refresh(store, uid)
-            return _public_observation(current)
+        requests = [r for r in catalog["targeted_rescans"] if r["instance_uid"] == canonical_instance_uid(uid)]
+        for r in requests:
+            last = ledger.get(r["id"], {})
+            if r["request_revision"] > last.get("request_revision", 0):
+                pending[r["id"]] = r
         version = str(mautic_version or "").strip()
         if not version:
             raise PatchInventoryError("patch_inventory_mautic_version_unavailable")
@@ -575,7 +715,12 @@ def observe(
             if _applicable(package, mautic_version=version, install_type=install_type)
         ]
         fingerprints = {package["id"]: package["package_fingerprint"] for package in applicable}
-        refresh_reason = _refresh_reason(store, uid)
+        targets = {key for key, r in pending.items() if fingerprints.get(key) == r["package_fingerprint"]}
+        refresh_reason = refresh[0]
+        attempt = [catalog["sha256"], catalog["revision"], catalog["rescan_revision"],
+                   root_value, version, install_type, *refresh]
+        if not pending and previous and previous.get("status") == "error" and previous.get("scan_attempt") == attempt:
+            return _with_targeted_acks(previous, requests, ledger)
         previous_fingerprints = dict((previous or {}).get("scan_fingerprints") or {})
         changed_ids = {
             patch_id for patch_id, fingerprint in fingerprints.items()
@@ -588,6 +733,7 @@ def observe(
             or previous.get("rescan_revision") != catalog["rescan_revision"]
             or previous.get("status") != "ok"
             or bool(refresh_reason)
+            or bool(pending)
         )
         if not must_scan:
             if (
@@ -605,10 +751,8 @@ def observe(
                     }
                 )
                 store.put_runtime_sync(runtime_key(uid), current)
-                return _public_observation(current)
-            return _public_observation(previous)
-        root = application_root(root_value)
-        db = MauticDB(install.db) if getattr(install, "db", None) is not None else None
+                return _with_targeted_acks(current, requests, ledger)
+            return _with_targeted_acks(previous, requests, ledger)
         scan_all = (
             previous is None
             or previous.get("rescan_revision") != catalog["rescan_revision"]
@@ -620,12 +764,34 @@ def observe(
             for row in ((previous or {}).get("patches") or [])
             if isinstance(row, Mapping)
         }
-        patches = [
-            scan_patch(package, root=root, db=db)
-            if scan_all or package["id"] in changed_ids or package["id"] not in previous_patches
-            else previous_patches[package["id"]]
-            for package in applicable
-        ]
+        to_scan = [package for package in applicable
+                   if scan_all or package["id"] in changed_ids or package["id"] not in previous_patches]
+        if pending:
+            to_scan = [package for package in applicable if package["id"] in targets]
+            # Retain only facts whose source and fingerprint still match. The
+            # next ordinary delivery can collect independently missing facts.
+            previous_patches = {
+                key: fact for key, fact in previous_patches.items()
+                if (previous or {}).get("status") == "ok" and fingerprints.get(key) == fact.get("package_fingerprint")
+            }
+        probes = list(dict.fromkeys(
+            _file_probe_key(predicate) for package in to_scan for group in package["detection"].values()
+            for predicate in group if predicate["kind"] in {"path_state", "sha256", "exact_count"}
+        ))
+        root = Path(root_value)
+        readings = None
+        if probes:
+            descriptor = descriptor_for_root(root_value)
+            if descriptor is not None:
+                readings = _container_readings(descriptor, probes)
+            elif getattr(install, "runtime", None) == "docker":
+                raise PatchInventoryError("patch_inventory_runtime_descriptor_missing")
+            else:
+                root = application_root(root_value)
+        db = MauticDB(install.db) if to_scan and getattr(install, "db", None) is not None else None
+        for package in to_scan:
+            previous_patches[package["id"]] = scan_patch(package, root=root, db=db, readings=readings)
+        patches = [previous_patches[p["id"]] for p in applicable if p["id"] in previous_patches]
         current = {
             "schema": PATCH_INVENTORY_SCHEMA,
             "instance_uid": uid,
@@ -633,15 +799,17 @@ def observe(
             "catalog_revision": catalog["revision"],
             "catalog_sha256": catalog["sha256"],
             "status": "ok",
-            "complete": True,
+            "complete": len(patches) == len(applicable),
             "last_known": False,
             "patches": patches,
-            "scan_fingerprints": fingerprints,
-            "rescan_revision": catalog["rescan_revision"],
+            "scan_fingerprints": {p["id"]: p["package_fingerprint"] for p in patches},
+            "rescan_revision": ((previous or {}).get("rescan_revision", catalog["rescan_revision"])
+                                if pending else catalog["rescan_revision"]),
             "observed_at_utc": now,
             "last_known_observed_at_utc": now,
             "scan_error": None,
-            "scan_reason": refresh_reason or ("package_fingerprint_change" if previous else "initial"),
+            "scan_reason": ("targeted_rescan" if pending else
+                            refresh_reason or ("package_fingerprint_change" if previous else "initial")),
             "dirty": False,
         }
     except Exception as exc:
@@ -650,33 +818,58 @@ def observe(
             "instance_uid": uid,
             "root": root_value,
             "catalog_revision": (
-                catalog.get("revision", "") if "catalog" in locals() and isinstance(catalog, Mapping) else ""
+                catalog["revision"] if catalog else ""
             ),
             "catalog_sha256": (
-                catalog.get("sha256", "") if "catalog" in locals() and isinstance(catalog, Mapping) else ""
+                catalog["sha256"] if catalog else ""
             ),
             "status": "error",
             "complete": False,
-            "last_known": previous is not None and isinstance(previous.get("patches"), list),
+            "last_known": bool((previous or {}).get("last_known_observed_at_utc")),
             "scan_fingerprints": (
-                fingerprints if "fingerprints" in locals() else dict((previous or {}).get("scan_fingerprints") or {})
+                fingerprints if fingerprints is not None else dict((previous or {}).get("scan_fingerprints") or {})
             ),
             "rescan_revision": (
-                catalog.get("rescan_revision", "") if "catalog" in locals() and isinstance(catalog, Mapping)
+                catalog["rescan_revision"] if catalog
                 else (previous or {}).get("rescan_revision", "")
             ),
             "observed_at_utc": now,
             "last_known_observed_at_utc": str((previous or {}).get("last_known_observed_at_utc") or ""),
             "scan_error": {"error_type": type(exc).__name__, "message": str(exc)[:300]},
-            "scan_reason": _refresh_reason(store, uid) or "scan_retry",
+            "scan_reason": refresh[0] or "scan_retry",
+            "scan_attempt": attempt,
             "dirty": True,
         }
         if previous is not None and isinstance(previous.get("patches"), list):
             current["patches"] = list(previous["patches"])
+    for key, r in pending.items():
+        status = "observed" if current["status"] == "ok" else "error"
+        if targets is not None and key not in targets:
+            status = "not_applicable"
+        ledger[key] = {**r, "status": status}
+    if requests or ledger:
+        # Retired packages cannot execute. Keep their reply while requested.
+        keep = {r["id"] for r in requests}
+        if catalog:
+            keep.update(p["id"] for p in catalog["patches"])
+            ledger = {key: ack for key, ack in ledger.items() if key in keep}
+        current["targeted_request_ledger"] = ledger
     store.put_runtime_sync(runtime_key(uid), current)
-    if current["status"] == "ok":
-        _consume_refresh(store, uid)
-    return _public_observation(current)
+    if current["status"] == "ok" and not pending:
+        _consume_refresh(store, uid, refresh)
+    return _with_targeted_acks(current, requests, ledger)
+
+
+def _with_targeted_acks(observation, requests, ledger):
+    public = _public_observation(observation)
+    acks = []
+    for request in requests:
+        ack = ledger.get(request["id"])
+        if ack and all(ack.get(k) == v for k, v in request.items()):
+            acks.append(ack)
+    if acks:
+        public["targeted_rescan_acks"] = acks
+    return public
 
 
 def operation_may_change_patch_state(reason: str) -> bool:

@@ -147,6 +147,7 @@ class BackupResult:
     authorization_manifest_path: str | None = None
     sha256: str | None = None
     completed_at: str | None = None
+    affected_roots: tuple[str, ...] = ()
 
 
 @dataclass
@@ -5981,6 +5982,7 @@ def backup_restore(
     storage_attached = False
     start_monotonic = time.monotonic()
 
+    affected_roots: set[str] = set()
     lock_fh = lock_path.open("w", encoding="utf-8")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6014,6 +6016,8 @@ def backup_restore(
         instance_target = _instance_restore_target(marker, instances, root)
         if instance_target is not None:
             inst, db, database = instance_target
+            if cfg.backup_restore_apply_files or cfg.backup_restore_apply_databases:
+                affected_roots.add(inst.root)
             if cfg.backup_restore_apply_files:
                 files_archive = source_dir / "files.tar.gz"
                 if not files_archive.is_file() or files_archive.is_symlink():
@@ -6035,6 +6039,7 @@ def backup_restore(
             if cfg.backup_restore_apply_files:
                 files_archive = source_dir / cfg.backup_archive_name
                 if files_archive.exists():
+                    affected_roots.update(inst.root for inst in instances)
                     _run(["tar", "-xzf", str(files_archive), "-C", "/"], timeout_sec=cfg.backup_dump_timeout_sec, check=True)
                     restored_files = True
             if cfg.backup_restore_apply_databases:
@@ -6047,6 +6052,10 @@ def backup_restore(
                         db = _candidate_db(dump_dir, instances, cfg)
                         if db is None:
                             continue
+                        affected_roots.update(
+                            inst.root for inst in instances if inst.db and
+                            (inst.db.host, inst.db.port, inst.db.name) == (db.host, db.port, db.name)
+                        )
                         _run_mysql_sql(cfg, db, f"CREATE DATABASE IF NOT EXISTS `{db.name}`")
                         _run_myloader(cfg, db, dump_dir)
                         restored_dbs += 1
@@ -6086,6 +6095,7 @@ def backup_restore(
             state_path=str(state_path),
             backup_path=str(source_dir),
             duration_sec=duration,
+            affected_roots=tuple(sorted(affected_roots)),
         )
     except Exception as e:
         duration = int(time.monotonic() - start_monotonic)
@@ -6110,7 +6120,8 @@ def backup_restore(
             }
         )
         _json_write(state_path, fail)
-        return BackupResult(ok=False, message=str(e), state_path=str(state_path), duration_sec=duration)
+        return BackupResult(ok=False, message=str(e), state_path=str(state_path), duration_sec=duration,
+                            affected_roots=tuple(sorted(affected_roots)))
     finally:
         try:
             if storage_attached:

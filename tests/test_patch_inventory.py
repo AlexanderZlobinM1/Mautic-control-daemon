@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from mcd_agent import daemon
 from mcd_agent.config import runtime_remote_allowed_keys, runtime_supported_keys
 from mcd_agent.runtime_overrides import normalize_runtime_override_payload
 from mcd_agent.patch_inventory import (
@@ -347,7 +348,8 @@ def test_post_operation_refresh_marks_only_target_and_uses_fast_state_push(tmp_p
         result = sync_patch_inventory_after_operation(
             cfg, reason="patch_apply", instance_uid="instance-b", runtime_store=store
         )
-    assert result["status"] == "ok"
+    assert result["status"] == "pending"
+    assert result["last_error"] == "patch_inventory_observation_pending"
     assert result["instances"] == ["instance-b"]
     assert store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)["uids"] == {"instance-b": "patch_apply"}
     assert push.call_args.kwargs["include_signals"] is False
@@ -380,7 +382,8 @@ def test_post_operation_refresh_binds_split_application_root(tmp_path):
         result = sync_patch_inventory_after_operation(
             cfg, reason="mautic-patch-plan-apply", root=str(application), runtime_store=store
         )
-    assert result["status"] == "ok"
+    assert result["status"] == "pending"
+    assert result["last_error"] == "patch_inventory_observation_pending"
     assert result["instances"] == ["instance-split"]
     assert store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)["uids"] == {
         "instance-split": "mautic-patch-plan-apply"
@@ -392,3 +395,254 @@ def test_contract_schema_is_valid_json():
     contract = json.loads(path.read_text(encoding="utf-8"))
     assert contract["$schema"].endswith("2020-12/schema")
     assert len(contract["oneOf"]) == 2
+
+
+def _request(uid="instance-a", patch_id="PATCH-1", fingerprint=SHA_A, revision=1):
+    return {"instance_uid": uid, "id": patch_id, "package_fingerprint": fingerprint, "request_revision": revision}
+
+
+def test_targeted_scan_replay_after_restart_and_lost_mcc_cache(tmp_path):
+    root = _root(tmp_path)
+    (root / "plugins/demo.php").write_bytes(b"fixed")
+    catalog = _catalog()
+    catalog["patches"].append(_package(patch_id="PATCH-2"))
+    store = daemon.TaskStore(str(tmp_path / "state.db"))
+    def poll(uid):
+        install = _install(root)
+        install.instance_uid = uid
+        return observe(install=install, mautic_version="7.2.3", install_type="composer",
+                       catalog_raw=catalog, store=store)
+    try:
+        initial = poll("instance-b")
+        poll("instance-a@legacy")
+        (root / "plugins/demo.php").write_bytes(b"vulnerable")
+        request = _request()
+        catalog["targeted_rescans"] = [request, request]
+        with patch("mcd_agent.patch_inventory.scan_patch", wraps=scan_patch) as scan:
+            assert poll("instance-b") == initial
+            result = poll("instance-a@legacy")
+            assert [r["state"] for r in result["patches"]] == ["missing", "installed"]
+            assert result["targeted_rescan_acks"] == [{**request, "status": "observed"}]
+            assert scan.call_count == 1
+            store.close()
+            store = daemon.TaskStore(str(tmp_path / "state.db"))
+            assert poll("instance-a@legacy") == result
+            catalog["targeted_rescans"] = []
+            assert "targeted_rescan_acks" not in poll("instance-a@legacy")
+            catalog["targeted_rescans"] = [request]
+            assert poll("instance-a@legacy") == result
+            assert scan.call_count == 1
+            catalog["targeted_rescans"] = [_request(fingerprint=SHA_B, revision=2)]
+            assert poll("instance-a@legacy")["targeted_rescan_acks"][0]["status"] == "not_applicable"
+            assert scan.call_count == 1
+    finally:
+        store.close()
+
+
+def test_targeted_error_replayed_without_rescan_until_new_revision(tmp_path):
+    root = _root(tmp_path)
+    store = MemoryStore()
+    args = dict(install=_install(root), mautic_version="7.2.3", install_type="composer",
+                catalog_raw=_catalog(), store=store)
+    known = observe(**args)
+    args["catalog_raw"]["targeted_rescans"] = [_request()]
+    with patch("mcd_agent.patch_inventory.scan_patch", side_effect=PermissionError("read failed")) as scan:
+        failed = observe(**args)
+        assert failed["last_known"] and failed["patches"] == known["patches"]
+        assert failed["targeted_rescan_acks"] == [{**_request(), "status": "error"}]
+        assert observe(**args) == failed
+        assert scan.call_count == 1
+    args["catalog_raw"]["targeted_rescans"] = [_request(revision=2)]
+    retry = observe(**args)
+    assert retry["status"] == "ok" and retry["targeted_rescan_acks"][0]["status"] == "observed"
+
+
+@pytest.mark.parametrize("requests", [
+    [_request()] * 257, [_request(uid="uid@other")], [_request(revision=True)],
+    [_request(), _request(revision=2)], [{**_request(), "root": "/tmp"}],
+])
+def test_invalid_targeted_requests_are_rejected(requests):
+    with pytest.raises(PatchInventoryError):
+        normalize_catalog({**_catalog(), "targeted_rescans": requests})
+
+
+def test_scan_does_not_consume_concurrent_operation(tmp_path):
+    root = _root(tmp_path)
+    store = MemoryStore()
+    args = dict(install=_install(root), mautic_version="7.2.3", install_type="composer",
+                catalog_raw=_catalog(), store=store)
+    request_refresh(store, ["instance-a"], reason="patch_apply")
+    def in_flight(*a, **kw):
+        request_refresh(store, ["instance-b", "instance-a"], reason="patch_apply")
+        return scan_patch(*a, **kw)
+    with patch("mcd_agent.patch_inventory.scan_patch", side_effect=in_flight):
+        observe(**args)
+    assert set(store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)["uids"]) == {"instance-a", "instance-b"}
+    observe(**args)
+    assert set(store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY)["uids"]) == {"instance-b"}
+
+
+def test_unreadable_root_without_applicable_patches_does_not_require_files(tmp_path):
+    args = dict(install=_install(tmp_path / "missing"), mautic_version="6.0.0", install_type="composer",
+                catalog_raw=_catalog(), store=MemoryStore())
+    with patch("mcd_agent.patch_inventory.application_root", side_effect=AssertionError):
+        result = observe(**args)
+    assert result["complete"] is True and result["patches"] == []
+    assert observe(**{**args, "catalog_raw": {}}) == result
+
+
+def test_container_reader_matches_native_evidence(tmp_path):
+    import hashlib
+    import shutil
+    import subprocess
+    php = shutil.which("php")
+    if php is None:
+        pytest.skip("PHP CLI required to execute the container reader")
+    project = tmp_path.resolve()
+    docroot = project / "docroot"
+    docroot.mkdir()
+    _root(docroot)
+    file = docroot / "plugins/demo.php"
+    file.write_bytes(b"fixed\n")
+    package = _package()
+    package["detection"]["fixed"] += [
+        {"kind": "sha256", "path": "plugins/demo.php", "expected_sha256": hashlib.sha256(file.read_bytes()).hexdigest()},
+        {"kind": "path_state", "path": "plugins/absent", "expected_state": "absent"},
+    ]
+    install = _install(project / "metadata")
+    install.runtime = "docker"
+    catalog = _catalog(package=package)
+    descriptor = SimpleNamespace(
+        has_capability=lambda key: key == "console", runtime_plugins_path=str(docroot / "plugins"),
+        console_path=str(docroot / "bin/console"),
+        docker_exec_prefix=lambda: ["docker", "exec", "--user", "33", "--workdir", str(project),
+                                    "fixture", php, str(docroot / "bin/console")],
+    )
+    run = subprocess.run
+    def exec_php(argv, **kwargs):
+        assert argv[:9] == ["docker", "exec", "-i", "--user", "33", "--workdir", str(project), "fixture", php]
+        return run(argv[8:], cwd=project, **kwargs)
+    args = dict(install=install, mautic_version="7.2.3", install_type="composer", catalog_raw=catalog, store=MemoryStore())
+    with patch("mcd_agent.patch_inventory.descriptor_for_root", return_value=descriptor), patch(
+        "mcd_agent.patch_inventory.subprocess.run", side_effect=exec_php
+    ) as reader:
+        result = observe(**args)
+        assert result["status"] == "ok", result.get("scan_error")
+        native = scan_patch(normalize_catalog(catalog)["patches"][0], root=docroot, db=None)
+        assert result["patches"] == [native] and native["state"] == "installed"
+        assert observe(**args) == result and reader.call_count == 1
+        file.unlink()
+        file.symlink_to(project / "outside")
+        (project / "outside").write_bytes(b"fixed\n")
+        request_refresh(args["store"], ["instance-a"], reason="patch_apply")
+        error = observe(**args)
+        assert error["status"] == "error" and error["patches"] == [native]
+        assert observe(**args) == error and reader.call_count == 2
+
+
+def test_ordinary_push_repopulates_receiver_from_durable_observation(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from io import BytesIO
+    from mcd_agent import state_push
+    from mcd_agent.config import load_config
+    from mcd_agent.models import MauticInstall
+
+    path = tmp_path / "mcd.toml"
+    path.write_text("")
+    cfg = load_config(str(path), allow_recover_from_mcc=False)
+    signing = {"result_signing_key_path": ""} if hasattr(cfg, "result_signing_key_path") else {}
+    cfg = replace(
+        cfg, state_db_path=str(tmp_path / "state.db"), patch_inventory_catalog=_catalog(),
+        mcc_push_enabled=True, mcc_url="http://127.0.0.1", mcc_token="fixture",
+        mcc_push_on_change=False, **signing,
+    )
+    root = _root(tmp_path)
+    (root / "plugins/demo.php").write_bytes(b"fixed")
+    inst = MauticInstall("instance-a", "fixture", str(root), str(root / "bin/console"), install_type="composer")
+    # Isolate host probes and control-plane actions from the state-push test.
+    for name in ("collect_inventory", "collect_signed_inventory", "external_component_capability_projection",
+                 "_plugin_inventory_observation", "_detect_sender_profile", "collect_message_queue_snapshot",
+                 "read_logical_issues_snapshot", "backup_state_for_push", "backup_profile_for_push",
+                 "backup_profile_sync_payload", "collect_maintenance_state", "collect_mautic_install_readiness",
+                 "read_scenario_runtime", "_runtime_overrides_for_state_push", "_read_pending_instance_change_events",
+                 "_observe_mautic_version_change", "mark_state_snapshot_push_result_mysql",
+                 "resolve_agent_identity", "drain_upgrade_evidence_outbox"):
+        if hasattr(state_push, name):
+            monkeypatch.setattr(state_push, name, lambda *a, **kw: {})
+    monkeypatch.setattr(state_push, "state_identity_payload", lambda cfg: {"agent_id": "test", "host_fingerprint": "test"})
+    monkeypatch.setattr(state_push, "collect_mautic_version", lambda *a, **kw: "7.2.3")
+    cls = state_push.MCCStatePusher
+    for name in ("_execute_pending_control_jobs", "_apt_state", "_cluster_db_state", "_state_backend_payload",
+                 "_cluster_assets_payload", "_store_state_snapshot"):
+        monkeypatch.setattr(cls, name, lambda *a, **kw: {})
+    monkeypatch.setattr(state_push.InstanceSizeCache, "collect", lambda *a, **kw: {})
+    received = {}
+    def receive(req, **kw):
+        assert req.full_url.endswith("/api/v1/agent/state") and req.get_method() == "POST"
+        envelope = json.loads(req.data)
+        fact = envelope["instances"][0]["patch_inventory"]
+        assert fact == envelope["patch_inventory_observations"][0]
+        received[fact["instance_uid"]] = fact
+        return BytesIO(b"{}")
+    monkeypatch.setattr(state_push.request, "urlopen", receive)
+    with patch("mcd_agent.patch_inventory.scan_patch", wraps=scan_patch) as scan:
+        for iteration in range(2):
+            # Simulate both a restarted agent and a receiver that lost its row.
+            store = daemon.TaskStore(cfg.state_db_path)
+            try:
+                pusher = cls(cfg, runtime_store=store)
+                now = 100000 * (1 + iteration)
+                payload = pusher.build_payload(installs=[inst], profile_name="fixture", now_ts=now, include_signals=False)
+                assert pusher.should_push(now, payload)[0]
+                assert pusher.send(payload)[0]
+                pusher.mark_pushed(now, payload)
+                assert received["instance-a"]["patches"][0]["state"] == "installed"
+                if iteration == 0:
+                    previous = received.pop("instance-a")
+                else:
+                    assert received["instance-a"] == previous
+                assert scan.call_count == 1
+            finally:
+                store.close()
+
+
+def test_cold_targeted_request_defers_other_first_observations(tmp_path):
+    root = _root(tmp_path)
+    catalog = {**_catalog(), "targeted_rescans": [_request()]}
+    catalog["patches"].append(_package(patch_id="PATCH-2"))
+    args = dict(install=_install(root), mautic_version="7.2.3", install_type="composer",
+                catalog_raw=catalog, store=MemoryStore())
+    with patch("mcd_agent.patch_inventory.scan_patch", wraps=scan_patch) as scan:
+        scoped = observe(**args)
+        assert [p["id"] for p in scoped["patches"]] == ["PATCH-1"]
+        assert scoped["status"] == "ok" and not scoped["complete"]
+        assert scoped["targeted_rescan_acks"][0]["status"] == "observed"
+        assert scan.call_count == 1
+        completed = observe(**args)
+        assert completed["complete"] and len(completed["patches"]) == 2
+        assert [call.args[0]["id"] for call in scan.call_args_list] == ["PATCH-1", "PATCH-2"]
+        assert observe(**args) == completed and scan.call_count == 2
+
+
+def test_read_only_and_unscoped_operations_do_not_dirty_host():
+    from mcd_agent.state_push import mark_patch_inventory_after_change
+    store = MemoryStore()
+    cfg = SimpleNamespace()
+    assert mark_patch_inventory_after_change(cfg, reason="plugins-list", runtime_store=store) == []
+    assert mark_patch_inventory_after_change(cfg, reason="mautic-upgrade-policy", runtime_store=store) == []
+    assert store.values == {}
+
+
+def test_catalog_retains_targeted_requests_across_runtime_config_reload(tmp_path):
+    from mcd_agent.config import load_config
+
+    config = tmp_path / "mcd.toml"
+    config.write_text('[profile]\nname = "custom"\n')
+    previous = {}
+    for requests in ([], [_request()], []):
+        cfg = load_config(str(config), allow_recover_from_mcc=False)
+        catalog = {**_catalog(), "targeted_rescans": requests}
+        current = {"patch_inventory_catalog": catalog}
+        daemon._persist_resolved_runtime_to_config(cfg, previous, current, {}, full_snapshot=True)
+        assert load_config(str(config), allow_recover_from_mcc=False).patch_inventory_catalog == catalog
+        previous = current

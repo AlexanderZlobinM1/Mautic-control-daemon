@@ -273,11 +273,11 @@ def _to_bool(value: object) -> bool:
     return bool(value)
 
 
-def _push_state_after_change(cfg, reason: str, *, runtime_store=None) -> None:
+def _push_state_after_change(cfg, reason: str, *, root="", roots=(), runtime_store=None) -> None:
     try:
         mark_patch_inventory_after_change(
             cfg,
-            reason=reason,
+            reason=reason, root=root, roots=roots,
             runtime_store=runtime_store,
         )
         ok, msg = push_state_now(cfg, include_signals=False, runtime_store=runtime_store)
@@ -1753,9 +1753,9 @@ def _run_mautic6_patch_menu(cfg, root: str | None) -> int:
                     res = revert_m6_plugin_update_metadata_patch(inst, cfg)
                 print(json.dumps(res, ensure_ascii=True, indent=2))
             if choice == "2":
-                _push_state_after_change(cfg, "mautic6-core-patch-apply")
+                _push_state_after_change(cfg, "mautic6-core-patch-apply", roots=tuple(inst.root for inst in installs))
             elif choice == "3":
-                _push_state_after_change(cfg, "mautic6-core-patch-revert")
+                _push_state_after_change(cfg, "mautic6-core-patch-revert", roots=tuple(inst.root for inst in installs))
             continue
         if choice in {"4", "5"}:
             policy = "required" if choice == "4" else "off"
@@ -4289,7 +4289,7 @@ def main() -> int:
             )
         if bool(args.json):
             print(json.dumps(result, ensure_ascii=True, indent=2))
-        _push_state_after_change(cfg, "mautic-image-install")
+        _push_state_after_change(cfg, "mautic-image-install", root=result.get("webroot"))
         return 0
 
     if args.cmd == "local-mail":
@@ -4389,7 +4389,7 @@ def main() -> int:
             )
         if bool(args.json):
             print(json.dumps(result, ensure_ascii=True, indent=2))
-        _push_state_after_change(cfg, "composer-move")
+        _push_state_after_change(cfg, "composer-move", root=result.get("target_root"))
         return 0
 
     if args.cmd == "reload-config":
@@ -5299,7 +5299,7 @@ def main() -> int:
                 instance_code=str(args.instance_code or "").strip() or None,
             )
             if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
-                _push_state_after_change(cfg, "instance-migration-target-finalize")
+                _push_state_after_change(cfg, "instance-migration-target-finalize", root=args.target_root)
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         if args.op == "target-issue-certificate":
@@ -5361,7 +5361,7 @@ def main() -> int:
             else:
                 print(json.dumps(payload, ensure_ascii=True, indent=2))
             if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
-                _push_state_after_change(cfg, "instance-migration-target-pull")
+                _push_state_after_change(cfg, "instance-migration-target-pull", root=args.target_root)
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         payload = collect_source_probe(cfg, selector=args.root)
         if args.json:
@@ -5579,9 +5579,9 @@ def main() -> int:
             for row in payload:
                 print(json.dumps(row, ensure_ascii=True))
         if args.op == "apply":
-            _push_state_after_change(cfg, "mautic6-core-patch-apply")
+            _push_state_after_change(cfg, "mautic6-core-patch-apply", roots=tuple(inst.root for inst in installs))
         if args.op == "revert":
-            _push_state_after_change(cfg, "mautic6-core-patch-revert")
+            _push_state_after_change(cfg, "mautic6-core-patch-revert", roots=tuple(inst.root for inst in installs))
         return rc
 
     if args.cmd == "mautic713-import-tag-patch":
@@ -5612,7 +5612,7 @@ def main() -> int:
             for row in payload:
                 print(json.dumps(row, ensure_ascii=True))
         if args.op in {"apply", "revert"}:
-            _push_state_after_change(cfg, f"mautic713-import-tag-patch-{args.op}")
+            _push_state_after_change(cfg, f"mautic713-import-tag-patch-{args.op}", roots=tuple(inst.root for inst in installs))
         return rc
 
     if args.cmd == "profile":
@@ -5920,7 +5920,7 @@ def main() -> int:
                 print(f"state={res.state_path}")
                 if res.backup_path:
                     print(f"path={res.backup_path}")
-            _push_state_after_change(cfg, "backup-restore")
+            _push_state_after_change(cfg, "backup-restore", roots=getattr(res, "affected_roots", ()))
             return 0 if res.ok else 1
         if args.op == "profile-show":
             masked = backup_profile_masked(cfg)
