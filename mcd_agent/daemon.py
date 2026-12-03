@@ -87,6 +87,7 @@ from mcd_agent.fs_permissions import effective_guard_identity, ensure_instance_p
 from mcd_agent.host_identity import resolve_agent_identity
 from mcd_agent.inventory import InstanceInventory, ensure_seeded
 from mcd_agent.instance_runtime import apply_instance_runtime
+from mcd_agent.mautic_db_indexes import ensure_mautic_db_index_to_install
 from mcd_agent.mautic6_core_patch import ensure_m6_plugin_update_metadata_patch, should_apply_m6_plugin_update_metadata_patch
 from mcd_agent.mautic713_import_tag_patch import reconcile_import_tag_patch
 from mcd_agent.grapesjs_ckeditor_patch import ensure_grapesjs_ckeditor_gpl_patch
@@ -8168,6 +8169,7 @@ _MAINTENANCE_CLEANUP_RING_KEY = "maintenance_cleanup_ring"
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_FACTOR = 5.0
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC = 30.0
 _MAINTENANCE_CLEANUP_IDLE_RETRY_SEC = 86400.0
+_MAINTENANCE_CLEANUP_PREREQUISITE_RETRY_SEC = 86400.0
 
 
 def _empty_leads_cleanup_state_key(root: str) -> str:
@@ -8578,15 +8580,62 @@ def _run_page_hits_cleanup_ring_item(
     db = MauticDB(inst.db)
     lock = None
     try:
+        managed_index = {"status": "noop", "reason": "already_present"}
         if not db.orphan_page_hits_cleanup_index_ready():
+            try:
+                managed_index = ensure_mautic_db_index_to_install(
+                    inst,
+                    index_name="idx_mcd_ph_lead_date",
+                )
+            except Exception as exc:
+                next_due = now + _MAINTENANCE_CLEANUP_PREREQUISITE_RETRY_SEC
+                _maintenance_cleanup_receipt_save(
+                    store,
+                    root,
+                    "page_hits_orphan_cleanup",
+                    {
+                        **base_receipt,
+                        "event": "failed",
+                        "reason": "managed_index_create_failed",
+                        "error_type": type(exc).__name__,
+                        "next_due": next_due,
+                    },
+                    finished_at=now,
+                )
+                return "failed"
+            index_status = str(managed_index.get("status") or "error")
+            if index_status not in {"applied", "noop"}:
+                next_due = now + _MAINTENANCE_CLEANUP_PREREQUISITE_RETRY_SEC
+                _maintenance_cleanup_receipt_save(
+                    store,
+                    root,
+                    "page_hits_orphan_cleanup",
+                    {
+                        **base_receipt,
+                        "event": "failed",
+                        "reason": str(managed_index.get("reason") or "managed_index_create_failed"),
+                        "managed_index": dict(managed_index),
+                        "next_due": next_due,
+                    },
+                    finished_at=now,
+                )
+                return "failed"
+        if not db.orphan_page_hits_cleanup_index_ready():
+            next_due = now + _MAINTENANCE_CLEANUP_PREREQUISITE_RETRY_SEC
             _maintenance_cleanup_receipt_save(
                 store,
                 root,
                 "page_hits_orphan_cleanup",
-                {**base_receipt, "event": "skipped", "reason": "required_index_missing"},
+                {
+                    **base_receipt,
+                    "event": "failed",
+                    "reason": "managed_index_verification_failed",
+                    "managed_index": dict(managed_index),
+                    "next_due": next_due,
+                },
                 finished_at=now,
             )
-            return "skipped"
+            return "failed"
         lock = db.try_acquire_orphan_page_hits_cleanup_lock()
         if lock is None:
             raise CleanupBusy("cleanup_db_lock_busy")
@@ -8616,6 +8665,7 @@ def _run_page_hits_cleanup_ring_item(
             "preview_count": preview_count,
             "last_deleted": last_deleted,
             "result": dict(result),
+            "managed_index": dict(managed_index),
             "next_due": next_due,
         }
         _maintenance_cleanup_receipt_save(store, root, "page_hits_orphan_cleanup", receipt, finished_at=now)

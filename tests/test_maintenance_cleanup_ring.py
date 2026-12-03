@@ -335,6 +335,92 @@ def test_page_hits_zero_delete_receipt_sets_daily_next_due():
     assert receipt["next_due"] == 87400.0
 
 
+def test_page_hits_missing_required_index_is_created_before_cleanup():
+    store = _Store()
+    item = ("/var/www/a", "page_hits_orphan_cleanup")
+    ring = deque([item])
+    inst = _inst(item[0])
+    config = _config(enable_page_hits_orphan_cleanup=True)
+    readiness = iter((False, True))
+    db = SimpleNamespace(
+        orphan_page_hits_cleanup_index_ready=lambda: next(readiness),
+        try_acquire_orphan_page_hits_cleanup_lock=lambda: object(),
+        preview_orphan_page_hits_batch=lambda **_kwargs: {"preview_count": 0},
+        delete_orphan_page_hit_notifications=lambda **_kwargs: {"deleted": 0},
+        release_orphan_page_hits_cleanup_lock=lambda _lock: None,
+    )
+
+    with patch.object(daemon, "MauticDB", return_value=db), patch.object(
+        daemon,
+        "ensure_mautic_db_index_to_install",
+        return_value={
+            "status": "applied",
+            "reason": "created",
+            "index": "idx_mcd_ph_lead_date",
+            "table": "page_hits",
+            "columns": ["lead_id", "date_hit", "id"],
+        },
+    ) as ensure_index:
+        outcome = daemon._run_page_hits_cleanup_ring_item(
+            config,
+            store,
+            inst,
+            ring,
+            now=1000.0,
+            now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
+            ring_position=0,
+        )
+
+    receipt = store.values[daemon._maintenance_cleanup_receipt_key(*item)]
+    assert outcome == "idle"
+    ensure_index.assert_called_once_with(inst, index_name="idx_mcd_ph_lead_date")
+    assert receipt["managed_index"]["status"] == "applied"
+    assert receipt["next_due"] == 87400.0
+
+
+def test_page_hits_index_creation_failure_is_visible_once_per_day():
+    store = _Store()
+    item = ("/var/www/a", "page_hits_orphan_cleanup")
+    ring = deque([item])
+    inst = _inst(item[0])
+    config = _config(enable_page_hits_orphan_cleanup=True)
+    db = SimpleNamespace(orphan_page_hits_cleanup_index_ready=lambda: False)
+
+    with patch.object(daemon, "MauticDB", return_value=db), patch.object(
+        daemon,
+        "ensure_mautic_db_index_to_install",
+        return_value={
+            "status": "error",
+            "reason": "managed_index_shape_mismatch",
+            "index": "idx_mcd_ph_lead_date",
+        },
+    ):
+        outcome = daemon._run_page_hits_cleanup_ring_item(
+            config,
+            store,
+            inst,
+            ring,
+            now=1000.0,
+            now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
+            ring_position=0,
+        )
+
+    receipt = store.values[daemon._maintenance_cleanup_receipt_key(*item)]
+    assert outcome == "failed"
+    assert receipt["reason"] == "managed_index_shape_mismatch"
+    assert receipt["next_due"] == 87400.0
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=1001.0,
+    )
+    assert selected is None
+    assert wait_sec == 30.0
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=1001.0,
+    )
+    assert selected is None
+    assert wait_sec == 30.0
+
+
 def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_batch():
     store = _Store()
     ring = deque([("/var/www/a", "empty_leads_cleanup")])

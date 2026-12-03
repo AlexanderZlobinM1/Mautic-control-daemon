@@ -174,6 +174,81 @@ def _fax_indexes_to_drop(existing: dict[str, tuple[str, ...]]) -> list[str]:
     return sorted(set(out))
 
 
+def ensure_mautic_db_index_to_install(
+    install: MauticInstall,
+    *,
+    index_name: str,
+    lock_wait_timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Ensure one exact MCD-managed index for an enabled runtime feature."""
+    db = install.db
+    if db is None:
+        return {"status": "error", "reason": "db_config_missing", "root": install.root}
+    selected = next((index for index in MANAGED_INDEXES if index.name == str(index_name)), None)
+    if selected is None:
+        return {"status": "error", "reason": "managed_index_unknown", "root": install.root}
+    prefix = str(db.table_prefix or "")
+    table_name = f"{prefix}{selected.table}"
+    with _connect(db) as conn:
+        existing = _existing_indexes(conn, db_name=db.name, table=table_name)
+        current = existing.get(selected.name)
+        if current == selected.columns:
+            return {
+                "status": "noop",
+                "reason": "already_present",
+                "index": selected.name,
+                "table": table_name,
+                "columns": list(selected.columns),
+                "root": install.root,
+            }
+        if current is not None:
+            return {
+                "status": "error",
+                "reason": "managed_index_shape_mismatch",
+                "index": selected.name,
+                "table": table_name,
+                "columns": list(selected.columns),
+                "actual_columns": list(current),
+                "root": install.root,
+            }
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SET SESSION lock_wait_timeout={max(1, int(lock_wait_timeout_sec))}")
+                cur.execute(f"SET SESSION innodb_lock_wait_timeout={max(1, int(lock_wait_timeout_sec))}")
+                cur.execute(_add_index_sql(prefix, selected))
+        except _PYMYSQL_OPERATIONAL_ERROR as exc:
+            code = int(exc.args[0]) if exc.args else 0
+            if code in {1205, 1213}:
+                return {
+                    "status": "deferred",
+                    "reason": "table_busy",
+                    "index": selected.name,
+                    "table": table_name,
+                    "columns": list(selected.columns),
+                    "root": install.root,
+                }
+            if _is_duplicate_key_error(exc):
+                refreshed = _existing_indexes(conn, db_name=db.name, table=table_name)
+                if refreshed.get(selected.name) == selected.columns:
+                    return {
+                        "status": "noop",
+                        "reason": "already_created",
+                        "index": selected.name,
+                        "table": table_name,
+                        "columns": list(selected.columns),
+                        "root": install.root,
+                    }
+            raise
+    return {
+        "status": "applied",
+        "reason": "created",
+        "index": selected.name,
+        "table": table_name,
+        "columns": list(selected.columns),
+        "root": install.root,
+    }
+
+
 def apply_mautic_db_indexes_to_install(
     install: MauticInstall,
     *,

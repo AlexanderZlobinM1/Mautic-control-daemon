@@ -66,6 +66,12 @@ durable `next_due = finished_at + 86400` только для точной пар
 durable due или изменение настроек без cleanup SQL и без log spin. Нагрузка, swap,
 занятые scheduler slots и длительные сегментные/кампанийные сессии не
 отменяют настроенную чистку. Запущенные рабочие задачи не прерываются.
+При первом admission включённого page-hits cleanup MCD проверяет exact managed
+index `idx_mcd_ph_lead_date (lead_id, date_hit, id)` и при отсутствии создаёт
+его online через `ALGORITHM=INPLACE, LOCK=NONE`, затем повторно проверяет shape
+до cleanup SQL. Ошибка создания или shape verification сохраняется typed
+receipt и откладывает только этот item на 24 часа: оператор видит одну ошибку
+в сутки, loop не возникает, остальные due-item продолжают круг.
 
 Очистка пустых контактов не удерживает root-фенсы сегментов или кампаний.
 Она держит только короткий per-database advisory lock на один SQL batch.

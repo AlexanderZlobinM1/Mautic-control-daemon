@@ -7,6 +7,7 @@ from mcd_agent.mautic_db_indexes import (
     MANAGED_INDEXES,
     _add_index_sql,
     apply_mautic_db_indexes_to_install,
+    ensure_mautic_db_index_to_install,
     _connect,
     _fax_indexes_to_drop,
     _index_already_present,
@@ -18,6 +19,65 @@ from mcd_agent.models import DBConfig, MauticInstall
 
 
 class MauticDbIndexesTests(unittest.TestCase):
+    @staticmethod
+    def _install() -> MauticInstall:
+        return MauticInstall(
+            instance_uid="demo",
+            name="demo",
+            root="/var/www/demo",
+            console_path="/var/www/demo/bin/console",
+            db=DBConfig(host="localhost", port=3306, name="demo", user="u", password="p", table_prefix="ss_"),
+        )
+
+    def test_feature_index_ensure_creates_exact_online_page_hits_index(self) -> None:
+        executed: list[str] = []
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, sql, *_args):
+                executed.append(str(sql))
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def cursor(self):
+                return Cursor()
+
+        with patch("mcd_agent.mautic_db_indexes._connect", return_value=Conn()), patch(
+            "mcd_agent.mautic_db_indexes._existing_indexes", return_value={}
+        ):
+            result = ensure_mautic_db_index_to_install(
+                self._install(), index_name="idx_mcd_ph_lead_date"
+            )
+
+        self.assertEqual(result["status"], "applied")
+        self.assertIn(
+            "ALTER TABLE `ss_page_hits` ADD INDEX `idx_mcd_ph_lead_date` "
+            "(`lead_id`, `date_hit`, `id`), ALGORITHM=INPLACE, LOCK=NONE",
+            executed,
+        )
+
+    def test_feature_index_ensure_rejects_wrong_existing_managed_shape(self) -> None:
+        with patch("mcd_agent.mautic_db_indexes._connect") as connect, patch(
+            "mcd_agent.mautic_db_indexes._existing_indexes",
+            return_value={"idx_mcd_ph_lead_date": ("lead_id", "date_hit")},
+        ):
+            connect.return_value.__enter__.return_value = connect.return_value
+            result = ensure_mautic_db_index_to_install(
+                self._install(), index_name="idx_mcd_ph_lead_date"
+            )
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["reason"], "managed_index_shape_mismatch")
     def test_index_connection_allows_long_online_ddl(self) -> None:
         db = DBConfig(host="localhost", port=3306, name="demo", user="u", password="p", table_prefix="ss_")
 

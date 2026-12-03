@@ -909,22 +909,33 @@ class MauticDB:
         except (TypeError, ValueError):
             return 0
 
-    def _table_has_index(self, table: str, index_name: str) -> bool:
+    def _table_index_columns(self, table: str, index_name: str) -> tuple[str, ...]:
         query = f"SHOW INDEX FROM `{table}` WHERE Key_name=%s"
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(query, (str(index_name),))
-                row: Any = cur.fetchone()
-        return isinstance(row, dict) and bool(row)
+                rows: Any = cur.fetchall()
+        ordered: list[tuple[int, str]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                sequence = int(row.get("Seq_in_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            column = str(row.get("Column_name") or "").strip()
+            if sequence > 0 and column:
+                ordered.append((sequence, column))
+        return tuple(column for _sequence, column in sorted(ordered))
 
     def _page_hits_index_hint(self, table: str) -> str:
-        if self._table_has_index(table, "idx_mcd_ph_lead_date"):
+        if self._table_index_columns(table, "idx_mcd_ph_lead_date") == ("lead_id", "date_hit", "id"):
             return "FORCE INDEX (`idx_mcd_ph_lead_date`)"
         return ""
 
     def orphan_page_hits_cleanup_index_ready(self) -> bool:
         table = self._safe_table(f"{self.cfg.table_prefix}page_hits")
-        return self._table_has_index(table, "idx_mcd_ph_lead_date")
+        return self._table_index_columns(table, "idx_mcd_ph_lead_date") == ("lead_id", "date_hit", "id")
 
     def _existing_table_columns(self, table: str) -> set[str] | None:
         try:
