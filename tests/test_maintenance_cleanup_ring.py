@@ -279,6 +279,62 @@ def test_deferred_empty_item_counts_as_no_work_for_mixed_ring_backoff():
     ) is True
 
 
+def test_page_hits_zero_delete_has_independent_daily_due_and_is_not_selected():
+    store = _Store()
+    item = ("/var/www/a", "page_hits_orphan_cleanup")
+    ring = deque([item])
+    daemon._maintenance_cleanup_receipt_save(
+        store,
+        item[0],
+        item[1],
+        {"event": "idle", "deleted": 0, "notification_deleted": 0, "next_due": 87400.0},
+        finished_at=1000.0,
+    )
+
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=1001.0,
+    )
+    assert selected is None
+    assert wait_sec == 30.0
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=87400.0,
+    )
+    assert selected == item
+    assert wait_sec == 0.0
+
+
+def test_page_hits_zero_delete_receipt_sets_daily_next_due():
+    store = _Store()
+    item = ("/var/www/a", "page_hits_orphan_cleanup")
+    ring = deque([item])
+    inst = _inst(item[0])
+    config = _config(enable_page_hits_orphan_cleanup=True)
+    db = SimpleNamespace(
+        orphan_page_hits_cleanup_index_ready=lambda: True,
+        try_acquire_orphan_page_hits_cleanup_lock=lambda: object(),
+        preview_orphan_page_hits_batch=lambda **_kwargs: {"preview_count": 0},
+        delete_orphan_page_hit_notifications=lambda **_kwargs: {"deleted": 0},
+        release_orphan_page_hits_cleanup_lock=lambda _lock: None,
+    )
+
+    with patch.object(daemon, "MauticDB", return_value=db):
+        outcome = daemon._run_page_hits_cleanup_ring_item(
+            config,
+            store,
+            inst,
+            ring,
+            now=1000.0,
+            now_utc=daemon.datetime(2026, 11, 27, tzinfo=daemon.timezone.utc),
+            ring_position=0,
+        )
+
+    receipt = store.values[daemon._maintenance_cleanup_receipt_key(*item)]
+    assert outcome == "idle"
+    assert receipt["deleted"] == 0
+    assert receipt["notification_deleted"] == 0
+    assert receipt["next_due"] == 87400.0
+
+
 def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_batch():
     store = _Store()
     ring = deque([("/var/www/a", "empty_leads_cleanup")])

@@ -8167,7 +8167,7 @@ _MAINTENANCE_CLEANUP_RING_SCHEMA = "mcd-maintenance-cleanup-ring-v1"
 _MAINTENANCE_CLEANUP_RING_KEY = "maintenance_cleanup_ring"
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_FACTOR = 5.0
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC = 30.0
-_EMPTY_LEADS_CLEANUP_IDLE_RETRY_SEC = 86400.0
+_MAINTENANCE_CLEANUP_IDLE_RETRY_SEC = 86400.0
 
 
 def _empty_leads_cleanup_state_key(root: str) -> str:
@@ -8279,15 +8279,20 @@ def _maintenance_cleanup_item_next_due(
     item: tuple[str, str],
 ) -> float:
     root, service = str(item[0]), str(item[1])
-    if service != "empty_leads_cleanup":
+    if service == "empty_leads_cleanup":
+        state = dict(empty_state_cache.get(root) or {})
+        if not state:
+            state = _empty_leads_cleanup_state_load(store, root)
+            if state:
+                empty_state_cache[root] = state
+        raw_due = state.get("next_retry_at")
+    elif service == "page_hits_orphan_cleanup":
+        receipt = _maintenance_cleanup_receipt_load(store, root, service)
+        raw_due = receipt.get("next_due")
+    else:
         return 0.0
-    state = dict(empty_state_cache.get(root) or {})
-    if not state:
-        state = _empty_leads_cleanup_state_load(store, root)
-        if state:
-            empty_state_cache[root] = state
     try:
-        return max(0.0, float(state.get("next_retry_at") or 0.0))
+        return max(0.0, float(raw_due or 0.0))
     except (TypeError, ValueError):
         return 0.0
 
@@ -8602,6 +8607,7 @@ def _run_page_hits_cleanup_ring_item(
             batch_size=batch_size,
         )
         message_deleted = int(message_result.get("deleted", 0) or 0)
+        next_due = now if total_deleted or message_deleted else now + _MAINTENANCE_CLEANUP_IDLE_RETRY_SEC
         receipt = {
             **base_receipt,
             "event": "delete" if total_deleted or message_deleted else "idle",
@@ -8610,7 +8616,7 @@ def _run_page_hits_cleanup_ring_item(
             "preview_count": preview_count,
             "last_deleted": last_deleted,
             "result": dict(result),
-            "next_due": now,
+            "next_due": next_due,
         }
         _maintenance_cleanup_receipt_save(store, root, "page_hits_orphan_cleanup", receipt, finished_at=now)
         logging.info(
@@ -8764,7 +8770,7 @@ def _run_empty_leads_cleanup_ring_item(
             cutoff_utc=query_cutoff_utc,
         )
         deleted = int(result.get("total_deleted", 0) or 0)
-        next_due = now if deleted > 0 else now + _EMPTY_LEADS_CLEANUP_IDLE_RETRY_SEC
+        next_due = now if deleted > 0 else now + _MAINTENANCE_CLEANUP_IDLE_RETRY_SEC
         receipt = {
             **base_receipt,
             "event": "delete" if deleted > 0 else "idle",

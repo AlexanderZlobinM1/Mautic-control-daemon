@@ -1,3 +1,6 @@
+## 1.6.183 - 2026-12-03
+- Give each empty maintenance-cleanup item its own durable 24-hour due: `empty_leads_cleanup` and `page_hits_orphan_cleanup` independently leave the FIFO ring after a zero-delete result while other due tasks and instances continue immediately; an all-empty ring waits without cleanup SQL or log spin.
+
 ## 1.6.182 - 2026-12-03
 - Give an empty-leads item that deletes zero rows a durable 24-hour `next_due`, rotate the FIFO cursor immediately to another due instance, and bound all-no-work ring wakeups so an empty item cannot busy-spin or flood logs.
 
