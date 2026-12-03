@@ -215,6 +215,70 @@ def test_single_idle_item_uses_bounded_backoff_without_leaving_fifo():
     assert daemon._maintenance_cleanup_idle_backoff_sec(_config(dispatch_interval_sec=60.0)) == 30.0
 
 
+def test_empty_idle_next_due_is_durable_and_cursor_advances_until_due():
+    store = _Store()
+    first = ("/var/www/a", "empty_leads_cleanup")
+    second = ("/var/www/b", "empty_leads_cleanup")
+    ring = deque([first, second])
+    cache = {}
+    daemon._empty_leads_cleanup_state_save(
+        store,
+        cache,
+        first[0],
+        status="idle",
+        now_ts=1000.0,
+        next_retry_at=87400.0,
+        receipt={"event": "idle", "deleted": 0, "next_due": 87400.0},
+    )
+
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, cache, now=1001.0,
+    )
+    assert selected == second
+    assert wait_sec == 0.0
+    assert ring[0] == second
+
+    ring = deque([first])
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=1001.0,
+    )
+    assert selected is None
+    assert wait_sec == 30.0
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, {}, now=87400.0,
+    )
+    assert selected == first
+    assert wait_sec == 0.0
+
+
+def test_deferred_empty_item_counts_as_no_work_for_mixed_ring_backoff():
+    store = _Store()
+    deferred = ("/var/www/a", "empty_leads_cleanup")
+    due_peer = ("/var/www/b", "page_hits_orphan_cleanup")
+    ring = deque([deferred, due_peer])
+    cache = {}
+    idle_items = set()
+    daemon._empty_leads_cleanup_state_save(
+        store,
+        cache,
+        deferred[0],
+        status="idle",
+        now_ts=1000.0,
+        next_retry_at=87400.0,
+        receipt={"event": "idle", "deleted": 0, "next_due": 87400.0},
+    )
+
+    selected, wait_sec = daemon._maintenance_cleanup_next_due_item(
+        ring, store, cache, idle_items, now=1001.0,
+    )
+    assert selected == due_peer
+    assert wait_sec == 0.0
+    assert idle_items == {deferred}
+    assert daemon._maintenance_cleanup_idle_round_complete(
+        ring, idle_items, due_peer, "idle",
+    ) is True
+
+
 def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_batch():
     store = _Store()
     ring = deque([("/var/www/a", "empty_leads_cleanup")])
@@ -310,7 +374,7 @@ def test_nightly_window_admission_supports_overnight_boundaries_and_continuous_r
     assert list(ring) == [(inst.root, "page_hits_orphan_cleanup")]
 
 
-def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
+def test_empty_cleanup_zero_delete_is_idle_with_daily_next_due():
     store = _Store()
     ring = deque([("/var/www/a", "empty_leads_cleanup")])
     maps = _maps()
@@ -335,9 +399,12 @@ def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
     receipt = store.values[daemon._maintenance_cleanup_receipt_key("/var/www/a", "empty_leads_cleanup")]
     assert receipt["event"] == "idle"
     assert receipt["deleted"] == 0
-    assert receipt["next_due"] == 1000.0
+    assert receipt["next_due"] == 87400.0
     assert outcome == "idle"
     assert list(ring) == [("/var/www/a", "empty_leads_cleanup")]
+    state = maps["empty_leads_cleanup_state_cache"]["/var/www/a"]
+    assert state["status"] == "idle"
+    assert state["next_retry_at"] == 87400.0
 
 
 def test_zero_age_cleanup_passes_no_cutoff_but_receipts_current_cutoff():

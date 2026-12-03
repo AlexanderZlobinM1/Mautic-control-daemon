@@ -8167,6 +8167,7 @@ _MAINTENANCE_CLEANUP_RING_SCHEMA = "mcd-maintenance-cleanup-ring-v1"
 _MAINTENANCE_CLEANUP_RING_KEY = "maintenance_cleanup_ring"
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_FACTOR = 5.0
 _MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC = 30.0
+_EMPTY_LEADS_CLEANUP_IDLE_RETRY_SEC = 86400.0
 
 
 def _empty_leads_cleanup_state_key(root: str) -> str:
@@ -8270,6 +8271,52 @@ def _maintenance_cleanup_idle_round_complete(
         idle_items.clear()
         return True
     return False
+
+
+def _maintenance_cleanup_item_next_due(
+    store: object,
+    empty_state_cache: dict[str, dict[str, Any]],
+    item: tuple[str, str],
+) -> float:
+    root, service = str(item[0]), str(item[1])
+    if service != "empty_leads_cleanup":
+        return 0.0
+    state = dict(empty_state_cache.get(root) or {})
+    if not state:
+        state = _empty_leads_cleanup_state_load(store, root)
+        if state:
+            empty_state_cache[root] = state
+    try:
+        return max(0.0, float(state.get("next_retry_at") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _maintenance_cleanup_next_due_item(
+    ring: deque[tuple[str, str]],
+    store: object,
+    empty_state_cache: dict[str, dict[str, Any]],
+    idle_items: set[tuple[str, str]] | None = None,
+    *,
+    now: float,
+) -> tuple[tuple[str, str] | None, float]:
+    """Advance the durable cursor past deferred items without dropping them."""
+    earliest_due: float | None = None
+    for _ in range(len(ring)):
+        item = ring[0]
+        due_at = _maintenance_cleanup_item_next_due(store, empty_state_cache, item)
+        if due_at <= float(now):
+            return item, 0.0
+        if idle_items is not None:
+            idle_items.add((str(item[0]), str(item[1])))
+        earliest_due = due_at if earliest_due is None else min(earliest_due, due_at)
+        ring.rotate(-1)
+    if earliest_due is None:
+        return None, 1.0
+    return None, min(
+        _MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC,
+        max(1.0, earliest_due - float(now)),
+    )
 
 
 def _maintenance_cleanup_ring_load(store: object) -> deque[tuple[str, str]]:
@@ -8717,7 +8764,7 @@ def _run_empty_leads_cleanup_ring_item(
             cutoff_utc=query_cutoff_utc,
         )
         deleted = int(result.get("total_deleted", 0) or 0)
-        next_due = now
+        next_due = now if deleted > 0 else now + _EMPTY_LEADS_CLEANUP_IDLE_RETRY_SEC
         receipt = {
             **base_receipt,
             "event": "delete" if deleted > 0 else "idle",
@@ -8731,7 +8778,7 @@ def _run_empty_leads_cleanup_ring_item(
             root,
             status="pending" if deleted > 0 else "idle",
             now_ts=now,
-            next_retry_at=now,
+            next_retry_at=next_due,
             pending_since=pending_since if deleted > 0 else None,
             attempts=attempts,
             receipt=receipt,
@@ -24553,6 +24600,7 @@ def run_loop(
                     )
                     maintenance_cleanup_installs_by_root.clear()
                     maintenance_cleanup_installs_by_root.update(admitted_maintenance_installs)
+                    deferred_wait = 1.0
                     if not maintenance_cleanup_ring:
                         queued_item = None
                     elif _maintenance_cleanup_ring_paused(
@@ -24561,9 +24609,20 @@ def run_loop(
                     ):
                         queued_item = None
                     else:
-                        queued_item = maintenance_cleanup_ring[0]
+                        queued_item, deferred_wait = _maintenance_cleanup_next_due_item(
+                            maintenance_cleanup_ring,
+                            store,
+                            empty_leads_cleanup_state_cache,
+                            idle_round_items,
+                            now=time.time(),
+                        )
                     if queued_item is None:
                         idle_round_items.clear()
+                        if maintenance_cleanup_ring and not _maintenance_cleanup_ring_paused(
+                            scheduler_dispatch_pause_active,
+                            backup_dispatch_pause_active,
+                        ):
+                            next_wakeup_timeout = deferred_wait
                         break
                     queued_root, queued_service = queued_item
                     queued_inst = maintenance_cleanup_installs_by_root.get(queued_root)
