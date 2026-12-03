@@ -20,7 +20,7 @@ from mcd_agent.daemon import (
     TaskStore,
     _CAMPAIGN_EMAIL_COUNTER_RECONCILE_AT,
     _CAMPAIGN_EMAIL_COUNTER_RECONCILE_DEFER_LOG_AT,
-    _CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC,
+    _CAMPAIGN_NATIVE_FALLBACK_STALL_SEC,
     _CAMPAIGN_REBUILD_FINISHED_AT,
     _CAMPAIGN_TRIGGER_FUTURE_WAKE,
     _CAMPAIGN_TRIGGER_FUTURE_WAKE_LOGGED,
@@ -1231,7 +1231,7 @@ class CampaignRingDispatchTests(unittest.TestCase):
         _campaign_dispatch_end(root, "campaign_trigger")
 
     def test_native_fallback_is_bounded_and_restarts_interval_after_completion(self) -> None:
-        self.assertEqual(_CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC, 30 * 60)
+        self.assertEqual(_CAMPAIGN_NATIVE_FALLBACK_STALL_SEC, 30 * 60)
         self.assertEqual(
             _campaign_native_fallback_last_run_after_completion(
                 previous_run_ts=100.0,

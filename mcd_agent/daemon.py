@@ -269,7 +269,7 @@ _CAMPAIGN_TRIGGER_PROGRESS_WATCHDOG_INTERVAL_SEC = 60
 _CAMPAIGN_TRIGGER_PROGRESS_WATCHDOG_STABLE_CHECKS = 2
 _CAMPAIGN_TRIGGER_STUCK_COOLDOWN_SEC = 900
 _CAMPAIGN_TRIGGER_FUTURE_WAKE_EARLY_SEC = 1.0
-_CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC = 30 * 60
+_CAMPAIGN_NATIVE_FALLBACK_STALL_SEC = 30 * 60
 _CAMPAIGN_EMAIL_COUNTER_RECONCILE_MIN_INTERVAL_SEC = 6 * 3600
 _LOCAL_RUNTIME_PUSH_PENDING_KEY = "local_runtime_push_pending"
 _LOCAL_RUNTIME_ACCEPTED_KEY = "local_runtime_accepted"
@@ -15349,6 +15349,20 @@ def list_external_runtime_task_summaries(
         if not cmdline_args:
             continue
         first_base = os.path.basename(str(cmdline_args[0] or "").strip())
+        if first_base == "flock":
+            owner = _pid_mcd_ownership(pid)
+            root = str(owner.get("MCD_TASK_ROOT") or "")
+            if (root in roots_map.values() and _fallback_group_matches(pid, root, owner, cmdline_args)
+                    and _pid_process_identity(pid).get("parent_process_id") != os.getpid()):
+                logical_key = (root, "campaign_native_fallback", 0)
+                if logical_key not in tracked_keys:
+                    rows_by_logical_key[logical_key] = {
+                        "root": root, "task_type": logical_key[1], "entity_id": 0,
+                        "elapsed_sec": elapsed_sec, "started_at": now_ts - elapsed_sec,
+                        "command_str": _CMD_SEP.join(cmdline_args), "external": False,
+                        "mcd_ownership": owner, **_pid_process_identity(pid),
+                    }
+            continue
         if first_base in _EXTERNAL_PROCESS_WRAPPERS:
             continue
 
@@ -15386,6 +15400,12 @@ def list_external_runtime_task_summaries(
         if (root, task_type, entity_id) in tracked_keys:
             continue
         logical_key = (root, task_type, entity_id)
+        if task_type in {"campaign_rebuild", "campaign_trigger"} and entity_id is None:
+            pgid = int(_pid_process_identity(pid).get("process_group_id") or 0)
+            if pgid > 1 and _fallback_group_matches(
+                pgid, root, _pid_mcd_ownership(pgid), _pid_cmdline_args(pgid)
+            ):
+                continue
         candidate = {
             "root": root,
             "task_type": task_type,
@@ -15775,6 +15795,10 @@ def _terminate_external_task_group(
     def target_alive() -> bool:
         if not whole_group:
             return _is_pid_alive(int(task.pid))
+        if expected_pgid == task.pid:
+            current_start = _pid_start_time(expected_pgid)
+            if current_start is not None and current_start != evidence["expected_pid_start_time"]:
+                return False
         try:
             os.killpg(expected_pgid, 0)
             return True
@@ -15791,6 +15815,7 @@ def _terminate_external_task_group(
 
     try:
         signal_target(signal.SIGTERM)
+        evidence["signals_sent"] = ["SIGTERM"]
     except ProcessLookupError:
         evidence["termination"] = "already_exited"
         evidence["process_group_alive_after"] = False
@@ -15809,6 +15834,7 @@ def _terminate_external_task_group(
     if target_alive():
         try:
             signal_target(signal.SIGKILL)
+            evidence["signals_sent"].append("SIGKILL")
         except ProcessLookupError:
             pass
         except OSError as exc:
@@ -15870,7 +15896,10 @@ def _task_ownership_env(
     }
 
 
-def _campaign_dispatch_begin(root: str, task_type: str) -> bool:
+def _campaign_dispatch_begin(root: str, task_type: str, running: Mapping | None = None) -> bool:
+    if running and (task_type == "campaign_native_fallback" or task_type in _CAMPAIGN_EXACT_TASK_TYPES):
+        if _task_key(root, "campaign_native_fallback", 0) in running:
+            return False
     if task_type not in _CAMPAIGN_EXACT_TASK_TYPES:
         return True
     with _CAMPAIGN_FALLBACK_COORDINATOR_LOCK:
@@ -16010,6 +16039,10 @@ def _segment_static_closure_conflict(
     return False
 
 
+def _execution_lock_path(key: str) -> Path:
+    return Path("/run/lock/mcd-tasks") / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock")
+
+
 def _task_locked_args(
     task_key: str,
     args: list[str],
@@ -16028,13 +16061,12 @@ def _task_locked_args(
         logging.warning("task execution lock unavailable: %s", exc)
         return list(args)
     effective_task_key = str(execution_lock_key or task_key)
-    digest = hashlib.sha256(effective_task_key.encode("utf-8")).hexdigest()
     locked_args = [
         str(flock_bin),
         "--nonblock",
         "--conflict-exit-code",
         str(_TASK_LOCK_BUSY_RC),
-        str(lock_dir / f"{digest}.lock"),
+        str(_execution_lock_path(effective_task_key)),
         *args,
     ]
     if not str(root or "").strip():
@@ -16045,14 +16077,13 @@ def _task_locked_args(
             str(flock_bin), "--shared", "--nonblock", "--conflict-exit-code", str(_TASK_LOCK_BUSY_RC),
             str(root_lock), *locked_args,
         ]
-    root_digest = hashlib.sha256(f"{root}|campaign-root".encode("utf-8")).hexdigest()
     campaign_locked_args = [
         str(flock_bin),
         "--shared" if task_type in _CAMPAIGN_EXACT_TASK_TYPES else "--exclusive",
         "--nonblock",
         "--conflict-exit-code",
         str(_TASK_LOCK_BUSY_RC),
-        str(lock_dir / f"{root_digest}.lock"),
+        str(_execution_lock_path(f"{root}|campaign-root")),
         *locked_args,
     ]
     return campaign_locked_args
@@ -16146,7 +16177,7 @@ class _PriorityTaskExecutor:
         interval = max(1, int(interval_sec or 1))
         lane = str(capacity_lane or task_type).strip() or task_type
         lifecycle_label = str(log_label or "priority").strip() or "priority"
-        if not _campaign_dispatch_begin(root, task_type):
+        if not _campaign_dispatch_begin(root, task_type, running):
             return False
         admitted = False
         try:
@@ -16248,6 +16279,7 @@ class _PriorityTaskExecutor:
             completed = False
             rc: int | None = None
             proc: subprocess.Popen[bytes] | None = None
+            fallback_task = None
             try:
                 timeout = max(
                     0,
@@ -16271,6 +16303,18 @@ class _PriorityTaskExecutor:
                             timeout_sec=timeout,
                         ),
                     )
+                if task_type == "campaign_native_fallback" and running is not None and store is not None:
+                    fallback_task = RunningTask(
+                        row_id=0, root=root, task_key=key, task_type=task_type, entity_id=entity_id,
+                        command_str=_CMD_SEP.join(locked_args), timeout_sec=timeout, attempts=1,
+                        started_at=now, pid=proc.pid,
+                    )
+                    with _SCHEDULER_RUNTIME_LOCK:
+                        try:
+                            fallback_task.row_id = store.add_running(fallback_task)
+                        except Exception:
+                            logging.exception("[%s] failed to persist running campaign fallback pid=%s", root, proc.pid)
+                        running[key] = fallback_task
                 if on_start is not None:
                     on_start(int(proc.pid))
                 rc = int(proc.wait(timeout=timeout if timeout > 0 else None) or 0)
@@ -16307,6 +16351,17 @@ class _PriorityTaskExecutor:
                         exc,
                     )
             finally:
+                if fallback_task is not None and rc is not None and rc >= 0:
+                    with _SCHEDULER_RUNTIME_LOCK:
+                        busy = rc == _TASK_LOCK_BUSY_RC
+                        if fallback_task.row_id:
+                            try:
+                                store.finish(fallback_task.row_id, state="done" if rc == 0 or busy else "failed",
+                                             rc=rc, note="task_lock_busy" if busy else None)
+                            except Exception:
+                                logging.exception("[%s] failed to persist campaign fallback exit rc=%s", root, rc)
+                        if running.get(key) is fallback_task:
+                            running.pop(key)
                 if completed and on_success is not None:
                     try:
                         on_success()
@@ -16401,6 +16456,139 @@ def _campaign_native_fallback_last_run_after_completion(
     if rc == _TASK_LOCK_BUSY_RC:
         return float(previous_run_ts or 0.0)
     return max(float(previous_run_ts or 0.0), float(completed_at or 0.0))
+
+
+def _fallback_group_matches(pid: int, root: str, owner: Mapping, argv: list[str]) -> bool:
+    """Only the agent-owned session leader can represent the locked operation."""
+    kind = "campaign_native_fallback"
+    if pid <= 1 or owner.get("MCD_TASK_ROOT") != root or owner.get("MCD_TASK_TYPE") != kind:
+        return False
+    key = _task_key(root, kind, 0)
+    if owner.get("MCD_TASK_KEY") != key:
+        return False
+    outer = str(_execution_lock_path(f"{root}|campaign-root"))
+    inner = str(_execution_lock_path(key))
+    flock = "/usr/bin/flock"
+    flags = ["--nonblock", "--conflict-exit-code", str(_TASK_LOCK_BUSY_RC)]
+    prefix = [flock, "--exclusive", *flags, outer, flock, *flags, inner, "/bin/sh", "-c"]
+    try:
+        return (argv[:-1] == prefix and os.getsid(pid) == os.getpgid(pid) == pid
+                and Path(f"/proc/{pid}").stat().st_uid == os.geteuid()
+                and os.path.samefile(f"/proc/{pid}/exe", flock))
+    except OSError:
+        return False
+
+
+def _fallback_tree_progress(leader: int) -> tuple | None:
+    """A stage/child transition, CPU or IO movement renews the lease."""
+    pending = [leader]
+    samples = {}
+    try:
+        while pending:
+            pid = pending.pop()
+            if pid in samples:
+                continue
+            proc = Path(f"/proc/{pid}")
+            if os.getpgid(pid) != leader or len(samples) >= 128:
+                return None
+            evidence = _import_process_liveness_signal(pid)
+            if "cpu_progress" not in evidence or not evidence.get("io_progress"):
+                return None
+            identity = _pid_process_identity(pid)
+            samples[pid] = (identity.get("pid_start_time"), evidence["cpu_progress"],
+                            evidence["io_progress"], identity.get("process_state") == "D")
+            for thread in (proc / "task").iterdir():
+                pending.extend(int(value) for value in (thread / "children").read_text().split())
+    except (OSError, ValueError):
+        return None
+    return tuple(sorted(samples.items()))
+
+
+def _fallback_holds_lock(pid: int, root: str) -> bool:
+    """Prove the session leader still holds the exclusive root flock."""
+    proc = Path(f"/proc/{pid}")
+    lock_path = str(_execution_lock_path(f"{root}|campaign-root"))
+    try:
+        for fd in (proc / "fd").iterdir():
+            if os.readlink(fd) == lock_path:
+                info = (proc / "fdinfo" / fd.name).read_text()
+                return any(line.startswith("lock:") and "FLOCK" in line and "WRITE" in line
+                           for line in info.splitlines())
+    except OSError:
+        pass
+    return False
+
+
+def _fallback_recovery_key(task: RunningTask) -> str:
+    return f"campaign_fallback_recovery:{task.row_id}:{task.pid}"
+
+
+def _fallback_local_waiter(task: RunningTask) -> bool:
+    executor = _ACTIVE_PRIORITY_EXECUTOR
+    return executor is not None and executor.is_active(task.root, task.task_type, task.entity_id)
+
+
+def _fallback_monitor(config: AgentConfig, store: TaskStore, task: RunningTask,
+                      watchdog: dict[str, dict[str, object]], db_cfg: object | None, now: float) -> None:
+    """Observe for a full idle window, including after daemon restart."""
+    state = watchdog.setdefault(task.task_key, {"row_id": task.row_id})
+    if now < state.get("next_check", 0):
+        return
+    state["next_check"] = now + 30
+    pid = task.pid
+    owner = _pid_mcd_ownership(pid)
+    args = _pid_cmdline_args(pid)
+    if not _fallback_group_matches(pid, task.root, owner, args):
+        watchdog.pop(task.task_key, None)
+        return
+    identity = _external_task_identity_evidence(task)
+    sample = _fallback_tree_progress(pid)
+    counters = tuple((child, values[:-1]) for child, values in sample) if sample is not None else None
+    signature = (pid, identity.get("pid_start_time"), counters)
+    if (sample is None or not identity["task_identity_match"]
+            or state.get("signature") != signature):
+        state.update(signature=signature, last_progress=now)
+        state.pop("db_sample", None)
+        return
+    if now - state["last_progress"] < _CAMPAIGN_NATIVE_FALLBACK_STALL_SEC or db_cfg is None:
+        return
+    orphaned = identity.get("parent_process_id") == 1
+    blocked = any(counters[-1] for _, counters in sample)
+    if not (orphaned or blocked) or not _fallback_holds_lock(pid, task.root):
+        state.pop("db_sample", None)
+        return
+    try:
+        db = MauticDB(db_cfg)
+        active = db.fetch_count("SELECT COUNT(*) FROM information_schema.PROCESSLIST "
+                                "WHERE DB=DATABASE() AND ID<>CONNECTION_ID() AND COMMAND<>'Sleep'")
+        metrics = _campaign_native_fallback_metrics(db)
+    except Exception:
+        state.pop("db_sample", None)
+        return
+    if active or metrics.get("error"):
+        state.update(last_progress=now)
+        state.pop("db_sample", None)
+        return
+    if state.get("db_sample") != metrics:
+        state.update(db_sample=metrics, db_since=now)
+        state["next_check"] = now + _CAMPAIGN_NATIVE_FALLBACK_STALL_SEC
+        return
+    if now - state["db_since"] < _CAMPAIGN_NATIVE_FALLBACK_STALL_SEC:
+        return
+    if (_fallback_tree_progress(pid) != sample
+            or not _fallback_holds_lock(pid, task.root)
+            or not _fallback_group_matches(pid, task.root, _pid_mcd_ownership(pid), _pid_cmdline_args(pid))):
+        state.pop("db_sample", None)
+        return
+    termination = _terminate_external_task_group(task, grace_sec=config.segment_kill_grace_sec)
+    if termination["termination"] in {"terminated", "already_exited", "termination_pending"}:
+        state["termination_evidence"] = {
+            **termination, "orphaned": orphaned, "blocked_io": blocked,
+            "idle_sec": now - state["last_progress"], "db_stable_sec": now - state["db_since"],
+        }
+        store.put_runtime_sync(_fallback_recovery_key(task), state["termination_evidence"])
+        logging.warning("[%s] campaign fallback pid=%s stalled; group termination=%s",
+                        task.root, task.pid, termination["termination"])
 
 
 def _campaign_native_fallback_args(config: AgentConfig, root: str) -> list[str]:
@@ -18497,7 +18685,7 @@ def _submit_if_slot(
                 return False
         except OSError:
             return False
-        if not _campaign_dispatch_begin(root, task_type):
+        if not _campaign_dispatch_begin(root, task_type, running):
             return False
         try:
             return _submit_if_slot_uncoordinated(
@@ -18755,7 +18943,7 @@ def _respawn_task(
     # cycle and truncate the configured retry budget.
     if retry_max > 0 and task.attempts >= retry_max:
         return False
-    if not _campaign_dispatch_begin(task.root, task.task_type):
+    if not _campaign_dispatch_begin(task.root, task.task_type, running):
         return False
     try:
         try:
@@ -19567,6 +19755,32 @@ def _monitor_running(
             continue
         _plugin_operation_runtime_heartbeat(store, task, now)
         _monitor_sequential_batch_children(task)
+        fallback_state = external_watchdog.get(key, {})
+        if task.task_type == "campaign_native_fallback" and fallback_state.get("row_id") != task.row_id:
+            external_watchdog.pop(key, None)
+            fallback_state = {}
+        if task.task_type == "campaign_native_fallback" and not fallback_state:
+            saved = store.get_runtime_sync(_fallback_recovery_key(task))
+            if saved and saved.get("pid") == task.pid:
+                fallback_state = external_watchdog[key] = {"row_id": task.row_id, "termination_evidence": saved}
+        if task.task_type == "campaign_native_fallback" and "termination_evidence" in fallback_state:
+            evidence = fallback_state["termination_evidence"]
+            try:
+                os.killpg(int(evidence["expected_process_group_id"]), 0)
+            except ProcessLookupError:
+                note = "campaign_fallback_no_progress"
+                store.finish(task.row_id, state="lost", rc=None, note=note)
+                _scheduler_reconciliation_receipt(
+                    store, task, state="stale", reason=note, note=note,
+                    evidence={**evidence, "process_group_alive_after": False, "pid_alive": False},
+                )
+                running.pop(key, None)
+                popens.pop(key, None)
+                external_watchdog.pop(key, None)
+                store.delete_runtime_sync([_fallback_recovery_key(task)])
+            except PermissionError:
+                pass
+            continue
         if bool(getattr(task, "external", False)):
             alive = _is_pid_alive(task.pid)
             if alive and _pid_matches_task_command(task.pid, task.command_str):
@@ -19753,6 +19967,12 @@ def _monitor_running(
                 continue
 
         alive = _is_pid_alive(task.pid)
+        if task.task_type == "campaign_native_fallback":
+            if alive and _pid_matches_task_command(task.pid, task.command_str):
+                _fallback_monitor(config, store, task, external_watchdog, db_configs.get(task.root), time.monotonic())
+                continue
+            if _fallback_local_waiter(task):
+                continue
         if alive and proc is None and not _pid_matches_task_command(task.pid, task.command_str):
             evidence = _segment_liveness_evidence(task)
             if bool(evidence.get("completed")):
@@ -20193,6 +20413,13 @@ def _reconcile_running_state(
 
     for row in rows:
         task = _running_task_from_row(row)
+        if task.task_type == "campaign_native_fallback" and (
+            _fallback_local_waiter(task) or store.get_runtime_sync(_fallback_recovery_key(task))
+        ):
+            # The priority executor owns normal exit status. After intervention
+            # the watchdog keeps the row until the entire process group exits.
+            valid_by_key[task.task_key] = task
+            continue
         if not _is_pid_alive(task.pid):
             if _liveness_active(task):
                 valid_by_key[task.task_key] = task
@@ -22831,7 +23058,8 @@ def run_loop(
                                 ),
                                 "duration_sec": max(0, int(time.time() - started_at)),
                                 "schedule_delay_sec": schedule_delay_sec,
-                                "timeout_sec": _CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC,
+                                "timeout_sec": 0,
+                                "stall_grace_sec": _CAMPAIGN_NATIVE_FALLBACK_STALL_SEC,
                             }
                             pusher.add_campaign_native_fallback(event)
                             pusher.set_campaign_native_fallback_runtime(root, None)
@@ -22864,7 +23092,7 @@ def run_loop(
                         max_parallel=1,
                         on_complete=_fallback_completed,
                         on_start=_fallback_started,
-                        timeout_sec=_CAMPAIGN_NATIVE_FALLBACK_TIMEOUT_SEC,
+                        timeout_sec=0,
                         log_lifecycle=False,
                     )
                     if fallback_started:
