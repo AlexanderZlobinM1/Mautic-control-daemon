@@ -3192,3 +3192,7 @@ stale MCC snapshot from producing a repeated invalid-runtime loop.
 - Observations use the normal instance state push. Successful patch, upgrade, install, migration, restore, and plugin operations mark only affected instances dirty and request the existing fast state push; there is no patch-status command or second transport.
 
 Explicit runtime-poll application refreshes both stable dedicated super-priority worker snapshots through the stable branch adapter before ACK/state push.
+
+### Наблюдение за campaign_native_fallback
+
+MCD регистрирует группу при запуске общей цепочки campaign update/trigger. После рестарта он находит владельца по ведущему flock, проверяя метку задачи, root, аргументы блокировки и идентичность процесса. Изменения этапа, CPU/IO дочерних процессов или счётчиков кампании продлевают наблюдение. Отсчёт начинается с первого наблюдения группы. Для завершения требуются удерживаемая блокировка, потеря родителя или блокировка ввода-вывода и повторное подтверждение отсутствия прогресса процессов и БД. Watchdog отправляет TERM, при необходимости KILL и проверяет освобождение группы.

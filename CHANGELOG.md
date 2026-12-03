@@ -1,3 +1,6 @@
+## 1.6.185 - 2026-12-03
+- Supervise the native campaign update/trigger process group across daemon restarts. Progress renews its lease. Recover the campaign lock after confirmed loss of progress in an orphaned or I/O-blocked group.
+
 ## 1.6.184 - 2026-12-03
 - Automatically create and verify the exact managed `idx_mcd_ph_lead_date (lead_id, date_hit, id)` online when page-hits cleanup is enabled and first admitted. A failed create/verification is a typed receipt with a durable 24-hour retry, so the operator sees one error per day without a loop while other ring items continue.
 
