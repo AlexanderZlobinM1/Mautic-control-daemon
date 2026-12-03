@@ -213,14 +213,16 @@ def _validate_sync(config: Any, value: Mapping[str, Any]) -> tuple[str, str, lis
     expected_manifest = "sha256:" + _sha256(_canonical(_manifest_projection(family=family, rows=rows)))
     if str(value.get("manifest_sha256") or "").lower() != expected_manifest:
         raise ScenarioSyncError("scenario_sync_manifest_sha256_mismatch")
-    configured = str(getattr(config, "mcc_url", "") or "").strip().rstrip("/")
-    configured_url = urlsplit(configured)
-    if configured_url.scheme != "https" or not configured_url.netloc:
-        raise ScenarioSyncError("scenario_sync_mcc_url_invalid")
     for row in rows:
         parsed = urlsplit(row["download_url"])
-        if (parsed.scheme, parsed.netloc) != (configured_url.scheme, configured_url.netloc):
-            raise ScenarioSyncError("scenario_sync_download_origin_invalid")
+        # The sync envelope itself arrived through the authenticated MCC
+        # control transport.  Its absolute artifact URL is therefore the
+        # publication authority; a legacy control-plane URL may legitimately
+        # use another origin (or plain HTTP on a private transport).  Keep the
+        # artifact boundary independently strict instead of pinning it to that
+        # legacy origin.
+        if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment or parsed.username or parsed.password:
+            raise ScenarioSyncError("scenario_sync_download_url_invalid")
         expected_prefix = f"/api/v1/agent/scenarios/{family}/{row['id']}/{row['version']}/artifact"
         if parsed.path != expected_prefix:
             raise ScenarioSyncError("scenario_sync_download_path_invalid")

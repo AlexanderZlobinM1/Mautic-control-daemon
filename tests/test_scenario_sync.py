@@ -38,6 +38,61 @@ def _config(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def test_state_sync_accepts_authenticated_https_artifact_origin_with_legacy_mcc_transport(tmp_path):
+    package = b"#!/bin/sh\nexit 0\n"
+    payload = _payload(package)
+    payload["scenarios"][0]["download_url"] = (
+        "https://servercontrol.sales-snap.com/api/v1/agent/scenarios/"
+        "debian/mautic-upgrade/7.2.3/artifact"
+    )
+    config = _config(tmp_path)
+    config.mcc_url = "http://65.21.54.91"
+
+    family, manifest_sha, rows = scenario_sync._validate_sync(config, payload)
+
+    assert family == "debian"
+    assert manifest_sha == payload["manifest_sha256"]
+    assert rows[0]["download_url"].startswith("https://servercontrol.sales-snap.com/")
+
+
+def test_state_sync_rejects_artifact_url_outside_authenticated_https_boundary(tmp_path):
+    package = b"#!/bin/sh\nexit 0\n"
+    config = _config(tmp_path)
+    config.mcc_url = "http://65.21.54.91"
+
+    invalid_urls = (
+        "http://servercontrol.sales-snap.com/api/v1/agent/scenarios/debian/mautic-upgrade/7.2.3/artifact",
+        "https://user:secret@servercontrol.sales-snap.com/api/v1/agent/scenarios/debian/mautic-upgrade/7.2.3/artifact",
+        "https://servercontrol.sales-snap.com/api/v1/agent/scenarios/debian/mautic-upgrade/7.2.3/artifact?token=secret",
+        "https://servercontrol.sales-snap.com/api/v1/agent/scenarios/debian/mautic-upgrade/7.2.3/artifact#fragment",
+    )
+    for url in invalid_urls:
+        payload = _payload(package)
+        payload["scenarios"][0]["download_url"] = url
+        try:
+            scenario_sync._validate_sync(config, payload)
+        except scenario_sync.ScenarioSyncError as exc:
+            assert exc.code == "scenario_sync_download_url_invalid"
+        else:
+            raise AssertionError(f"unsafe artifact URL accepted: {url}")
+
+
+def test_state_sync_rejects_https_artifact_url_outside_exact_scenario_path(tmp_path):
+    package = b"#!/bin/sh\nexit 0\n"
+    payload = _payload(package)
+    payload["scenarios"][0]["download_url"] = (
+        "https://servercontrol.sales-snap.com/api/v1/agent/scenarios/"
+        "debian/mautic-upgrade/7.2.3/other"
+    )
+
+    try:
+        scenario_sync._validate_sync(_config(tmp_path), payload)
+    except scenario_sync.ScenarioSyncError as exc:
+        assert exc.code == "scenario_sync_download_path_invalid"
+    else:
+        raise AssertionError("artifact URL outside exact scenario path accepted")
+
+
 def _runtime_release_fixture(root: Path) -> None:
     files: list[Path] = []
     for relative in (

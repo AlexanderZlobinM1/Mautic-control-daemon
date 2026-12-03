@@ -246,7 +246,12 @@ capability; остальные функции MCD продолжают рабо�
 
 После непустого batch задача возвращается в хвост кольца без искусственной
 паузы; поэтому один инстанс не захватывает кольцо, а следующий получает свой
-batch сразу после завершения текущей служебной операции. Нагрузка, swap,
+batch сразу после завершения текущей служебной операции. Нулевой batch задаёт
+durable `next_due = finished_at + 86400` только для точной пары
+`(instance, cleanup task)`: `empty_leads_cleanup` и
+`page_hits_orphan_cleanup` откладываются независимо, а остальные due-item
+продолжают круг сразу. Когда due-item не осталось, worker ждёт ближайший
+durable due или изменение настроек без cleanup SQL и без log spin. Нагрузка, swap,
 занятые scheduler slots и длительные сегментные/кампанийные сессии не
 отменяют настроенную чистку. Запущенные рабочие задачи не прерываются.
 
@@ -290,6 +295,12 @@ priority/super-priority ring или lifecycle gate. Включённые due-з�
 Очередь и receipts durable, поэтому runtime sync и restart не сбрасывают уже
 принятые элементы. Receipt содержит instance root, schedule occurrence,
 previous/started/next timestamps, ring position, effective settings и cutoff.
+
+Синхронизация сценариев доверяет абсолютному artifact URL только как полю уже
+аутентифицированного MCC control envelope. Artifact URL обязан быть HTTPS, без
+credentials/query/fragment, и иметь точный путь опубликованного family/id/version;
+его origin не обязан совпадать с legacy MCC transport URL. Package всё равно
+активируется только после точной проверки размера и SHA-256.
 
 Generic component capability и MCD-native transport capability — разные
 контракты. Операции plugin component остаются только в descriptor projection,
