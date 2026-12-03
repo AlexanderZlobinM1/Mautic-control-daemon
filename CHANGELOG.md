@@ -1,3 +1,6 @@
+## 1.7.86 - 2026-12-03
+- Deliver durable patch observations on ordinary state pushes, resolve Docker file signatures in the registered runtime, and support revisioned per-instance, per-fingerprint rescan requests. Mutating operations mark their selected instances for refresh.
+
 ## 1.7.85 - 2026-12-03
 - Supervise the native campaign update/trigger process group across daemon restarts. Progress renews its lease. Recover the campaign lock after confirmed loss of progress in an orphaned or I/O-blocked group.
 

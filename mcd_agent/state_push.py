@@ -54,6 +54,7 @@ from mcd_agent.plugin_inventory import (
     utc_now,
 )
 from mcd_agent.patch_inventory import (
+    PATCH_INVENTORY_REFRESH_KEY,
     observe as patch_inventory_observation,
     operation_may_change_patch_state,
     request_refresh as request_patch_inventory_refresh,
@@ -1862,46 +1863,44 @@ def mark_patch_inventory_after_change(
     reason: str,
     instance_uid: str = "",
     root: str = "",
+    roots: tuple[str, ...] = (),
     runtime_store: Any | None = None,
 ) -> list[str]:
-    """Durably mark only affected instances for the next ordinary state push."""
-    if not operation_may_change_patch_state(reason):
+    """Mark the registered operation target(s) for the next ordinary state push."""
+    from mcd_agent.instance_uid import instance_uid_matches
+    from mcd_agent.mautic_patch_stage import application_root
+
+    wanted_uid = str(instance_uid or "").strip()
+    wanted_roots = {str(item).strip() for item in (root, *roots) if item and str(item).strip()}
+    if not (wanted_uid or wanted_roots) or not operation_may_change_patch_state(reason):
         return []
     store, owned = _store_for_plugin_inventory(cfg, runtime_store)
     try:
-        from mcd_agent.mautic_patch_stage import application_root
-        wanted_uid = str(instance_uid or "").strip()
-        wanted_root = str(root or "").strip()
-        wanted_application_root = None
-        if wanted_root:
-            try:
-                wanted_application_root = application_root(wanted_root)
-            except Exception:
-                wanted_application_root = None
-        def matches_application_root(install_root: str) -> bool:
-            if wanted_application_root is None:
-                return False
-            try:
-                return application_root(install_root) == wanted_application_root
-            except Exception:
-                return False
         with InstanceInventory(cfg.state_db_path) as inv:
             ensure_seeded(inv, cfg)
-            selected = [
-                str(getattr(install, "instance_uid", "") or "").strip()
-                for install in inv.list_instances()
-                if (
-                    (not wanted_uid and not wanted_root)
-                    or (wanted_uid and str(getattr(install, "instance_uid", "") or "").strip() == wanted_uid)
-                    or (
-                        wanted_root
-                        and (
-                            str(getattr(install, "root", "") or "").strip() == wanted_root
-                            or matches_application_root(str(getattr(install, "root", "") or ""))
-                        )
-                    )
-                )
-            ]
+            installs = inv.list_instances()
+        if wanted_uid:
+            installs = [item for item in installs if instance_uid_matches(wanted_uid, item.instance_uid, None)]
+        if wanted_roots:
+            exact = [item for item in installs if item.root in wanted_roots]
+            unresolved = wanted_roots - {item.root for item in exact}
+            app_roots = set()
+            for path in unresolved:
+                try:
+                    app_roots.add(application_root(path))
+                except (ValueError, RuntimeError, OSError):
+                    continue
+            if app_roots:
+                for item in installs:
+                    if item in exact:
+                        continue
+                    try:
+                        if application_root(item.root) in app_roots:
+                            exact.append(item)
+                    except (ValueError, RuntimeError, OSError):
+                        continue
+            installs = exact
+        selected = [str(item.instance_uid or "").strip() for item in installs]
         selected = sorted({uid for uid in selected if uid})
         request_patch_inventory_refresh(store, selected, reason=reason)
         return selected
@@ -1931,11 +1930,15 @@ def sync_patch_inventory_after_operation(
         if not selected:
             return {"status": "not_applicable", "instances": []}
         ok, message = push_state_now(cfg, include_signals=False, runtime_store=store)
+        pending = store.get_runtime_sync(PATCH_INVENTORY_REFRESH_KEY) or {}
+        awaiting_scan = any(uid in (pending.get("uids") or {}) for uid in selected)
+        delivered = ok and not awaiting_scan
         return {
-            "status": "ok" if ok else "pending",
+            "status": "ok" if delivered else "pending",
             "instances": selected,
             "reason": str(reason or "")[:120],
-            "last_error": "" if ok else str(message or "state_push_failed")[:300],
+            "last_error": ("" if delivered else "patch_inventory_observation_pending"
+                           if ok else str(message or "state_push_failed")[:300]),
         }
     finally:
         if owned:

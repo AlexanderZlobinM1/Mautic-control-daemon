@@ -77,6 +77,16 @@
         {"$ref": "#/$defs/dbPredicate"}
       ]
     },
+    "targetedRequestFields": {
+      "type": "object",
+      "required": ["instance_uid", "id", "package_fingerprint", "request_revision"],
+      "properties": {
+        "instance_uid": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^@]+$"},
+        "id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "package_fingerprint": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "request_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
     "patchResult": {
       "type": "object",
       "required": ["id", "package_fingerprint", "state", "evidence_digest"],
@@ -98,6 +108,10 @@
         "revision": {"type": ["integer", "string"]},
         "sha256": {"$ref": "#/$defs/sha256"},
         "rescan_revision": {"type": ["integer", "string"]},
+        "targeted_rescans": {
+          "type": "array", "maxItems": 256,
+          "items": {"$ref": "#/$defs/targetedRequestFields", "unevaluatedProperties": false}
+        },
         "patches": {
           "type": "array",
           "maxItems": 512,
@@ -147,6 +161,15 @@
         "last_known": {"type": "boolean"},
         "rescan_revision": {"type": ["integer", "string"]},
         "scan_reason": {"type": "string"},
+        "targeted_rescan_acks": {
+          "type": "array", "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/targetedRequestFields",
+            "required": ["status"],
+            "properties": {"status": {"enum": ["observed", "not_applicable", "error"]}},
+            "unevaluatedProperties": false
+          }
+        },
         "dirty": {"type": "boolean"},
         "patches": {"type": "array", "items": {"$ref": "#/$defs/patchResult"}},
         "observed_at_utc": {"type": "string"},
