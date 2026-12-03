@@ -8511,6 +8511,8 @@ _EMPTY_LEADS_CLEANUP_STATE_SCHEMA = "mcd-empty-leads-cleanup-state-v1"
 _EMPTY_LEADS_CLEANUP_STATE_PREFIX = "empty_leads_cleanup_state:"
 _MAINTENANCE_CLEANUP_RING_SCHEMA = "mcd-maintenance-cleanup-ring-v1"
 _MAINTENANCE_CLEANUP_RING_KEY = "maintenance_cleanup_ring"
+_MAINTENANCE_CLEANUP_IDLE_BACKOFF_FACTOR = 5.0
+_MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC = 30.0
 
 
 def _empty_leads_cleanup_state_key(root: str) -> str:
@@ -8585,6 +8587,35 @@ def _empty_leads_cleanup_retry_delay(config: AgentConfig) -> float:
         return max(1.0, float(getattr(config, "dispatch_interval_sec", 1.0) or 1.0))
     except (TypeError, ValueError):
         return 1.0
+
+
+def _maintenance_cleanup_idle_backoff_sec(config: AgentConfig) -> float:
+    """Bound a quiet-ring wakeup without delaying adjacent FIFO items."""
+    return min(
+        _MAINTENANCE_CLEANUP_IDLE_BACKOFF_MAX_SEC,
+        max(1.0, _empty_leads_cleanup_retry_delay(config) * _MAINTENANCE_CLEANUP_IDLE_BACKOFF_FACTOR),
+    )
+
+
+def _maintenance_cleanup_idle_round_complete(
+    ring: deque[tuple[str, str]],
+    idle_items: set[tuple[str, str]],
+    completed_item: tuple[str, str],
+    outcome: str,
+) -> bool:
+    """Return true once every currently enabled item made a no-work pass."""
+    current_items = set(ring)
+    idle_items.intersection_update(current_items)
+    if str(outcome) == "delete":
+        idle_items.clear()
+        return False
+    completed = (str(completed_item[0]), str(completed_item[1]))
+    if completed in current_items:
+        idle_items.add(completed)
+    if current_items and current_items.issubset(idle_items):
+        idle_items.clear()
+        return True
+    return False
 
 
 def _maintenance_cleanup_ring_load(store: object) -> deque[tuple[str, str]]:
@@ -8788,7 +8819,7 @@ def _run_page_hits_cleanup_ring_item(
     now: float,
     now_utc: datetime,
     ring_position: int,
-) -> None:
+) -> str:
     """Run one page-hit cleanup item without entering ordinary dispatch."""
     root = str(getattr(inst, "root", "") or "").strip()
     (
@@ -8837,7 +8868,7 @@ def _run_page_hits_cleanup_ring_item(
             finished_at=now,
         )
         _maintenance_cleanup_ring_save(store, ring, now_ts=now)
-        return
+        return "skipped"
     db = MauticDB(inst.db)
     lock = None
     try:
@@ -8849,7 +8880,7 @@ def _run_page_hits_cleanup_ring_item(
                 {**base_receipt, "event": "skipped", "reason": "required_index_missing"},
                 finished_at=now,
             )
-            return
+            return "skipped"
         lock = db.try_acquire_orphan_page_hits_cleanup_lock()
         if lock is None:
             raise CleanupBusy("cleanup_db_lock_busy")
@@ -8891,6 +8922,7 @@ def _run_page_hits_cleanup_ring_item(
             receipt["next_due"],
             ring_position,
         )
+        return str(receipt["event"])
     except CleanupBusy as exc:
         next_due = now
         if (root, "page_hits_orphan_cleanup") not in ring:
@@ -8902,6 +8934,7 @@ def _run_page_hits_cleanup_ring_item(
             {**base_receipt, "event": "deferred", "reason": str(exc), "next_due": next_due},
             finished_at=now,
         )
+        return "deferred"
     except Exception as exc:
         next_due = now
         if (root, "page_hits_orphan_cleanup") not in ring:
@@ -8914,6 +8947,7 @@ def _run_page_hits_cleanup_ring_item(
             finished_at=now,
         )
         logging.warning("[%s] page_hits_orphan_cleanup ring failed: %s", root, exc)
+        return "failed"
     finally:
         if lock is not None:
             db.release_orphan_page_hits_cleanup_lock(lock)
@@ -8951,7 +8985,7 @@ def _run_empty_leads_cleanup_ring_item(
     now_utc: datetime,
     ring_position: int,
     empty_leads_cleanup_state_cache: dict[str, dict[str, Any]],
-) -> None:
+) -> str:
     """Run one independent empty-contact service-ring item."""
     root = str(getattr(inst, "root", "") or "").strip()
     (
@@ -9009,7 +9043,7 @@ def _run_empty_leads_cleanup_ring_item(
         )
         _maintenance_cleanup_receipt_save(store, root, "empty_leads_cleanup", receipt, finished_at=now)
         _maintenance_cleanup_ring_save(store, ring, now_ts=now)
-        return
+        return "skipped"
 
     _empty_leads_cleanup_state_save(
         store,
@@ -9061,6 +9095,7 @@ def _run_empty_leads_cleanup_ring_item(
             next_due,
             ring_position,
         )
+        return str(receipt["event"])
     except CleanupBusy as exc:
         next_retry = now + _empty_leads_cleanup_retry_delay(config)
         receipt = {**base_receipt, "event": "deferred", "reason": str(exc), "next_due": next_retry}
@@ -9079,6 +9114,7 @@ def _run_empty_leads_cleanup_ring_item(
         if (root, "empty_leads_cleanup") not in ring:
             ring.append((root, "empty_leads_cleanup"))
         logging.debug("[%s] empty_leads_cleanup ring deferred: %s", root, exc)
+        return "deferred"
     except Exception as exc:
         next_retry = now + _empty_leads_cleanup_retry_delay(config)
         receipt = {**base_receipt, "event": "failed", "reason": str(exc), "next_due": next_retry}
@@ -9097,6 +9133,7 @@ def _run_empty_leads_cleanup_ring_item(
         if (root, "empty_leads_cleanup") not in ring:
             ring.append((root, "empty_leads_cleanup"))
         logging.warning("[%s] empty_leads_cleanup ring failed: %s", root, exc)
+        return "failed"
     finally:
         _maintenance_cleanup_ring_save(store, ring, now_ts=now)
 
@@ -24026,9 +24063,12 @@ def run_loop(
 
     def _maintenance_cleanup_worker() -> None:
         """Drain the service ring without sharing the ordinary dispatch loop."""
+        idle_round_items: set[tuple[str, str]] = set()
+        next_wakeup_timeout = 1.0
         while not maintenance_cleanup_stop.is_set():
-            maintenance_cleanup_wakeup.wait(timeout=1.0)
+            maintenance_cleanup_wakeup.wait(timeout=next_wakeup_timeout)
             maintenance_cleanup_wakeup.clear()
+            next_wakeup_timeout = 1.0
             while not maintenance_cleanup_stop.is_set():
                 try:
                     cleanup_installs = inventory.list_instances()
@@ -24056,6 +24096,7 @@ def run_loop(
                     else:
                         queued_item = maintenance_cleanup_ring[0]
                     if queued_item is None:
+                        idle_round_items.clear()
                         break
                     queued_root, queued_service = queued_item
                     queued_inst = maintenance_cleanup_installs_by_root.get(queued_root)
@@ -24065,7 +24106,7 @@ def run_loop(
                 worker_now = time.time()
                 worker_config = config
                 if queued_service == "empty_leads_cleanup":
-                    _run_empty_leads_cleanup_ring_item(
+                    cleanup_outcome = _run_empty_leads_cleanup_ring_item(
                         worker_config,
                         store,
                         queued_inst,
@@ -24076,7 +24117,7 @@ def run_loop(
                         empty_leads_cleanup_state_cache=empty_leads_cleanup_state_cache,
                     )
                 elif queued_service == "page_hits_orphan_cleanup":
-                    _run_page_hits_cleanup_ring_item(
+                    cleanup_outcome = _run_page_hits_cleanup_ring_item(
                         worker_config,
                         store,
                         queued_inst,
@@ -24087,6 +24128,7 @@ def run_loop(
                     )
                 else:
                     logging.warning("[%s] unknown maintenance cleanup service: %s", queued_root, queued_service)
+                    cleanup_outcome = "failed"
                 with maintenance_cleanup_lock:
                     _maintenance_cleanup_ring_reconcile(
                         worker_config,
@@ -24095,6 +24137,14 @@ def run_loop(
                         completed_item=(queued_root, queued_service),
                     )
                     _maintenance_cleanup_ring_save(store, maintenance_cleanup_ring, now_ts=time.time())
+                    if _maintenance_cleanup_idle_round_complete(
+                        maintenance_cleanup_ring,
+                        idle_round_items,
+                        (queued_root, queued_service),
+                        cleanup_outcome,
+                    ):
+                        next_wakeup_timeout = _maintenance_cleanup_idle_backoff_sec(worker_config)
+                        break
 
     maintenance_cleanup_thread = threading.Thread(
         target=_maintenance_cleanup_worker,
@@ -27263,7 +27313,6 @@ def run_loop(
             running=running,
             enabled=cluster_cron_allowed,
         )
-        maintenance_cleanup_wakeup.set()
         for inst in _iter_instances_with_root_dispatch_gate(
             dispatch_installs,
             busy_roots=main_dispatch_busy_roots,

@@ -179,6 +179,32 @@ def test_ring_pause_gate_blocks_only_next_item():
     assert daemon._maintenance_cleanup_ring_paused(False, True) is True
 
 
+def test_idle_backoff_waits_for_a_complete_no_work_round_and_delete_resets_it():
+    first = ("/var/www/a", "empty_leads_cleanup")
+    second = ("/var/www/b", "page_hits_orphan_cleanup")
+    ring = deque([first, second])
+    idle_items = set()
+
+    assert daemon._maintenance_cleanup_idle_round_complete(ring, idle_items, first, "idle") is False
+    assert idle_items == {first}
+    assert daemon._maintenance_cleanup_idle_round_complete(ring, idle_items, second, "delete") is False
+    assert idle_items == set()
+    assert daemon._maintenance_cleanup_idle_round_complete(ring, idle_items, first, "idle") is False
+    assert daemon._maintenance_cleanup_idle_round_complete(ring, idle_items, second, "idle") is True
+    assert idle_items == set()
+
+
+def test_single_idle_item_uses_bounded_backoff_without_leaving_fifo():
+    item = ("/var/www/mautic", "empty_leads_cleanup")
+    ring = deque([item])
+    idle_items = set()
+
+    assert daemon._maintenance_cleanup_idle_round_complete(ring, idle_items, item, "idle") is True
+    assert list(ring) == [item]
+    assert daemon._maintenance_cleanup_idle_backoff_sec(_config(dispatch_interval_sec=1.0)) == 5.0
+    assert daemon._maintenance_cleanup_idle_backoff_sec(_config(dispatch_interval_sec=60.0)) == 30.0
+
+
 def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_batch():
     store = _Store()
     ring = deque([("/var/www/a", "empty_leads_cleanup")])
@@ -192,7 +218,7 @@ def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_bat
         "delete_empty_leads_safely",
         return_value={"total_deleted": 3, "cutoff_utc": "2026-11-20 00:00:00"},
     ):
-        daemon._run_empty_leads_cleanup_ring_item(
+        outcome = daemon._run_empty_leads_cleanup_ring_item(
             config,
             store,
             inst,
@@ -217,6 +243,7 @@ def test_empty_cleanup_ring_receipt_contains_effective_settings_and_requeues_bat
     assert "schedule_type" not in receipt["effective_settings"]
     assert "cron_expr" not in receipt["effective_settings"]
     assert "max_runs_per_window" not in receipt["effective_settings"]
+    assert outcome == "delete"
     assert list(ring) == [("/var/www/a", "empty_leads_cleanup")]
 
 
@@ -284,7 +311,7 @@ def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
         "delete_empty_leads_safely",
         return_value={"total_deleted": 0, "cutoff_utc": "2026-11-20 00:00:00"},
     ):
-        daemon._run_empty_leads_cleanup_ring_item(
+        outcome = daemon._run_empty_leads_cleanup_ring_item(
             _config(),
             store,
             inst,
@@ -299,6 +326,7 @@ def test_empty_cleanup_zero_delete_is_idle_but_next_due_is_immediate():
     assert receipt["event"] == "idle"
     assert receipt["deleted"] == 0
     assert receipt["next_due"] == 1000.0
+    assert outcome == "idle"
     assert list(ring) == [("/var/www/a", "empty_leads_cleanup")]
 
 

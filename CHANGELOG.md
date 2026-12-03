@@ -1,3 +1,6 @@
+## 1.7.82 - 2026-12-03
+- Bound the maintenance cleanup service-ring after a complete no-work pass: adjacent FIFO items still run immediately, any deletion resets the idle round, and an all-idle ring waits for a bounded wakeup instead of busy-spinning and flooding logs.
+
 ## 1.7.81 - 2026-12-02
 - Preserve every ordinary Mautic command-template value as one exact argv element during rendering, so declared Doctrine migration FQCN backslashes reach `bin/console` unchanged while existing numeric parameters retain their current syntax.
 
