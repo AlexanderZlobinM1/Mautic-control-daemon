@@ -295,6 +295,12 @@ priority/super-priority ring или lifecycle gate. Включённые due-з�
 Очередь и receipts durable, поэтому runtime sync и restart не сбрасывают уже
 принятые элементы. Receipt содержит instance root, schedule occurrence,
 previous/started/next timestamps, ring position, effective settings и cutoff.
+При первом admission включённого page-hits cleanup MCD проверяет exact managed
+index `idx_mcd_ph_lead_date (lead_id, date_hit, id)` и при отсутствии создаёт
+его online через `ALGORITHM=INPLACE, LOCK=NONE`, затем повторно проверяет shape
+до cleanup SQL. Ошибка создания или shape verification сохраняется typed
+receipt и откладывает только этот item на 24 часа: оператор видит одну ошибку
+в сутки, loop не возникает, остальные due-item продолжают круг.
 
 Синхронизация сценариев доверяет абсолютному artifact URL только как полю уже
 аутентифицированного MCC control envelope. Artifact URL обязан быть HTTPS, без

@@ -67,15 +67,21 @@ class PageHitsCleanupLockTests(unittest.TestCase):
 
     def test_cleanup_requires_managed_page_hits_index(self) -> None:
         db = self._db()
-        check = Mock(return_value=True)
-        db._table_has_index = check  # type: ignore[method-assign]
+        check = Mock(return_value=("lead_id", "date_hit", "id"))
+        db._table_index_columns = check  # type: ignore[method-assign]
 
         self.assertTrue(db.orphan_page_hits_cleanup_index_ready())
         check.assert_called_once_with("ss_page_hits", "idx_mcd_ph_lead_date")
 
     def test_cleanup_is_not_ready_without_managed_page_hits_index(self) -> None:
         db = self._db()
-        db._table_has_index = Mock(return_value=False)  # type: ignore[method-assign]
+        db._table_index_columns = Mock(return_value=())  # type: ignore[method-assign]
+
+        self.assertFalse(db.orphan_page_hits_cleanup_index_ready())
+
+    def test_cleanup_rejects_managed_index_with_wrong_shape(self) -> None:
+        db = self._db()
+        db._table_index_columns = Mock(return_value=("lead_id", "date_hit"))  # type: ignore[method-assign]
 
         self.assertFalse(db.orphan_page_hits_cleanup_index_ready())
 

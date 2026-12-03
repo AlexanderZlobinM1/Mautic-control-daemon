@@ -1,3 +1,6 @@
+## 1.7.84 - 2026-12-03
+- Automatically create and verify the exact managed `idx_mcd_ph_lead_date (lead_id, date_hit, id)` online when page-hits cleanup is enabled and first admitted. A failed create/verification is a typed receipt with a durable 24-hour retry, so the operator sees one error per day without a loop while other ring items continue.
+
 ## 1.7.83 - 2026-12-03
 - Give each empty maintenance-cleanup item its own durable 24-hour due: `empty_leads_cleanup` and `page_hits_orphan_cleanup` independently leave the FIFO ring after a zero-delete result while other due tasks and instances continue immediately; an all-empty ring waits without cleanup SQL or log spin.
 - Accept exact absolute HTTPS scenario artifact URLs supplied by the authenticated MCC sync envelope even when the legacy MCC control transport uses another origin, while retaining credential/query/fragment rejection and exact scenario-path validation.
