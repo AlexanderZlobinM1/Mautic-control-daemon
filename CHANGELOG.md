@@ -1,3 +1,6 @@
+## 1.6.190 - 2026-12-04
+- Wake the ordinary cycle planner on segment completion and admit its next ready cycle immediately. Empty or blocked planning retains periodic discovery; durable claims and existing dispatch limits continue to gate each launch.
+
 ## 1.6.189 - 2026-12-04
 - Run the existing guarded orphan-import recovery in the active root-local observer before reading the import queue and monitor.
 
