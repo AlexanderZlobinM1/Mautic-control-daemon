@@ -1,3 +1,6 @@
+## 1.7.87 - 2026-12-04
+- Emit one compact terminal receipt on stdout for `instance-migrate target-finalize --json`. Route nested progress and component receipts to stderr through finalization and state push.
+
 ## 1.7.86 - 2026-12-03
 - Deliver durable patch observations on ordinary state pushes, resolve Docker file signatures in the registered runtime, and support revisioned per-instance, per-fingerprint rescan requests. Mutating operations mark their selected instances for refresh.
 
