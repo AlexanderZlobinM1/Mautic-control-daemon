@@ -21540,6 +21540,9 @@ def run_loop(
                     result["import_baseline_durable"] = False
                 else:
                     sql_ctx["import_pending_cutoff_utc"] = import_pending_cutoff_utc
+                    _recover_orphaned_imports_if_safe(
+                        db, root, running, grace_sec=max(60, config.import_poll_interval_sec * 4)
+                    )
                     result["import_pending"] = _fetch_import_pending_count(db, config, root, sql_ctx)
                 result["import_monitor"] = _fetch_import_monitor_snapshot(db, root, sql_ctx)
             return result

@@ -215,3 +215,30 @@ def test_import_file_outside_instance_is_not_reclassified(database, tmp_path):
     before = rows(connect)
     assert db.recover_orphaned_imports(str(root / "var/import")) == 0
     assert rows(connect) == before
+
+
+def test_root_local_observer_recovers_before_publishing_import_state(database):
+    """Execute the daemon's normal observer, including its recovery call."""
+    import ast
+    import inspect
+
+    db, root, connect = database
+    insert(connect, root, file=False)
+    insert(connect, root, entity=128, status=1, age=0, updated_count=0)
+    node = next(n for n in ast.walk(ast.parse(inspect.getsource(daemon)))
+                if isinstance(n, ast.FunctionDef) and n.name == "_observe_root")
+    config = test_import_liveness.ImportLivenessMatrixTests._config()
+    config.sql_import_pending_count = "SELECT COUNT(*) AS cnt FROM {prefix}imports WHERE status IN (1,7)"
+    namespace = dict(vars(daemon))
+    namespace.update(
+        config=config, store=SimpleNamespace(), running={},
+        MauticDB=lambda _: db, cluster_route_allows=lambda *_: True,
+        _ensure_import_pending_cutoff_utc=lambda *_: "2020-01-01 00:00:00",
+    )
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<root-local-observer>", "exec"), namespace)
+    inst = SimpleNamespace(root=str(root), db=db.cfg, mautic_timezone="UTC", mautic_major=6)
+    result = namespace["_observe_root"](inst, None)
+    assert rows(connect)[0]["status"] == 4
+    assert result["import_pending"] == 1
+    assert result["import_monitor"]["running"] == []
+    assert result["import_monitor"]["queued"] == [128]
