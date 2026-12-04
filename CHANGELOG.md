@@ -1,3 +1,6 @@
+## 1.6.189 - 2026-12-04
+- Run the existing guarded orphan-import recovery in the active root-local observer before reading the import queue and monitor.
+
 ## 1.6.188 - 2026-12-04
 - Recover abandoned manual imports after two hours without a database update when no import worker is alive. Requeue a preserved CSV at its saved position; mark a missing CSV failed so queued imports can run. Compare the selected row snapshot before updating to preserve concurrent progress.
 
