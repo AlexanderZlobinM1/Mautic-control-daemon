@@ -1,3 +1,6 @@
+## 1.7.88 - 2026-12-04
+- Recover abandoned manual imports after two hours without a database update when no import worker is alive. Requeue a preserved CSV at its saved position; mark a missing CSV failed so queued imports can run. Compare the selected row snapshot before updating to preserve concurrent progress.
+
 ## 1.7.87 - 2026-12-04
 - Emit one compact terminal receipt on stdout for `instance-migrate target-finalize --json`. Route nested progress and component receipts to stderr through finalization and state push.
 
