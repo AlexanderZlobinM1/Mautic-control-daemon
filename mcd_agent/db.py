@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -491,10 +493,11 @@ class MauticDB:
 
     def recover_orphaned_imports(self, import_dir: str, grace_sec: int = 60, limit: int = 20) -> int:
         """
-        Requeue background imports left IN_PROGRESS without a live CLI worker.
+        Recover abandoned background/manual imports without a live worker.
 
         Mautic 4/5/6/7 use numeric import statuses consistently:
-        2 = IN_PROGRESS and 7 = DELAYED. Core ghost cleanup waits two hours and
+        2 = IN_PROGRESS, 6 = MANUAL and 7 = DELAYED. Manual recovery waits at
+        least two hours without a database update. Core ghost cleanup
         marks rows failed while deleting files, which is too destructive for
         short-lived CLI crashes. MCD only calls this after proving no
         mautic:import process is alive for the instance.
@@ -509,24 +512,28 @@ class MauticDB:
             max_rows = 20
         table = self._safe_table(f"{self.cfg.table_prefix}imports")
         base_dir = Path(str(import_dir or "")).resolve()
-        if not base_dir.exists() or not base_dir.is_dir():
-            return 0
+        instance_root = base_dir.parent.parent
 
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT `id`, `file`, `line_count`,
+                    SELECT `id`, `file`, `dir`, `status`, `line_count`,
+                           COALESCE(`date_modified`, `date_started`, `date_added`) AS `last_change`,
+                           CAST(`properties` AS CHAR) AS `snapshot_properties`,
+                           `inserted_count`, `updated_count`, `ignored_count`,
                            CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`properties`, '$.line')), '0') AS UNSIGNED) AS `last_line`
                     FROM `{table}`
                     WHERE `is_published` = 1
-                      AND `status` = 2
                       AND `date_ended` IS NULL
-                      AND `date_modified` < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)
-                    ORDER BY `date_modified` ASC, `id` ASC
+                      AND ((`status` = 2 AND COALESCE(`date_modified`, `date_started`, `date_added`)
+                            < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND))
+                        OR (`status` = 6 AND COALESCE(`date_modified`, `date_started`, `date_added`)
+                            < DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)))
+                    ORDER BY `last_change` ASC, `id` ASC
                     LIMIT %s
                     """,
-                    (grace, max_rows),
+                    (grace, max(7200, grace), max_rows),
                 )
                 rows = cur.fetchall() or []
                 recovered = 0
@@ -537,31 +544,52 @@ class MauticDB:
                         last_line = int(row.get("last_line") or 0)
                     except Exception:
                         continue
-                    file_name = Path(str(row.get("file") or "")).name
-                    if import_id <= 0 or not file_name:
+                    file_name = str(row.get("file") or "")
+                    if import_id <= 0 or not file_name or Path(file_name).name != file_name:
                         continue
                     if line_count > 0 and last_line >= line_count:
                         continue
-                    path = (base_dir / file_name).resolve()
                     try:
-                        if path.parent != base_dir or not path.is_file():
+                        directory = Path(str(row.get("dir") or base_dir)).resolve()
+                        path = (directory / file_name).resolve()
+                        if instance_root not in path.parents or path.parent != directory:
                             continue
-                    except Exception:
+                        try:
+                            path.stat()
+                            if not path.is_file() or not os.access(path, os.R_OK):
+                                continue
+                            available = True
+                        except FileNotFoundError:
+                            available = False
+                    except OSError:
                         continue
+                    next_status = 7 if available else 4
                     affected = cur.execute(
                         f"""
                         UPDATE `{table}`
-                        SET `status` = 7,
-                            `date_ended` = NULL,
+                        SET `status` = %s,
+                            `date_ended` = CASE WHEN %s = 4 THEN UTC_TIMESTAMP() ELSE NULL END,
                             `date_modified` = UTC_TIMESTAMP()
                         WHERE `id` = %s
-                          AND `status` = 2
+                          AND `is_published` = 1 AND `status` = %s
                           AND `date_ended` IS NULL
+                          AND COALESCE(`date_modified`, `date_started`, `date_added`) = %s
+                          AND CAST(`properties` AS CHAR) <=> %s
+                          AND `line_count` = %s
+                          AND `inserted_count` = %s AND `updated_count` = %s AND `ignored_count` = %s
+                          AND `file` = %s AND `dir` <=> %s
                         """,
-                        (import_id,),
+                        (next_status, next_status, import_id, row["status"], row["last_change"],
+                         row["snapshot_properties"], line_count, row["inserted_count"], row["updated_count"],
+                         row["ignored_count"], file_name, row["dir"]),
                     )
                     if affected:
                         recovered += 1
+                        logging.warning(
+                            "import orphan recovery id=%s previous_status=%s status=%s reason=%s",
+                            import_id, row["status"], next_status,
+                            "csv_preserved_requeued" if available else "csv_missing_failed",
+                        )
         return recovered
 
     def align_plugin_version(self, bundle: str, version: str) -> int:
