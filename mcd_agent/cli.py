@@ -5283,24 +5283,25 @@ def main() -> int:
             ]
             if missing:
                 raise RuntimeError("missing required target-finalize arguments: " + ", ".join(missing))
-            payload = finalize_target_relay(
-                cfg,
-                target_root=str(args.target_root or "").strip(),
-                target_db_name=str(args.target_db_name or "").strip(),
-                target_db_user=str(args.target_db_user or "").strip(),
-                target_db_password=target_db_password,
-                domains_json=str(args.domains_json or "[]"),
-                php_version=str(args.php_version or "").strip() or None,
-                runtime_adapter=str(args.runtime_adapter or "").strip() or None,
-                runtime=str(args.runtime or "").strip() or None,
-                image_ref=str(args.image_ref or "").strip() or None,
-                install_type=str(args.install_type or "").strip() or None,
-                instance_uid=str(args.instance_uid or "").strip() or None,
-                instance_code=str(args.instance_code or "").strip() or None,
-            )
-            if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
-                _push_state_after_change(cfg, "instance-migration-target-finalize", root=args.target_root)
-            print(json.dumps(payload, ensure_ascii=True, indent=2))
+            with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
+                payload = finalize_target_relay(
+                    cfg,
+                    target_root=str(args.target_root or "").strip(),
+                    target_db_name=str(args.target_db_name or "").strip(),
+                    target_db_user=str(args.target_db_user or "").strip(),
+                    target_db_password=target_db_password,
+                    domains_json=str(args.domains_json or "[]"),
+                    php_version=str(args.php_version or "").strip() or None,
+                    runtime_adapter=str(args.runtime_adapter or "").strip() or None,
+                    runtime=str(args.runtime or "").strip() or None,
+                    image_ref=str(args.image_ref or "").strip() or None,
+                    install_type=str(args.install_type or "").strip() or None,
+                    instance_uid=str(args.instance_uid or "").strip() or None,
+                    instance_code=str(args.instance_code or "").strip() or None,
+                )
+                if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
+                    _push_state_after_change(cfg, "instance-migration-target-finalize", root=args.target_root)
+            print(json.dumps(payload, ensure_ascii=True, indent=None if args.json else 2), flush=True)
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         if args.op == "target-issue-certificate":
             missing = [
