@@ -409,7 +409,7 @@ class SegmentAdmissionTests(unittest.TestCase):
                 states["b"], entity_id=entity_id, success=True, now_ts=121.0 + entity_id
             )
         self.assertEqual(states["b"]["status"], "terminal")
-        self.assertEqual(_segment_next_cycle_due_at(states["b"]), 180.0)
+        self.assertEqual(_segment_next_cycle_due_at(states["b"]), 142.0)
         self.assertEqual(states["a"]["status"], "active")
         self.assertEqual(states["a"]["cycle_id"], first_ids["a"])
 

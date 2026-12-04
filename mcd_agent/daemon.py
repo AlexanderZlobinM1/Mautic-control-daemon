@@ -5837,12 +5837,7 @@ def _segment_cycle_pending_ids(state: Mapping[str, object] | None) -> set[int]:
 
 
 def _segment_next_cycle_due_at(state: Mapping[str, object] | None) -> float:
-    """Return the first minute boundary allowed for a root's next cycle.
-
-    An active generation is never re-admitted. Once it is terminal, the root
-    waits for the next system-minute boundary instead of letting the frequent
-    runtime refresh loop create another generation every few seconds.
-    """
+    """Allow the next ready plan as soon as the previous cycle completes."""
 
     if not isinstance(state, Mapping) or not state:
         return 0.0
@@ -5851,7 +5846,7 @@ def _segment_next_cycle_due_at(state: Mapping[str, object] | None) -> float:
     completed_at = float(state.get("updated_at") or state.get("admitted_at") or 0.0)
     if completed_at <= 0:
         return 0.0
-    return (int(completed_at // 60.0) + 1) * 60.0
+    return completed_at
 
 
 def _segment_cycle_planner_executor() -> ThreadPoolExecutor:
@@ -21369,6 +21364,7 @@ def run_loop(
     _ACTIVE_PRIORITY_EXECUTOR = priority_executor
     segment_dispatch_wakeup = threading.Event()
     ordinary_refill_wakeup = threading.Event()
+    ordinary_plan_wakeup = threading.Event()
     planner_busy = threading.Event()
     # The persisted refill worker runs continuously.  Only the root currently
     # being handled by the main dispatcher is gated; a slow Mautic/DB section
@@ -21394,6 +21390,8 @@ def run_loop(
         # the next claim does not wait for the configured dispatch interval.
         _segment_terminal_and_wake(store, segment_dispatch_wakeup, task, success, note)
         ordinary_refill_wakeup.set()
+
+        ordinary_plan_wakeup.set()
 
     def _monitor_one_root(root: str) -> None:
         """Run the canonical lifecycle monitor for one root-local slice."""
@@ -21868,6 +21866,7 @@ def run_loop(
 
         while not control_stop_event.is_set() and (_test_stop_event is None or not _test_stop_event.is_set()):
             now_observer = time.time()
+            ordinary_plan_wakeup.clear()
             for root, future in list(futures.items()):
                 if not future.done():
                     continue
@@ -22031,13 +22030,15 @@ def run_loop(
                 state = store.get_runtime_sync(_segment_cycle_key(root)) or {}
                 active = isinstance(state, Mapping) and str(state.get("status") or "").lower() == "active"
                 admitted_at = float(state.get("admitted_at") or 0.0) if active else None
-                if open_plan_tick and not active and root not in plan_futures:
+                if not active and root not in plan_futures:
                     next_cycle_due_at = _segment_next_cycle_due_at(state)
+                    last_submitted = float(plan_last_submitted.get(root, 0.0) or 0.0)
+                    completed_since_plan = next_cycle_due_at > last_submitted
                     if (
-                        current_plan_tick >= next_cycle_due_at
-                        and float(plan_last_submitted.get(root, 0.0) or 0.0) < current_plan_tick
+                        now_observer >= next_cycle_due_at
+                        and (completed_since_plan or (open_plan_tick and last_submitted < current_plan_tick))
                     ):
-                        plan_last_submitted[root] = current_plan_tick
+                        plan_last_submitted[root] = now_observer
                         plan_futures[root] = plan_executor.submit(_plan_terminal_root, inst)
                 if not open_observer_tick:
                     continue
@@ -22047,7 +22048,7 @@ def run_loop(
             if _test_stop_event is not None:
                 _test_stop_event.wait(1.0)
             else:
-                time.sleep(1.0)
+                ordinary_plan_wakeup.wait(1.0)
 
     def _ordinary_persisted_refill_worker() -> None:
         """Keep admitted ordinary cycles moving while DB planning is slow.
