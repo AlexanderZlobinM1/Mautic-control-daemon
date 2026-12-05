@@ -1,3 +1,6 @@
+## 1.6.191 - 2026-12-05
+- Recompute active-cycle failure cooldown and logical blockers from fresh observations. Preserve guards when logical scanning fails or the cycle generation changes. Persist per-reason blocker sets without resetting the queue.
+
 ## 1.6.190 - 2026-12-04
 - Wake the ordinary cycle planner on segment completion and admit its next ready cycle immediately. Empty or blocked planning retains periodic discovery; durable claims and existing dispatch limits continue to gate each launch.
 
