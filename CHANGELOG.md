@@ -1,3 +1,6 @@
+## 1.6.192 - 2026-12-05
+- Catch up a due daily backup after its preferred window closes. Persist deferred lock/worker/claim retries with a 60-second next_due, retain interval checks, and keep successful daily claims across restarts.
+
 ## 1.6.191 - 2026-12-05
 - Recompute active-cycle failure cooldown and logical blockers from fresh observations. Preserve guards when logical scanning fails or the cycle generation changes. Persist per-reason blocker sets without resetting the queue.
 

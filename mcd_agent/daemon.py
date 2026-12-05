@@ -11072,6 +11072,8 @@ def _backup_schedule_claim(store: "TaskStore", run_day: str, now_ts: float, stal
         claimed_day = str(state.get("claimed_day") or "")
         claimed_at = float(state.get("claimed_at") or 0.0)
         status = str(state.get("status") or "")
+        if claimed_day == run_day and status == "succeeded":
+            return False
         if claimed_day == run_day and status in {"claimed", "running"} and now_ts - claimed_at < max(60.0, stale_after_sec):
             return False
         store.put_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY, {"schema": "mcd-backup-schedule-state-v1", "claimed_day": run_day, "claimed_at": now_ts, "status": "claimed", "updated_at": now_ts})
@@ -11080,7 +11082,32 @@ def _backup_schedule_claim(store: "TaskStore", run_day: str, now_ts: float, stal
 
 def _backup_schedule_receipt(store: "TaskStore", run_day: str, status: str, now_ts: float, message: str) -> None:
     with _BACKUP_SCHEDULE_STATE_LOCK:
-        store.put_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY, {"schema": "mcd-backup-schedule-state-v1", "claimed_day": run_day, "status": status, "finished_at": now_ts, "updated_at": now_ts, "message": str(message or "")[:500]})
+        previous = store.get_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY) or {}
+        receipt = {"schema": "mcd-backup-schedule-state-v1", "claimed_day": run_day, "status": status, "finished_at": now_ts, "updated_at": now_ts, "message": str(message or "")[:500]}
+        if previous.get("claimed_day") == run_day and "claimed_at" in previous:
+            receipt["claimed_at"] = previous["claimed_at"]
+        store.put_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY, receipt)
+
+
+def _backup_schedule_defer(store, run_day, now_ts, reason):
+    with _BACKUP_SCHEDULE_STATE_LOCK:
+        state = dict(store.get_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY) or {})
+        if state.get("claimed_day") == run_day and state.get("status") == "succeeded":
+            return
+        state.setdefault("schema", "mcd-backup-schedule-state-v1")
+        state["pending_retry"] = {
+            "schema": "mcd-backup-schedule-deferred-v1", "run_day": run_day,
+            "reason": reason, "deferred_at": now_ts, "next_due": now_ts + 60.0,
+        }
+        store.put_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY, state)
+
+
+def _backup_schedule_retry_ready(store, run_day, now_ts):
+    state = store.get_runtime_sync(_BACKUP_SCHEDULE_STATE_KEY) or {}
+    if state.get("claimed_day") == run_day and state.get("status") == "succeeded":
+        return False
+    retry = state.get("pending_retry") or {}
+    return retry.get("run_day") != run_day or float(retry.get("next_due") or 0) <= now_ts
 
 
 def _backup_storage_probe_allowed(config: AgentConfig) -> tuple[bool, str]:
@@ -26184,35 +26211,39 @@ def run_loop(
         if config.backup_enabled and config.backup_schedule_enabled and not bool(
             getattr(config, "backup_cluster_enabled", False)
         ):
+            schedule_now = time.time()
             quiet_hour = max(0, min(23, int(config.backup_schedule_quiet_hour)))
             quiet_minute = max(0, min(59, int(getattr(config, "backup_schedule_quiet_minute", 0))))
-            quiet_window_min = max(1, min(180, int(config.backup_schedule_quiet_window_min)))
             interval_sec = max(300, int(config.backup_schedule_interval_sec))
             dt_local = datetime.now()
             start_today = dt_local.replace(hour=quiet_hour, minute=quiet_minute, second=0, microsecond=0)
-            in_quiet = start_today <= dt_local < (start_today + timedelta(minutes=quiet_window_min))
-            if in_quiet and (last_backup_schedule_ts == 0.0 or now - last_backup_schedule_ts >= interval_sec):
-                run_day = dt_local.strftime("%Y-%m-%d")
+            run_day = dt_local.strftime("%Y-%m-%d")
+            if (dt_local >= start_today
+                    and (last_backup_schedule_ts == 0.0 or schedule_now - last_backup_schedule_ts >= interval_sec)
+                    and _backup_schedule_retry_ready(store, run_day, schedule_now)):
                 if run_day == last_backup_schedule_day:
                     # Already executed (or skipped by completed state) for current daily slot.
                     pass
                 elif backup_thread is not None and backup_thread.is_alive():
+                    _backup_schedule_defer(store, run_day, schedule_now, "worker_active")
                     logging.info("backup schedule: previous run still active, skip this slot")
                 elif _backup_done_for_local_date(config, dt_local):
                     logging.info("backup schedule: successful backup for %s already exists, skip", run_day)
                     last_backup_schedule_day = run_day
-                    last_backup_schedule_ts = now
+                    last_backup_schedule_ts = schedule_now
                 else:
                     if backup_lock_active(config):
+                        _backup_schedule_defer(store, run_day, schedule_now, "lock_active")
                         logging.info("backup schedule: active backup lock, skip %s", run_day)
                         continue
-                    if not _backup_schedule_claim(store, run_day, now, max(900.0, float(interval_sec))):
+                    if not _backup_schedule_claim(store, run_day, schedule_now, max(900.0, float(interval_sec))):
+                        _backup_schedule_defer(store, run_day, schedule_now, "claim_active_or_completed")
                         logging.info("backup schedule: durable claim already exists for %s", run_day)
                         continue
-                    def _backup_worker() -> None:
+                    def _backup_worker(run_day=run_day, backup_config=config) -> None:
                         try:
                             _backup_schedule_receipt(store, run_day, "running", time.time(), "backup started")
-                            res = backup_run(config, None)
+                            res = backup_run(backup_config, None)
                             _backup_schedule_receipt(store, run_day, "succeeded" if res.ok else "failed", time.time(), res.message)
                             if res.ok:
                                 logging.info("backup schedule: %s", res.message)
@@ -26223,7 +26254,7 @@ def run_loop(
                             logging.warning("backup schedule failed: %s", e)
                     backup_thread = threading.Thread(target=_backup_worker, name="mcd-backup", daemon=True)
                     backup_thread.start()
-                    last_backup_schedule_ts = now
+                    last_backup_schedule_ts = schedule_now
                     last_backup_schedule_day = run_day
 
         # Normal daemon runs use the independent state worker below.  Keep the
