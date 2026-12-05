@@ -7282,6 +7282,26 @@ def _segment_failure_blocked_ids(store: "TaskStore", root: str) -> set[int]:
     }
 
 
+def _refresh_active_segment_blockers(store, root, cycle_id, logical_snapshot):
+    """Refresh expiring policy only after an authoritative logical scan."""
+    if not cycle_id or logical_snapshot.get("status") != "ok":
+        return None
+    failure = _segment_failure_blocked_ids(store, root)
+    logical = logical_issue_blocked_segment_ids(logical_snapshot)
+    with _SCHEDULER_RUNTIME_LOCK:
+        cycle = store.get_runtime_sync(_segment_cycle_key(root)) or {}
+        context = store.get_runtime_sync(_segment_dispatch_context_key(root)) or {}
+        if (cycle.get("cycle_id") != cycle_id or context.get("cycle_id") != cycle_id
+                or cycle.get("status") != "active"):
+            return None
+        updated = dict(context)
+        updated.update(blocked_ids=sorted(failure | logical),
+                       failure_blocked_ids=sorted(failure), logical_blocked_ids=sorted(logical),
+                       blockers_checked_at=time.time())
+        store.put_runtime_sync(_segment_dispatch_context_key(root), updated)
+    return failure, logical
+
+
 def _log_segment_failure_cooldown(root: str, segment_id: int, count: int | None = None) -> None:
     key = (str(root), int(segment_id))
     now_ts = time.time()
@@ -21504,6 +21524,14 @@ def run_loop(
             root = str(getattr(inst, "root", "") or "").strip()
             db = MauticDB(getattr(inst, "db"))
             now_utc = datetime.now(timezone.utc)
+            if admitted_at is not None:
+                cycle = store.get_runtime_sync(_segment_cycle_key(root)) or {}
+                logical_snapshot = scan_install_logical_issues(config, inst, runtime_store=store)
+                blockers = _refresh_active_segment_blockers(
+                    store, root, cycle.get("cycle_id"), logical_snapshot
+                )
+                if blockers is not None:
+                    segment_failure_blocked_sets[root], segment_logical_issue_blocked_sets[root] = blockers
             sql_ctx = campaign_sql_time_context(
                 now_utc,
                 getattr(inst, "mautic_timezone", None),
