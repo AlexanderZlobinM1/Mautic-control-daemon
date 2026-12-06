@@ -1,5 +1,13 @@
 # Алгоритм MCD: admission и dispatch сегментов
 
+При maintenance новые admission-проходы не строятся. Persisted refill всегда
+доходит до Event.wait, включая pause/backup/route guards. Lifecycle и control
+продолжают работать независимо. Wall-clock во время maintenance сохраняет
+очередь без повторных deferred receipts; отказ admission вне паузы повторяется
+не чаще чем через 5 секунд с исходными due/anchor и durable admission_retry_at. Основной
+paused dispatcher ждёт событие либо таймер не менее 5 секунд и затем снова
+проверяет паузу; снятие maintenance возвращает обычную обработку очередей.
+
 Время изменения настройки фиксируется по событию редактирования, а не по
 попытке доставки. Повтор неизменённого pending, в том числе после перезапуска,
 не обновляет timestamps и revisions полей. Если оператор изменил ещё одно

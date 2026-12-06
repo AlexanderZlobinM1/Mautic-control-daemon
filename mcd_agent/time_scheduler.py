@@ -19,6 +19,7 @@ STATE_SCHEMA = "mcd-wall-clock-schedule-v1"
 STATE_PREFIX = "wall_clock_schedule:"
 MIN_INTERVAL_SEC = 1
 ANCHOR_QUANTUM_SEC = 60
+ADMISSION_RETRY_SEC = 5.0
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,11 @@ def record_deferred(
     reason: str,
 ) -> dict[str, Any]:
     next_state = dict(state)
+    # Retain the original due/anchor while bounding refused admission retries.
+    if reason == "admission_unavailable":
+        next_state["admission_retry_at"] = float(now_ts) + ADMISSION_RETRY_SEC
+    else:
+        next_state.pop("admission_retry_at", None)
     next_state["deferred_count"] = int(next_state.get("deferred_count", 0) or 0) + 1
     next_state["last_receipt"] = {
         "event": "deferred",
@@ -164,6 +170,7 @@ def record_terminal(
     due = float(due_ts)
     periods = max(1, int(math.floor(max(0.0, float(now_ts) - due) / interval)) + 1)
     next_due = due + float(periods * interval)
+    next_state.pop("admission_retry_at", None)
     next_state["last_due"] = due
     next_state["last_dispatch_at"] = float(now_ts)
     next_state["next_due"] = max(next_due, anchor)
@@ -209,6 +216,8 @@ class WallClockDispatcher:
             if not is_due(state, now):
                 if state != raw:
                     self.store.put_runtime_sync(key, state)
+                continue
+            if now < float(state.get("admission_retry_at") or 0.0):
                 continue
             due_ts = float(state.get("next_due") or now)
             try:
