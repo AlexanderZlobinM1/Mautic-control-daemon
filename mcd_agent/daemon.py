@@ -20993,6 +20993,15 @@ def _scheduler_install_is_runnable(inst: object, *, now_ts: float | None = None)
     return False
 
 
+def _scheduler_maintenance_paused(config: AgentConfig) -> bool:
+    """Avoid planning new admissions while the existing maintenance fence is closed."""
+
+    try:
+        return scheduler_pause_path(config).exists()
+    except OSError:
+        return True
+
+
 def _scheduler_runnable_installs(installs: Iterable[object]) -> list[object]:
     """Return only roots that can safely render local scheduler commands."""
 
@@ -22085,7 +22094,7 @@ def run_loop(
                 state = store.get_runtime_sync(_segment_cycle_key(root)) or {}
                 active = isinstance(state, Mapping) and str(state.get("status") or "").lower() == "active"
                 admitted_at = float(state.get("admitted_at") or 0.0) if active else None
-                if not active and root not in plan_futures:
+                if not active and root not in plan_futures and not _scheduler_maintenance_paused(config):
                     next_cycle_due_at = _segment_next_cycle_due_at(state)
                     last_submitted = float(plan_last_submitted.get(root, 0.0) or 0.0)
                     completed_since_plan = next_cycle_due_at > last_submitted
@@ -22860,11 +22869,12 @@ def run_loop(
                 if now_error - last_error_log >= 30.0:
                     last_error_log = now_error
                     logging.warning("ordinary persisted refill worker failed: %s", exc)
-            if _test_stop_event is not None:
-                _test_stop_event.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
-            else:
-                ordinary_refill_wakeup.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
-            ordinary_refill_wakeup.clear()
+            finally:
+                if _test_stop_event is not None:
+                    _test_stop_event.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
+                else:
+                    ordinary_refill_wakeup.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
+                ordinary_refill_wakeup.clear()
         _scheduler_clear_refill_priority_notifier(_note_refill_priority)
 
     recurring_segment_priority_loop = _RecurringSegmentPriorityLoop(priority_executor)
@@ -24365,6 +24375,8 @@ def run_loop(
         ):
             now_wall = time.time()
             try:
+                if _scheduler_maintenance_paused(config):
+                    continue
                 if now_wall - wall_clock_specs_refreshed_at >= 5.0:
                     wall_clock_specs = _wall_clock_specs_snapshot()
                     wall_clock_specs_refreshed_at = now_wall
@@ -24379,7 +24391,8 @@ def run_loop(
                         )
             except Exception as exc:
                 logging.warning("wall-clock task dispatcher failed: %s", exc)
-            wall_clock_stop_event.wait(max(0.2, min(1.0, float(getattr(config, "dispatch_interval_sec", 1) or 1))))
+            finally:
+                wall_clock_stop_event.wait(max(0.2, min(1.0, float(getattr(config, "dispatch_interval_sec", 1) or 1))))
 
     def _run_scheduler_with_missing_root_guard(name: str, worker: Callable[[], None]) -> None:
         """Restart a scheduler lane only for a discovery/render disappearance race."""
@@ -25839,7 +25852,7 @@ def run_loop(
         # barrier.
         active_persisted_cycle_roots = set()
         plan_installs = list(installs)
-        if now >= next_plan_refresh_at:
+        if now >= next_plan_refresh_at and not _scheduler_maintenance_paused(config):
             active_persisted_cycle_roots = _active_persisted_segment_cycle_roots(
                 store,
                 [str(getattr(inst, "root", "") or "") for inst in installs],
@@ -27561,164 +27574,169 @@ def run_loop(
         cluster_import_allowed = cluster_route_allows(config, "import")
         cluster_cache_allowed = cluster_route_allows(config, "cache")
 
-        priority_pending_roots = {
-            root
-            for root in {str(getattr(inst, "root", "") or "").strip() for inst in installs}
-            if root
-            and (
-                max(0, int(import_pending_cache.get(root, 0) or 0)) > 0
-                or bool(campaign_trigger_prio_rings.get(root))
-                or bool(campaign_trigger_reg_rings.get(root))
-                or bool(campaign_rebuild_prio_rings.get(root))
-                or bool(campaign_rebuild_reg_rings.get(root))
-                or bool(campaign_super_candidates.get(root))
-                or bool(campaign_super_rings.get(root))
-            )
-        }
-        # A durable static-priority lane is also a shared-slot priority
-        # consumer. Keep one shared slot available for its first leaf after
-        # the stronger super lane has produced successful coverage; otherwise
-        # a continuously refreshed ordinary segment ring can starve the
-        # cross-lane handoff forever.
-        priority_pending_roots.update(
-            _scheduler_static_priority_pending_roots(
-                store,
-                (str(getattr(inst, "root", "") or "") for inst in installs),
-            )
-        )
-        # Persisted ordinary cycles are an executable queue even while their
-        # volatile planner rings are intentionally empty. Refresh this
-        # read-only projection on every dispatch tick so the refill worker's
-        # roots remain visible to the same host-wide round-robin/fairness gate
-        # between heavyweight plan refreshes.
-        persisted_pending_dispatch_roots = _scheduler_persisted_pending_roots(
-            store,
-            [str(getattr(inst, "root", "") or "") for inst in installs],
-        )
-        pending_roots = _scheduler_pending_roots(
-            installs,
-            priority_pending_roots=priority_pending_roots,
-            persisted_pending_roots=persisted_pending_dispatch_roots,
-            ring_maps=(
-                segment_sql_long_rings,
-                segment_sql_rings,
-                segment_resume_rings,
-                segment_prio_rings,
-                segment_reg_rings,
-            ),
-        )
-        _set_scheduler_priority_pending_roots(priority_pending_roots)
-        pending_import_roots = {
-            str(getattr(inst, "root", "") or "").strip()
-            for inst in installs
-            if str(getattr(inst, "root", "") or "").strip()
-            and max(0, int(import_pending_cache.get(str(getattr(inst, "root", "") or "").strip(), 0) or 0)) > 0
-        }
-        import_pending_order[:] = [root for root in import_pending_order if root in pending_import_roots]
-        for inst in installs:
-            root = str(getattr(inst, "root", "") or "").strip()
-            if root and root in pending_import_roots and root not in import_pending_order:
-                import_pending_order.append(root)
-        dispatch_installs = _pending_import_first_dispatch_installs(
-            _priority_interleaved_dispatch_installs(
-                _rotated_dispatch_installs(installs, dispatch_instance_cursor),
-                config,
-            ),
-            import_pending_cache,
-            import_pending_order,
-        )
-        for progressed_root in _take_scheduler_fairness_claimed_roots():
-            scheduler_pending_since_by_root.pop(progressed_root, None)
-        dispatch_installs, promoted_roots = _fairness_watchdog_dispatch_installs(
-            dispatch_installs,
-            pending_roots=pending_roots,
-            pending_since_by_root=scheduler_pending_since_by_root,
-            now_ts=now,
-            watchdog_sec=int(getattr(config, "scheduler_fairness_watchdog_sec", 300) or 300),
-        )
-        shared_ready_roots = [
-            str(getattr(inst, "root", "") or "").strip()
-            for inst in dispatch_installs
-            if str(getattr(inst, "root", "") or "").strip() in pending_roots
-        ]
-        shared_worker_slots = max(
-            1,
-            int(getattr(config, "scheduler_host_max_parallel", 0) or 0),
-            int(getattr(config, "jobs_max_workers", 0) or 0),
-        )
-        persisted_fairness = store.get_runtime_sync("scheduler_fairness_state") or {}
-        persisted_distribution_cursor = None
-        if isinstance(persisted_fairness, Mapping):
-            try:
-                persisted_distribution_cursor = int(
-                    persisted_fairness.get("shared_distribution_cursor")
+        if dispatch_pause:
+            # Keep durable queues and fairness cursors intact. Lifecycle/control
+            # workers continue independently; no per-root admission work is due.
+            dispatch_installs = []
+        else:
+            priority_pending_roots = {
+                root
+                for root in {str(getattr(inst, "root", "") or "").strip() for inst in installs}
+                if root
+                and (
+                    max(0, int(import_pending_cache.get(root, 0) or 0)) > 0
+                    or bool(campaign_trigger_prio_rings.get(root))
+                    or bool(campaign_trigger_reg_rings.get(root))
+                    or bool(campaign_rebuild_prio_rings.get(root))
+                    or bool(campaign_rebuild_reg_rings.get(root))
+                    or bool(campaign_super_candidates.get(root))
+                    or bool(campaign_super_rings.get(root))
                 )
-            except (TypeError, ValueError):
-                persisted_distribution_cursor = None
-        _set_scheduler_distribution_roots(
-            shared_ready_roots,
-            worker_slots=shared_worker_slots,
-            cursor=(
-                persisted_distribution_cursor
-                if not _SCHEDULER_DISTRIBUTION_READY_ROOTS
-                else None
-            ),
-        )
-        _set_scheduler_important_pending_roots(set())
-        for ready_root in dict.fromkeys(shared_ready_roots):
-            _refresh_scheduler_important_root(store, ready_root)
-        _set_scheduler_fairness_promoted_roots(promoted_roots)
-        promoted_signature = frozenset(promoted_roots)
-        oldest_wait_sec = max(
-            [max(0, int(now - started_at)) for started_at in scheduler_pending_since_by_root.values()],
-            default=0,
-        )
-        if _fairness_promotion_log_due(
-            promoted_roots,
-            scheduler_last_promoted_roots,
-            now_ts=now,
-            next_log_at=scheduler_next_fairness_log_at,
-        ):
-            logging.warning(
-                "scheduler fairness watchdog promoted roots count=%s oldest_wait_sec=%s sample=%s",
-                len(promoted_roots),
-                oldest_wait_sec,
-                ",".join(promoted_roots[:3]),
+            }
+            # A durable static-priority lane is also a shared-slot priority
+            # consumer. Keep one shared slot available for its first leaf after
+            # the stronger super lane has produced successful coverage; otherwise
+            # a continuously refreshed ordinary segment ring can starve the
+            # cross-lane handoff forever.
+            priority_pending_roots.update(
+                _scheduler_static_priority_pending_roots(
+                    store,
+                    (str(getattr(inst, "root", "") or "") for inst in installs),
+                )
             )
-            scheduler_next_fairness_log_at = now + 3600
-        elif not promoted_signature:
-            scheduler_next_fairness_log_at = 0.0
-        scheduler_last_promoted_roots = promoted_signature
-        store.put_runtime_sync(
-            "scheduler_fairness_state",
-            {
-                "version": 2,
-                "updated_at": float(now),
-                "host_limit": max(0, int(getattr(config, "scheduler_host_max_parallel", 0) or 0)),
-                "emergency_reserved_slots": max(
-                    0,
-                    int(getattr(config, "scheduler_emergency_reserved_slots", 1) or 0),
+            # Persisted ordinary cycles are an executable queue even while their
+            # volatile planner rings are intentionally empty. Refresh this
+            # read-only projection on every dispatch tick so the refill worker's
+            # roots remain visible to the same host-wide round-robin/fairness gate
+            # between heavyweight plan refreshes.
+            persisted_pending_dispatch_roots = _scheduler_persisted_pending_roots(
+                store,
+                [str(getattr(inst, "root", "") or "") for inst in installs],
+            )
+            pending_roots = _scheduler_pending_roots(
+                installs,
+                priority_pending_roots=priority_pending_roots,
+                persisted_pending_roots=persisted_pending_dispatch_roots,
+                ring_maps=(
+                    segment_sql_long_rings,
+                    segment_sql_rings,
+                    segment_resume_rings,
+                    segment_prio_rings,
+                    segment_reg_rings,
                 ),
-                "instance_limit": max(0, int(getattr(config, "scheduler_instance_max_parallel", 0) or 0)),
-                "pending_roots": sorted(pending_roots),
-                "priority_pending_roots": sorted(priority_pending_roots),
-                "important_pending_roots": sorted(_SCHEDULER_IMPORTANT_PENDING_ROOTS),
-                "shared_distribution_roots": list(_SCHEDULER_DISTRIBUTION_READY_ROOTS),
-                "shared_distribution_cursor": int(_SCHEDULER_DISTRIBUTION_CURSOR),
-                "promoted_roots": promoted_roots,
-                "reserved_roots": promoted_roots[:1],
-                "oldest_wait_sec": oldest_wait_sec,
-            },
-        )
-        if dispatch_installs:
-            dispatch_instance_cursor = (dispatch_instance_cursor + 1) % len(dispatch_installs)
-        recurring_segment_priority_loop.update(
-            config=config,
-            installs=list(dispatch_installs),
-            store=store,
-            running=running,
-            enabled=cluster_cron_allowed,
-        )
+            )
+            _set_scheduler_priority_pending_roots(priority_pending_roots)
+            pending_import_roots = {
+                str(getattr(inst, "root", "") or "").strip()
+                for inst in installs
+                if str(getattr(inst, "root", "") or "").strip()
+                and max(0, int(import_pending_cache.get(str(getattr(inst, "root", "") or "").strip(), 0) or 0)) > 0
+            }
+            import_pending_order[:] = [root for root in import_pending_order if root in pending_import_roots]
+            for inst in installs:
+                root = str(getattr(inst, "root", "") or "").strip()
+                if root and root in pending_import_roots and root not in import_pending_order:
+                    import_pending_order.append(root)
+            dispatch_installs = _pending_import_first_dispatch_installs(
+                _priority_interleaved_dispatch_installs(
+                    _rotated_dispatch_installs(installs, dispatch_instance_cursor),
+                    config,
+                ),
+                import_pending_cache,
+                import_pending_order,
+            )
+            for progressed_root in _take_scheduler_fairness_claimed_roots():
+                scheduler_pending_since_by_root.pop(progressed_root, None)
+            dispatch_installs, promoted_roots = _fairness_watchdog_dispatch_installs(
+                dispatch_installs,
+                pending_roots=pending_roots,
+                pending_since_by_root=scheduler_pending_since_by_root,
+                now_ts=now,
+                watchdog_sec=int(getattr(config, "scheduler_fairness_watchdog_sec", 300) or 300),
+            )
+            shared_ready_roots = [
+                str(getattr(inst, "root", "") or "").strip()
+                for inst in dispatch_installs
+                if str(getattr(inst, "root", "") or "").strip() in pending_roots
+            ]
+            shared_worker_slots = max(
+                1,
+                int(getattr(config, "scheduler_host_max_parallel", 0) or 0),
+                int(getattr(config, "jobs_max_workers", 0) or 0),
+            )
+            persisted_fairness = store.get_runtime_sync("scheduler_fairness_state") or {}
+            persisted_distribution_cursor = None
+            if isinstance(persisted_fairness, Mapping):
+                try:
+                    persisted_distribution_cursor = int(
+                        persisted_fairness.get("shared_distribution_cursor")
+                    )
+                except (TypeError, ValueError):
+                    persisted_distribution_cursor = None
+            _set_scheduler_distribution_roots(
+                shared_ready_roots,
+                worker_slots=shared_worker_slots,
+                cursor=(
+                    persisted_distribution_cursor
+                    if not _SCHEDULER_DISTRIBUTION_READY_ROOTS
+                    else None
+                ),
+            )
+            _set_scheduler_important_pending_roots(set())
+            for ready_root in dict.fromkeys(shared_ready_roots):
+                _refresh_scheduler_important_root(store, ready_root)
+            _set_scheduler_fairness_promoted_roots(promoted_roots)
+            promoted_signature = frozenset(promoted_roots)
+            oldest_wait_sec = max(
+                [max(0, int(now - started_at)) for started_at in scheduler_pending_since_by_root.values()],
+                default=0,
+            )
+            if _fairness_promotion_log_due(
+                promoted_roots,
+                scheduler_last_promoted_roots,
+                now_ts=now,
+                next_log_at=scheduler_next_fairness_log_at,
+            ):
+                logging.warning(
+                    "scheduler fairness watchdog promoted roots count=%s oldest_wait_sec=%s sample=%s",
+                    len(promoted_roots),
+                    oldest_wait_sec,
+                    ",".join(promoted_roots[:3]),
+                )
+                scheduler_next_fairness_log_at = now + 3600
+            elif not promoted_signature:
+                scheduler_next_fairness_log_at = 0.0
+            scheduler_last_promoted_roots = promoted_signature
+            store.put_runtime_sync(
+                "scheduler_fairness_state",
+                {
+                    "version": 2,
+                    "updated_at": float(now),
+                    "host_limit": max(0, int(getattr(config, "scheduler_host_max_parallel", 0) or 0)),
+                    "emergency_reserved_slots": max(
+                        0,
+                        int(getattr(config, "scheduler_emergency_reserved_slots", 1) or 0),
+                    ),
+                    "instance_limit": max(0, int(getattr(config, "scheduler_instance_max_parallel", 0) or 0)),
+                    "pending_roots": sorted(pending_roots),
+                    "priority_pending_roots": sorted(priority_pending_roots),
+                    "important_pending_roots": sorted(_SCHEDULER_IMPORTANT_PENDING_ROOTS),
+                    "shared_distribution_roots": list(_SCHEDULER_DISTRIBUTION_READY_ROOTS),
+                    "shared_distribution_cursor": int(_SCHEDULER_DISTRIBUTION_CURSOR),
+                    "promoted_roots": promoted_roots,
+                    "reserved_roots": promoted_roots[:1],
+                    "oldest_wait_sec": oldest_wait_sec,
+                },
+            )
+            if dispatch_installs:
+                dispatch_instance_cursor = (dispatch_instance_cursor + 1) % len(dispatch_installs)
+            recurring_segment_priority_loop.update(
+                config=config,
+                installs=list(dispatch_installs),
+                store=store,
+                running=running,
+                enabled=cluster_cron_allowed,
+            )
         for inst in _iter_instances_with_root_dispatch_gate(
             dispatch_installs,
             busy_roots=main_dispatch_busy_roots,
@@ -30052,7 +30070,9 @@ def run_loop(
             _SEGMENT_DISPATCH_WAKEUP = None
             _ORDINARY_REFILL_WAKEUP = None
             return
-        segment_dispatch_wakeup.wait(timeout=max(0.1, float(config.dispatch_interval_sec)))
+        segment_dispatch_wakeup.wait(
+            timeout=max(5.0 if dispatch_pause else 0.1, float(config.dispatch_interval_sec))
+        )
         segment_dispatch_wakeup.clear()
 
     maintenance_cleanup_stop.set()

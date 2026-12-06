@@ -1,3 +1,6 @@
+## 1.7.93 - 2026-12-06
+- Wait on every persisted-refill exit path, including maintenance/backup pauses and denied cron routes. Skip new maintenance admission rounds without changing durable queues; bound refused wall-clock admission retries while preserving due anchors and lifecycle monitoring.
+
 ## 1.7.92 - 2026-12-05
 - Catch up a due daily backup after its preferred window closes. Persist deferred lock/worker/claim retries with a 60-second next_due, retain interval checks, and keep successful daily claims across restarts.
 

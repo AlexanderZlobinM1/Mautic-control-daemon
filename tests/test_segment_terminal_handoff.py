@@ -18,7 +18,7 @@ def _observer_submission():
 
 
 @pytest.mark.parametrize("completion", [(True, None), (False, "mautic_failed"), (True, "zero_changes")])
-def test_terminal_completion_wakes_next_plan_without_minute_or_duplicate(completion):
+def test_terminal_completion_wakes_next_plan_without_minute_or_duplicate(completion, tmp_path):
     state = {"status": "active", "cycle_id": "first", "updated_at": 120.0}
     inst = SimpleNamespace(root="/sandbox/instance", db=object())
     store = SimpleNamespace(get_runtime_sync=lambda _: state)
@@ -28,6 +28,7 @@ def test_terminal_completion_wakes_next_plan_without_minute_or_duplicate(complet
     namespace = dict(vars(daemon))
     namespace.update(
         store=store, installs=[inst], futures={}, plan_futures=futures,
+        config=SimpleNamespace(scheduler_pause_flag_path=str(tmp_path / "scheduler.pause")),
         plan_last_submitted=last_submitted, plan_executor=planner,
         _plan_terminal_root=lambda _: None, _scheduler_runnable_installs=lambda items: items,
         now_observer=121.5, open_plan_tick=False, current_plan_tick=120.0, open_observer_tick=False,
@@ -70,3 +71,15 @@ def test_terminal_completion_wakes_next_plan_without_minute_or_duplicate(complet
     namespace.update(now_observer=181.1, open_plan_tick=False)
     exec(submission, namespace)
     assert planner.submit.call_count == 3
+
+    # Maintenance holds the next admission without consuming its completion.
+    futures.clear()
+    state.update(cycle_id="third", updated_at=182.0)
+    namespace["now_observer"] = 182.1
+    pause = tmp_path / "scheduler.pause"
+    pause.touch()
+    exec(submission, namespace)
+    assert planner.submit.call_count == 3
+    pause.unlink()
+    exec(submission, namespace)
+    assert planner.submit.call_count == 4
