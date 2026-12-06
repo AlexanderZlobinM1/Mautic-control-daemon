@@ -1,3 +1,6 @@
+## 1.7.94 - 2026-12-06
+- Resolve ordinary dependency-chain tiers from one normalized cycle snapshot per lookup, avoiding repeated normalization of every baseline for every candidate on large instances. Preserve tier/ancestor guards and fresh-state behavior.
+
 ## 1.7.93 - 2026-12-06
 - Wait on every persisted-refill exit path, including maintenance/backup pauses and denied cron routes. Skip new maintenance admission rounds without changing durable queues; bound refused wall-clock admission retries while preserving due anchors and lifecycle monitoring.
 

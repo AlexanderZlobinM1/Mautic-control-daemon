@@ -714,20 +714,26 @@ def reconcile_active_claims(
     return state, released
 
 
+def cycle_item_tiers(raw: Mapping[str, Any] | None) -> dict[int, str]:
+    """Project all durable tiers from one normalized snapshot, without caching."""
+
+    state = normalize_state(raw)
+    important = set(state["important_items"])
+    remaining = set(state["remaining_items"])
+    return {
+        sid: "remaining" if sid in remaining and sid not in important else "important"
+        for sid in normalize_ids([*state["items"], *state["follow_up"]])
+    }
+
+
 def cycle_item_tier(raw: Mapping[str, Any] | None, entity_id: object) -> str | None:
     """Return the durable tier for one admitted ordinary item."""
 
-    state = normalize_state(raw)
+    tiers = cycle_item_tiers(raw)
     try:
-        sid = int(entity_id)
+        return tiers.get(int(entity_id))
     except (TypeError, ValueError):
         return None
-    if sid in set(normalize_ids(state.get("important_items"))):
-        return "important"
-    if sid in set(normalize_ids(state.get("remaining_items"))):
-        return "remaining"
-    items = set(normalize_ids(state.get("items"))) | set(normalize_ids(state.get("follow_up")))
-    return "important" if sid in items else None
 
 
 def pending_important_ids(raw: Mapping[str, Any] | None) -> set[int]:

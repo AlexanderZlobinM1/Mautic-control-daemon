@@ -178,6 +178,7 @@ from mcd_agent.segment_admission import (
     manual_terminal as _segment_cycle_manual_terminal_state,
     active_cycle_follow_up_rows as _active_cycle_follow_up_rows,
     cycle_item_tier as _segment_cycle_item_tier,
+    cycle_item_tiers as _segment_cycle_item_tiers,
     never_built_ids as _never_built_segment_ids,
     ordinary_snapshot_order as _ordinary_segment_snapshot_order,
     normalize_ids as _normalize_segment_ids,
@@ -5333,14 +5334,7 @@ def _segment_chain_from_dispatch_context(
     fail-closed path for a partially upgraded cycle state.
     """
 
-    candidates = []
-    for raw_id in candidate_ids:
-        try:
-            sid = int(raw_id)
-        except (TypeError, ValueError):
-            continue
-        if sid > 0 and sid not in candidates:
-            candidates.append(sid)
+    candidates = _normalize_segment_ids(candidate_ids)
     if int(entity_id) not in candidates or not hasattr(store, "get_runtime_sync"):
         return [int(entity_id)]
     context, major, parents_by_child, children_by_parent = _segment_dispatch_context_parts(store, root)
@@ -5350,12 +5344,13 @@ def _segment_chain_from_dispatch_context(
             cycle_state = store.get_runtime_sync(_segment_cycle_key(str(root)))
         except Exception:
             cycle_state = None
-        owner_tier = _segment_cycle_item_tier(cycle_state, int(entity_id))
+        cycle_tiers = _segment_cycle_item_tiers(cycle_state)
+        owner_tier = cycle_tiers.get(int(entity_id))
         if owner_tier in {"important", "remaining"}:
             eligible_ids = {
                 int(sid)
                 for sid in candidates
-                if _segment_cycle_item_tier(cycle_state, int(sid)) == owner_tier
+                if cycle_tiers.get(int(sid)) == owner_tier
             }
             # A required pending ancestor is part of the owner's executable
             # closure even if an older persisted state failed to classify it
