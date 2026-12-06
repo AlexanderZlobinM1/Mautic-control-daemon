@@ -1,5 +1,11 @@
 # Алгоритм MCD: admission и dispatch сегментов
 
+При построении ordinary dependency chain карта important/remaining вычисляется
+один раз для выбранного cycle snapshot. Проверки каждого кандидата используют
+эту карту без повторной нормализации всех baseline. Карта не кешируется между
+вызовами: изменение cycle/claim/guard читается штатным путём, порядок цепочек
+и добавление необходимых pending ancestors сохраняются.
+
 При maintenance новые admission-проходы не строятся. Persisted refill всегда
 доходит до Event.wait, включая pause/backup/route guards. Lifecycle и control
 продолжают работать независимо. Wall-clock во время maintenance сохраняет
