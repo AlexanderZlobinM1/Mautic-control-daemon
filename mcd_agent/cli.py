@@ -3090,12 +3090,6 @@ def main() -> int:
             scenario_resolver=None,
             inventory_rescan=None,
         )
-        if result.get("status") == "succeeded":
-            sync_patch_inventory_after_operation(
-                cfg,
-                reason="mautic-upgrade-scenario",
-                instance_uid=str(value.get("instance_uid") or ""),
-            )
         print("MCD_SCENARIO_RECEIPT=" + json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
         return 0 if result.get("status") in {"succeeded", "no_update_available"} else 1
 

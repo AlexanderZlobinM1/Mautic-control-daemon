@@ -226,10 +226,9 @@ def execute_generic_primitive(
 ) -> Mapping[str, Any]:
     """Execute one declared primitive without caller-controlled paths or argv.
 
-    Generic primitives reject caller-controlled paths, commands and secrets.
-    The Mautic upgrade scenario is the one typed exception: its input carries
-    only the target instance UID; MCD resolves every upgrade parameter and
-    artifact itself.
+    Published scenario commands accept only their rules-declared typed inputs.
+    MCD binds observed instance context and verified artifacts without owning
+    the scenario algorithm or constructing caller-controlled shell commands.
     """
     command = str((job.get("command") or {}).get("command_id") or "")
     capability = str((job.get("capability") or {}).get("capability_id") or "")
@@ -250,15 +249,6 @@ def execute_generic_primitive(
                     scenario_resolver=scenario_resolver,
                     inventory_rescan=inventory_rescan,
                 )
-                if result.get("status") == "succeeded":
-                    from mcd_agent.state_push import sync_patch_inventory_after_operation
-
-                    value = job.get("input") if isinstance(job.get("input"), Mapping) else {}
-                    sync_patch_inventory_after_operation(
-                        config,
-                        reason="mautic-upgrade-scenario",
-                        instance_uid=str(value.get("instance_uid") or ""),
-                    )
                 return result
     value = job.get("input")
     capability_id = str((job.get("capability") or {}).get("capability_id") or "")

@@ -606,6 +606,7 @@ class ExternalProcessPolicy:
         argv: list[str] | tuple[str, ...],
         cwd: str | Path,
         environment: Mapping[str, str] | None = None,
+        receipt_schema: str = "mcd-self-hosted-terminal-receipt-v2",
     ) -> dict[str, Any]:
         """Run a standalone scenario with its published typed CLI contract.
 
@@ -638,13 +639,15 @@ class ExternalProcessPolicy:
         )
         try:
             text = stdout.decode("utf-8").strip()
+            if len(text.splitlines()) != 1:
+                raise json.JSONDecodeError("expected one terminal line", text, 0)
             receipt = json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RunnerExecutionError(
                 "self_hosted_mcd_typed_receipt_invalid",
                 evidence={**evidence, "admission_stage": "typed_receipt_decode"},
             ) from exc
-        if not isinstance(receipt, Mapping) or receipt.get("schema") != "mcd-self-hosted-terminal-receipt-v2":
+        if not isinstance(receipt, Mapping) or receipt.get("schema") != receipt_schema:
             raise RunnerExecutionError(
                 "self_hosted_mcd_typed_receipt_schema_invalid",
                 evidence={**evidence, "admission_stage": "typed_receipt_schema"},
@@ -653,11 +656,15 @@ class ExternalProcessPolicy:
         status = str(receipt.get("status") or "")
         if completed.returncode != 0 or status != "succeeded":
             failure = _bounded_typed_failure(receipt)
-            raise RunnerExecutionError(
+            error = RunnerExecutionError(
                 failure["error_code"],
                 evidence={**evidence, "admission_stage": "typed_receipt_result", "runner_result": failure},
                 result=failure,
             )
+            # Keep the existing narrow error projection for old consumers;
+            # rules-driven consumers may forward the bounded terminal object.
+            error.terminal_receipt = result
+            raise error
         return {
             "status": "succeeded",
             "runner": result,

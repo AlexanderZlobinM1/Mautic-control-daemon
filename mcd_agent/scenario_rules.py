@@ -21,12 +21,7 @@ _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63}){0,2}$")
 _ALLOWED_TYPES = {"string", "semver", "path", "reference", "url"}
 _ALLOWED_AUTHORITIES = {"mcd_context", "published_closure"}
-_ALLOWED_FIELDS = {
-    "instance_uid", "application_root", "source_version", "install_type",
-    "run_as_user", "php_bin", "health_url", "composer_bin", "run_id",
-    "scenario_catalog", "patch_catalog", "zip_artifact_catalog",
-    "scenario_cache", "patch_cache", "zip_artifact_cache", "target_version",
-}
+_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class ScenarioRulesError(ValueError):
@@ -50,7 +45,7 @@ def _text(value: Any, code: str, maximum: int = 512) -> str:
 
 
 def _sha(value: Any, code: str) -> str:
-    raw = _text(value, code, 64).lower()
+    raw = _text(value, code, 71).lower()
     if raw.startswith("sha256:"):
         raw = raw[7:]
     if not _SHA_RE.fullmatch(raw):
@@ -60,7 +55,7 @@ def _sha(value: Any, code: str) -> str:
 
 def _safe_relative(value: Any, code: str) -> str:
     path = Path(_text(value, code, 512))
-    if path.is_absolute() or ".." in path.parts:
+    if path.is_absolute() or not path.parts or ".." in path.parts:
         raise ScenarioRulesError(code)
     return path.as_posix()
 
@@ -71,7 +66,7 @@ def _arg(value: Any, code: str) -> dict[str, Any]:
         raise ScenarioRulesError(code)
     name = _text(item["name"], code, 64)
     flag = _text(item["flag"], code, 128)
-    if not re.fullmatch(r"--[a-z][a-z0-9-]{0,63}", flag) or item["type"] not in _ALLOWED_TYPES:
+    if not _FIELD_RE.fullmatch(name) or not re.fullmatch(r"--[a-z][a-z0-9-]{0,63}", flag) or item["type"] not in _ALLOWED_TYPES:
         raise ScenarioRulesError(code)
     return {"name": name, "flag": flag, "type": item["type"]}
 
@@ -111,11 +106,11 @@ def validate_rules(value: Mapping[str, Any]) -> dict[str, Any]:
         item = _mapping(provider, "scenario_rules_provider_invalid")
         _text(item.get("id"), "scenario_rules_provider_invalid", 64)
         fields = item.get("fields")
-        if not isinstance(fields, list) or any(field not in _ALLOWED_FIELDS for field in fields):
+        if not isinstance(fields, list) or any(not isinstance(field, str) or not _FIELD_RE.fullmatch(field) for field in fields):
             raise ScenarioRulesError("scenario_rules_provider_invalid")
     bindings = _mapping(context.get("bindings"), "scenario_rules_bindings_invalid")
     for name, source in bindings.items():
-        if name not in _ALLOWED_FIELDS or not isinstance(source, str) or any(not _PROVIDER_RE.fullmatch(part) for part in source.split("|")):
+        if not _FIELD_RE.fullmatch(name) or not isinstance(source, str) or any(not _PROVIDER_RE.fullmatch(part) for part in source.split("|")):
             raise ScenarioRulesError("scenario_rules_binding_invalid")
     translation = _mapping(root.get("argv_translation"), "scenario_rules_argv_invalid")
     executable = _mapping(translation.get("executable"), "scenario_rules_executable_invalid")
@@ -134,11 +129,38 @@ def validate_rules(value: Mapping[str, Any]) -> dict[str, Any]:
             if not isinstance(item["flag"], str) or not item["flag"].startswith("--") or item["type"] not in _ALLOWED_TYPES:
                 raise ScenarioRulesError("scenario_rules_argv_binding_invalid")
             source = str(item["from"])
-            if not source.startswith("context.") or source[8:] not in _ALLOWED_FIELDS or item["authority"] not in _ALLOWED_AUTHORITIES:
+            if not source.startswith("context.") or source[8:] not in bindings or item["authority"] not in _ALLOWED_AUTHORITIES:
                 raise ScenarioRulesError("scenario_rules_argv_binding_invalid")
+    applicability = root.get("applicability", {})
+    if not isinstance(applicability, Mapping) or set(applicability) - {"minimum_agent_version", "conditions"}:
+        raise ScenarioRulesError("scenario_rules_applicability_invalid")
+    if "minimum_agent_version" in applicability and not _SEMVER_RE.fullmatch(str(applicability["minimum_agent_version"])):
+        raise ScenarioRulesError("scenario_rules_applicability_invalid")
+    conditions = applicability.get("conditions", [])
+    if not isinstance(conditions, list) or len(conditions) > 32:
+        raise ScenarioRulesError("scenario_rules_applicability_invalid")
+    for condition in conditions:
+        if not isinstance(condition, Mapping) or not isinstance(condition.get("from"), str) or not _PROVIDER_RE.fullmatch(condition["from"]):
+            raise ScenarioRulesError("scenario_rules_applicability_invalid")
+        if condition.get("type") == "semver":
+            if set(condition) - {"from", "type", "minimum", "maximum_exclusive"} or not any(key in condition for key in ("minimum", "maximum_exclusive")):
+                raise ScenarioRulesError("scenario_rules_applicability_invalid")
+            if any(not _SEMVER_RE.fullmatch(str(condition[key])) for key in ("minimum", "maximum_exclusive") if key in condition):
+                raise ScenarioRulesError("scenario_rules_applicability_invalid")
+        elif condition.get("type") == "string":
+            if set(condition) != {"from", "type", "one_of"} or not isinstance(condition.get("one_of"), list) or not condition["one_of"] or any(not isinstance(item, str) for item in condition["one_of"]):
+                raise ScenarioRulesError("scenario_rules_applicability_invalid")
+        else:
+            raise ScenarioRulesError("scenario_rules_applicability_invalid")
     receipt = _mapping(root.get("receipt"), "scenario_rules_receipt_invalid")
-    if receipt.get("schema") != "mcd-self-hosted-terminal-receipt-v2" or receipt.get("source") != "stdout" or receipt.get("framing") != "single-json-line":
+    if not isinstance(receipt.get("schema"), str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,127}", receipt["schema"]) or receipt.get("source") != "stdout" or receipt.get("framing") != "single-json-line":
         raise ScenarioRulesError("scenario_rules_receipt_invalid")
+    execution = root.get("execution")
+    if execution is not None:
+        if not isinstance(execution, Mapping) or set(execution) != {"replay_policy", "operation_id"} or execution.get("replay_policy") != "never":
+            raise ScenarioRulesError("scenario_rules_execution_invalid")
+        if execution.get("operation_id") not in {"command.inputs." + item["name"] for item in required}:
+            raise ScenarioRulesError("scenario_rules_operation_id_invalid")
     return root
 
 
@@ -163,7 +185,7 @@ def _value(context: Mapping[str, Any], source: str) -> Any:
     if not source.startswith("context."):
         raise ScenarioRulesError("scenario_rules_binding_invalid")
     field = source[8:]
-    if field not in _ALLOWED_FIELDS:
+    if not _FIELD_RE.fullmatch(field):
         raise ScenarioRulesError("scenario_rules_binding_invalid")
     return context.get(field)
 
@@ -192,9 +214,9 @@ def bind_context(
 
 
 def _typed(value: Any, kind: str) -> str:
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+    if not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\x00" in value:
         raise ScenarioRulesError("scenario_rules_context_value_invalid")
-    result = value.strip()
+    result = value if kind == "string" else value.strip()
     if kind == "semver" and not _SEMVER_RE.fullmatch(result):
         raise ScenarioRulesError("scenario_rules_context_semver_invalid")
     if kind == "path" and (not Path(result).is_absolute() or Path(result).is_symlink()):
@@ -247,7 +269,7 @@ def capability_id(rules: Mapping[str, Any]) -> str:
     return str(root["module"]["id"]).replace("-", "_")
 
 
-def load_local_command_rules(config: Any) -> list[dict[str, Any]]:
+def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -> list[dict[str, Any]]:
     """Read only verified rules from the active local scenario catalog.
 
     No network fetch or state mutation is allowed here.  A rules command is
@@ -257,8 +279,8 @@ def load_local_command_rules(config: Any) -> list[dict[str, Any]]:
     try:
         from mcd_agent.scenario_sync import read_runtime, runtime_root
 
-        runtime = read_runtime(config)
-        root = runtime_root(config)
+        runtime = read_runtime(config) if catalog_root is None else {}
+        root = runtime_root(config) if catalog_root is None else catalog_root
     except Exception:
         return []
     records: list[dict[str, Any]] = []
@@ -268,6 +290,8 @@ def load_local_command_rules(config: Any) -> list[dict[str, Any]]:
             catalog_path = Path(str(row["scenario_catalog"]))
             if catalog_path.is_absolute():
                 candidates.append((catalog_path, row))
+            elif row.get("scenario_catalog_integrity"):
+                candidates.append((root / str(row["id"]) / str(row["version"]) / "bundle" / "manifest.json", row))
     # A preinstalled/manual bundle is valid without MCC state-sync metadata.
     # Discover only local manifests; never fetch a remote catalog while the
     # CLI parser is being built.
@@ -316,14 +340,22 @@ def load_local_command_rules(config: Any) -> list[dict[str, Any]]:
                 expected_sha256=str(rules_ref.get("sha256") or ""),
                 expected_size=int(rules_ref.get("size") or 0),
             )
+            executable = rules["argv_translation"]["executable"]
+            entrypoint_rel = _safe_relative(entrypoint.get("path"), "scenario_rules_entrypoint_invalid")
+            matches = [item for item in files if item.get("path") == entrypoint_rel]
+            if len(matches) != 1 or executable["path"] != entrypoint_rel or _sha(executable["sha256"], "scenario_rules_executable_invalid") != _sha(matches[0].get("sha256"), "scenario_rules_executable_invalid") or executable["size"] != matches[0].get("size"):
+                raise ScenarioRulesError("scenario_rules_executable_binding_mismatch")
             package_path = standalone_path.parent / str(entrypoint.get("path") or "")
             records.append({
                 "rules": rules,
-                "scenario_id": str(row.get("id") if isinstance(row, Mapping) else catalog_path.parent.name),
+                "scenario_id": str(row.get("id") if isinstance(row, Mapping) else manifest.get("id") or standalone.get("scenario_id") or rules["module"]["id"]),
                 "scenario_revision": str(row.get("version") if isinstance(row, Mapping) else manifest.get("version") or catalog_path.parent.name),
                 "package_path": package_path,
                 "catalog_path": standalone_path,
                 "bundle_manifest_path": catalog_path,
+                "catalog_sha256": hashlib.sha256(standalone_path.read_bytes()).hexdigest(),
+                "bundle_manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+                "rules_sha256": _sha(rules_ref["sha256"], "scenario_rules_sha256_invalid"),
                 "upgrade_transition": dict(row.get("upgrade_transition") or {}) if isinstance(row, Mapping) and isinstance(row.get("upgrade_transition"), Mapping) else {},
             })
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, ScenarioRulesError):

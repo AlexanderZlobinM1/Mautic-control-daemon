@@ -1,0 +1,125 @@
+{
+  "schema": "mcd-command-rules-runtime-contract-v1",
+  "minimum_agent_version": "1.7.96",
+  "mcd_1_6": "unsupported",
+  "rules_schema": "mcd-command-rules-v1",
+  "rules_contract_version": "1.0",
+  "cli": {
+    "argv_prefix": [
+      "mcd-cli",
+      "<rules.command.tokens...>"
+    ],
+    "config_argument": [
+      "--config",
+      "<existing-config-path>"
+    ],
+    "inputs": "exact rules.command.inputs flags, one string value per flag; unknown arguments rejected",
+    "stdout_marker": "MCD_SCENARIO_RECEIPT=",
+    "stdout_framing": "one JSON object after marker on one line",
+    "success_exit_code": 0,
+    "failure_exit_code": 1
+  },
+  "types": {
+    "common": {
+      "input": "string",
+      "maximum_codepoints": 4096,
+      "nonempty_after_strip": true,
+      "nul": "forbidden"
+    },
+    "string": {
+      "normalization": "none"
+    },
+    "path": {
+      "normalization": "strip outer whitespace",
+      "validation": "absolute path; leaf is not a symlink"
+    },
+    "semver": {
+      "normalization": "strip outer whitespace",
+      "validation": "stable X.Y.Z; decimal components have no leading zeros"
+    },
+    "reference": {
+      "normalization": "strip outer whitespace",
+      "validation": "absolute path or https:// prefix"
+    },
+    "url": {
+      "normalization": "strip outer whitespace",
+      "validation": "http:// or https://; no whitespace"
+    }
+  },
+  "applicability": {
+    "minimum_agent_version": "optional stable semver",
+    "conditions": "optional bounded list, maximum 32",
+    "sources": [
+      "selected_instance.<field>",
+      "runtime.<field>"
+    ],
+    "predicates": {
+      "semver": [
+        "minimum",
+        "maximum_exclusive"
+      ],
+      "string": [
+        "one_of"
+      ]
+    }
+  },
+  "execution": {
+    "replay_policy": "never",
+    "operation_id": "command.inputs.<required declared input>",
+    "storage": "existing local runtime_sync",
+    "intent": "committed before execution",
+    "terminal_replay": "cached result, no_replay=true",
+    "interrupted_intent": "failed/scenario_operation_outcome_unknown, no_replay=true",
+    "binding_drift": "failed/scenario_operation_binding_mismatch, no_replay=true"
+  },
+  "outer_receipt": {
+    "registered_validated_required": [
+      "status",
+      "scenario",
+      "binding"
+    ],
+    "scenario_required": [
+      "id",
+      "revision",
+      "entrypoint_sha256",
+      "rules_sha256",
+      "catalog_sha256",
+      "manifest_sha256"
+    ],
+    "binding_required": [
+      "instance_uid",
+      "operation_id",
+      "input_sha256"
+    ],
+    "digests": "raw lowercase 64-hex SHA256; catalog=standalone bytes, manifest=outer manifest bytes, rules=sidecar bytes, entrypoint=executable bytes",
+    "input_sha256": "SHA256(UTF8(json.dumps(typed_input,ensure_ascii=True,sort_keys=True,separators=(comma,colon))))",
+    "terminal_receipt": "bounded secret-filtered scenario object, schema identifier from rules.receipt.schema",
+    "pre_admission_failure": "status=failed/reason; may lack binding; never success",
+    "reconciliation": "optional post-operation state refresh receipt; pending cannot erase executable terminal evidence; replay does not trigger rescan"
+  },
+  "supervision": {
+    "shell": false,
+    "stdout": "single-json-line",
+    "success": "exit=0 and terminal.status=succeeded",
+    "failure": "other exit/status, malformed receipt or timeout; no automatic retry",
+    "legacy_error_projection": "unchanged bounded error_code/failed_stage/error_type/reason"
+  },
+  "delivery": {
+    "authority": "existing authenticated MCC catalog transport; no new signing keys",
+    "scenario_catalog": "existing HTTPS URL string",
+    "scenario_catalog_integrity": {
+      "sha256": "sha256:<64hex>",
+      "size": "positive integer"
+    },
+    "closure": "standalone files all pinned by SHA/size, including outer manifest and rules; no self-reference",
+    "cache": "exact matching online/manual/preinstalled bytes are reused without GET/HEAD",
+    "activation": "verify closure/rules/executable before atomic activation; preserve previous active runtime on failure"
+  },
+  "identity": {
+    "command_tokens": "rules.command.tokens",
+    "command_id": "last command token",
+    "capability_id": "rules.module.id with hyphens replaced by underscores",
+    "scenario_id": "published catalog row id",
+    "scenario_revision": "published catalog row version"
+  }
+}

@@ -8,7 +8,7 @@
     "owner": "MCC",
     "consumer": "MCD 1.7+",
     "mcd_1_6": "unsupported",
-    "command_input": "mcd-cli mautic-upgrade apply --instance-uid <uid>"
+    "command_input": "Canonical syntax declared by the verified published command_rules sidecar"
   },
   "catalog": {
     "required_fields": [
@@ -34,39 +34,45 @@
       "patch_cache",
       "zip_artifact_catalog",
       "zip_artifact_cache",
-      "upgrade_transition"
+      "upgrade_transition",
+      "scenario_catalog_integrity"
     ],
-    "package_fields": ["file", "sha256", "size"],
-    "download": "MCD accepts only the configured MCC HTTPS origin and the canonical scenario artifact route; it fetches only missing or corrupt required bytes.",
+    "package_fields": [
+      "file",
+      "sha256",
+      "size"
+    ],
+    "download": "Authenticated MCC-provided absolute HTTPS canonical artifact/catalog routes; only missing or corrupt pinned bytes are fetched.",
     "integrity": "MCD verifies package size and SHA-256 before activation and verifies the complete runtime manifest digest.",
     "activation": "All required objects are staged first; the runtime directory is replaced atomically; a failed sync leaves the active runtime unchanged.",
-    "cache": "An exact active manifest and matching package bytes are reused without GET or HEAD requests."
+    "cache": "An exact active manifest and matching package bytes are reused without GET or HEAD requests.",
+    "scenario_catalog_integrity": {
+      "required_fields": [
+        "sha256",
+        "size"
+      ],
+      "minimum_agent_version": "1.7.96",
+      "meaning": "Exact standalone manifest pin, included in runtime manifest SHA. Its files closure includes outer manifest.json and rules.json."
+    }
   },
   "execution": {
     "owner": "MCD",
     "runner": "existing bounded MCD process supervisor",
     "contract": "standalone-cli-v1",
     "entrypoint": "MCC-published executable scenario entrypoint",
-    "argv": [
-      "--root",
-      "--source-version",
-      "--target-version",
-      "--scenario-catalog",
-      "--patch-catalog",
-      "--run-as-user",
-      "--php-bin",
-      "--health-url"
-    ],
-    "optional_argv": ["--scenario-cache", "--patch-cache", "--composer-bin", "--zip-artifact-catalog", "--zip-artifact-cache", "--run-id"],
-    "source_of_parameters": "MCD observed instance UID/root/source version/install type/runtime user/PHP and the MCC-published catalog references; the standalone artifact owns target selection, upgrade ordering, patch selection, cache clear and verification.",
-    "target_selector": "MCD evaluates only the MCC-synchronized upgrade_transition.eligible_targets order. Every eligible record must bind the observed source and target versions to a published standalone scenario, published compatible matrix edge, published asset and successful preflight. If no record is eligible, or an explicit target is absent, MCD returns status=no_update_available without materialization or runner start; equal/lower explicit targets return reason=downgrade_forbidden. MCD contains no release-line policy or fallback resolver.",
-    "receipt": "One stdout JSON object with schema mcd-self-hosted-terminal-receipt-v2; exit 0 and status=succeeded are required.",
-    "post_steps": "MCD only bounds the process and forwards the validated terminal receipt; it does not duplicate scenario steps or invoke a second executor."
+    "argv": "Declared typed argv_translation from command rules; no implicit operation arguments",
+    "optional_argv": "Declared by rules",
+    "source_of_parameters": "Published command input/context bindings with observed selected-instance/runtime providers and verified local closure references.",
+    "target_selector": "Only used when the selected published rules bind target_resolver; established eligible-target selection remains unchanged.",
+    "receipt": "One stdout JSON object on one line with schema identifier from verified rules.receipt.schema; exit 0 and status=succeeded required. Existing rules retain mcd-self-hosted-terminal-receipt-v2.",
+    "post_steps": "MCD only bounds the process and forwards the validated terminal receipt; it does not duplicate scenario steps or invoke a second executor.",
+    "no_replay": "Optional rules execution replay_policy=never and operation_id=command.inputs.<name>; native durable intent precedes execution; terminal replay returns cached result; interrupted intent is not re-executed."
   },
   "offline": "If MCC is unavailable, MCD uses the last verified local runtime scenario. A missing or corrupt required object fails closed.",
   "receipt": {
     "local_sync": "mcd-scenario-sync-receipt-v1",
     "state_projection": "mcc-mcd-scenario-runtime-v1",
-    "upgrade": "Existing MCD upgrade operation receipt bound to instance_uid, scenario revision/digest, patch result, final version and inventory rescan."
+    "upgrade": "Existing MCD upgrade operation receipt bound to instance_uid, scenario revision/digest, patch result, final version and inventory rescan.",
+    "scenario": "One bounded scenario-owned terminal receipt; no scenario work or fallback implementation in MCD."
   }
 }

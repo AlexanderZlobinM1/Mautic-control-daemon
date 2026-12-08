@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,7 +21,9 @@ from mcd_agent.scenario_rules import (
     load_rules_file,
     translate_argv,
     validate_command_inputs,
+    _safe_relative,
 )
+from mcd_agent.state_db import connect_state_db
 
 
 def _semver(value: object) -> tuple[int, int, int] | None:
@@ -30,9 +34,12 @@ def _semver(value: object) -> tuple[int, int, int] | None:
     return parts if len(parts) == 3 else None
 
 
-def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Any], Path, Path, Path, Path | None]:
+def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Any], Path, Path, Path | None, Path | None]:
     catalog_path = Path(str(record["catalog_path"]))
-    manifest = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog_raw = catalog_path.read_bytes()
+    if hashlib.sha256(catalog_raw).hexdigest() != record["catalog_sha256"]:
+        raise ScenarioRulesError("scenario_rules_bundle_integrity_mismatch")
+    manifest = json.loads(catalog_raw)
     if not isinstance(manifest, Mapping) or manifest.get("schema") != "mcc-standalone-scenario-manifest-v1":
         raise ScenarioRulesError("scenario_rules_bundle_invalid")
     publication = manifest.get("publication")
@@ -48,9 +55,11 @@ def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory
         for item in manifest.get("files", []):
             if not isinstance(item, Mapping):
                 raise ScenarioRulesError("scenario_rules_bundle_invalid")
-            relative = str(item.get("path") or "")
+            relative = _safe_relative(item.get("path"), "scenario_rules_bundle_invalid")
+            if relative in copied:
+                raise ScenarioRulesError("scenario_rules_bundle_invalid")
             source = catalog_path.parent / relative
-            if source.is_symlink() or not source.is_file():
+            if source.is_symlink() or not source.is_file() or not source.resolve().is_relative_to(catalog_path.parent.resolve()):
                 raise ScenarioRulesError("scenario_rules_bundle_missing_file")
             raw = source.read_bytes()
             if type(item.get("size")) is not int or len(raw) != item["size"] or hashlib.sha256(raw).hexdigest() != str(item.get("sha256") or ""):
@@ -63,9 +72,12 @@ def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory
         entrypoint_rel = str(manifest["entrypoint"]["path"])
         entrypoint = copied.get(entrypoint_rel)
         bundle_manifest_path = Path(str(record.get("bundle_manifest_path") or ""))
-        bundle_manifest = json.loads(bundle_manifest_path.read_text(encoding="utf-8")) if bundle_manifest_path.is_file() else {}
+        bundle_raw = bundle_manifest_path.read_bytes()
+        if hashlib.sha256(bundle_raw).hexdigest() != record["bundle_manifest_sha256"]:
+            raise ScenarioRulesError("scenario_rules_bundle_integrity_mismatch")
+        bundle_manifest = json.loads(bundle_raw)
         rules_ref = bundle_manifest.get("command_rules") if isinstance(bundle_manifest, Mapping) else None
-        rules_rel = str(rules_ref.get("file") or "") if isinstance(rules_ref, Mapping) else ""
+        rules_rel = _safe_relative(rules_ref.get("file"), "scenario_rules_file_invalid") if isinstance(rules_ref, Mapping) else ""
         rules_source = bundle_manifest_path.parent / rules_rel if rules_rel else None
         rules_path = root / rules_rel if rules_rel else None
         if entrypoint is None or rules_path is None or rules_source is None or not rules_source.is_file():
@@ -75,13 +87,14 @@ def _materialize(record: Mapping[str, Any]) -> tuple[tempfile.TemporaryDirectory
         rules_path.write_bytes(rules_raw)
         rules_path.chmod(0o600)
         rules = load_rules_file(rules_path, expected_sha256=str(rules_ref.get("sha256") or ""), expected_size=int(rules_ref.get("size") or 0))
+        binding = rules["argv_translation"]["executable"]
+        if rules != record["rules"] or binding["path"] != entrypoint_rel or hashlib.sha256(entrypoint.read_bytes()).hexdigest() != str(binding["sha256"]).removeprefix("sha256:") or entrypoint.stat().st_size != binding["size"]:
+            raise ScenarioRulesError("scenario_rules_executable_binding_mismatch")
         patch_ref = manifest.get("patch_catalog")
         patch_rel = str(patch_ref.get("path") or "") if isinstance(patch_ref, Mapping) else str(patch_ref or "")
         patch_catalog = copied.get(patch_rel)
-        if patch_catalog is None:
-            raise ScenarioRulesError("scenario_rules_patch_catalog_missing")
         zip_catalog = next((path for name, path in copied.items() if name.endswith("zip-artifact-catalog.json")), None)
-        (root / "standalone-manifest.json").write_bytes(catalog_path.read_bytes())
+        (root / "standalone-manifest.json").write_bytes(catalog_raw)
         return stage, {"manifest": manifest, "rules": rules}, entrypoint, rules_path, patch_catalog, zip_catalog
     except Exception:
         stage.cleanup()
@@ -95,6 +108,24 @@ def _transition_candidates(transition: Mapping[str, Any]) -> list[Mapping[str, A
 
 def _status_ok(value: Any, accepted: set[str]) -> bool:
     return isinstance(value, Mapping) and str(value.get("status") or "").strip().lower() in accepted
+
+
+def _check_applicability(rules: Mapping[str, Any], providers: Mapping[str, Any]) -> None:
+    from mcd_agent import __version__
+    applicability = rules.get("applicability") or {}
+    minimum = applicability.get("minimum_agent_version")
+    if minimum and (_semver(__version__) or (0, 0, 0)) < _semver(minimum):
+        raise ScenarioRulesError("scenario_rules_agent_version_unavailable")
+    for condition in applicability.get("conditions", []):
+        parts = condition["from"].split(".")
+        observed = providers.get(parts[-1]) if parts[0] in {"selected_instance", "runtime"} and len(parts) == 2 else None
+        if condition["type"] == "string":
+            accepted = observed in condition["one_of"]
+        else:
+            parsed = _semver(observed)
+            accepted = parsed is not None and ("minimum" not in condition or parsed >= _semver(condition["minimum"])) and ("maximum_exclusive" not in condition or parsed < _semver(condition["maximum_exclusive"]))
+        if not accepted:
+            raise ScenarioRulesError("scenario_rules_not_applicable")
 
 
 def _transition_candidate_ok(candidate: Mapping[str, Any], *, source_version: str, target: str) -> bool:
@@ -149,7 +180,7 @@ def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], 
 def launch(*, rules: Mapping[str, Any], entrypoint: Path, command_inputs: Mapping[str, Any], providers: Mapping[str, Mapping[str, Any]], runner: Any, cwd: str) -> Mapping[str, Any]:
     context = bind_context(rules, command_inputs=command_inputs, providers=providers)
     argv = translate_argv(rules, entrypoint=entrypoint, context=context)
-    result = runner.run_typed_cli(argv=argv, cwd=cwd)
+    result = runner.run_typed_cli(argv=argv, cwd=cwd, receipt_schema=str(rules["receipt"]["schema"]))
     receipt = result.get("runner") if isinstance(result, Mapping) else None
     if not isinstance(receipt, Mapping):
         return {"status": "failed", "reason": "scenario_terminal_receipt_missing"}
@@ -157,6 +188,44 @@ def launch(*, rules: Mapping[str, Any], entrypoint: Path, command_inputs: Mappin
     if status not in {"succeeded", "failed"}:
         return {"status": "failed", "reason": "scenario_terminal_receipt_status_invalid"}
     return {"status": status, "runner": result, "terminal_receipt": dict(receipt)}
+
+
+def _run_once(config: Any, record: Mapping[str, Any], value: Mapping[str, Any], operation) -> Mapping[str, Any]:
+    """Persist intent before exec; an interrupted operation is never replayed."""
+    policy = record["rules"].get("execution")
+    if policy is None:
+        return operation()
+    operation_id = value[str(policy["operation_id"]).removeprefix("command.inputs.")]
+    key = "scenario_command:" + hashlib.sha256(
+        json.dumps([record["rules"]["module"]["id"], operation_id], separators=(",", ":")).encode()
+    ).hexdigest()
+    binding = hashlib.sha256(json.dumps({
+        "input": dict(value), "rules": record["rules"], "catalog": record["catalog_sha256"],
+        "bundle": record["bundle_manifest_sha256"],
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    conn = connect_state_db(config.state_db_path)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS runtime_sync (key TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+        conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT payload_json FROM runtime_sync WHERE key=?", (key,)).fetchone()
+        if old:
+            conn.rollback()
+            saved = json.loads(old[0])
+            if saved.get("binding_sha256") != binding:
+                return {"status": "failed", "reason": "scenario_operation_binding_mismatch", "no_replay": True}
+            if saved.get("phase") == "terminal" and isinstance(saved.get("result"), Mapping):
+                return {**saved["result"], "no_replay": True}
+            return {"status": "failed", "reason": "scenario_operation_outcome_unknown", "no_replay": True}
+        started = {"phase": "started", "binding_sha256": binding}
+        conn.execute("INSERT INTO runtime_sync(key,payload_json,updated_at) VALUES(?,?,?)", (key, json.dumps(started), time.time()))
+        conn.commit()
+        result = dict(operation())
+        conn.execute("UPDATE runtime_sync SET payload_json=?,updated_at=? WHERE key=?", (
+            json.dumps({**started, "phase": "terminal", "result": result}), time.time(), key))
+        conn.commit()
+        return result
+    finally:
+        conn.close()
 
 
 def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = None, scenario_resolver: Any = None, inventory_rescan: Any = None) -> Mapping[str, Any]:
@@ -173,22 +242,57 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
         return {"status": "failed", "reason": "scenario_command_not_registered"}
     try:
         value = validate_command_inputs(record["rules"], job.get("input") or {})
-        providers = provide(config, str(value["instance_uid"]))
+        result = _run_once(config, record, value, lambda: _execute_record(record, value, job, config))
+        policy = record["rules"].get("execution")
+        operation_id = value[str(policy["operation_id"]).removeprefix("command.inputs.")] if policy else str(job.get("job_id") or job.get("command_id") or "scenario")
+        envelope = {**result, "scenario": {
+                    "id": record["scenario_id"], "revision": record["scenario_revision"],
+                    "entrypoint_sha256": str(record["rules"]["argv_translation"]["executable"]["sha256"]).removeprefix("sha256:"),
+                    "rules_sha256": record["rules_sha256"], "catalog_sha256": record["catalog_sha256"],
+                    "manifest_sha256": record["bundle_manifest_sha256"],
+                }, "binding": {
+                    "instance_uid": value["instance_uid"], "operation_id": operation_id,
+                    "input_sha256": hashlib.sha256(json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                }}
+        if result.get("status") == "succeeded" and not result.get("no_replay") and (result.get("terminal_receipt") or {}).get("mutation_started", True):
+            from mcd_agent.state_push import sync_patch_inventory_after_operation
+            try:
+                envelope["reconciliation"] = sync_patch_inventory_after_operation(
+                    config, reason="instance-runtime-scenario", instance_uid=str(value["instance_uid"]))
+            except Exception as exc:
+                # The executable has already finished. Never lose its terminal
+                # evidence or rerun it because a later state push is unavailable.
+                envelope["reconciliation"] = {"status": "pending", "reason": "scenario_state_sync_failed", "error_type": type(exc).__name__}
+        return envelope
+    except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        return {"status": "failed", "reason": getattr(exc, "code", "scenario_command_admission_failed")}
+
+
+def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Mapping[str, Any], config: Any) -> Mapping[str, Any]:
+    try:
+        expressions = record["rules"]["context"]["bindings"].values()
+        fields = {part.split(".")[-1] for expression in expressions for part in expression.split("|")
+                  if part.split(".")[0] in {"selected_instance", "runtime"}}
+        fields.update(condition["from"].split(".")[-1] for condition in (record["rules"].get("applicability") or {}).get("conditions", []))
+        uses_target = any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|"))
+        if uses_target:
+            fields.update({"source_version", "install_type"})
+        providers = provide(config, str(value["instance_uid"]), required_fields=fields)
+        _check_applicability(record["rules"], providers)
         requested_target = str(value.get("target") or "")
         catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))
         if not isinstance(catalog_manifest, Mapping):
             raise ScenarioRulesError("scenario_rules_bundle_invalid")
-        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target)
-        if not target:
+        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target) if uses_target else None
+        if uses_target and not target:
             reason = "downgrade_forbidden" if requested_target and (_semver(requested_target) is not None and _semver(requested_target) <= (_semver(providers["source_version"]) or (0, 0, 0))) else "no_eligible_published_scenario"
             return {"status": "no_update_available", "current_version": providers["source_version"], "requested_target": requested_target or None, "resolved_target": None, "reason": reason, "no_op": True}
         stage, bundle, entrypoint, _rules_path, patch_catalog, zip_catalog = _materialize(record)
         try:
-            target = _resolve_target(bundle["manifest"], record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target) or target
             providers.update({
                 "target_version": target,
                 "scenario_catalog": str(stage.name) + "/standalone-manifest.json",
-                "patch_catalog": str(patch_catalog),
+                "patch_catalog": str(patch_catalog) if patch_catalog is not None else None,
                 "zip_artifact_catalog": str(zip_catalog) if zip_catalog is not None else None,
                 "scenario_cache": None,
                 "patch_cache": None,
@@ -196,20 +300,24 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
                 "run_id": str(job.get("job_id") or job.get("command_id") or "scenario"),
             })
             result = launch(
-                rules=record["rules"],
-                entrypoint=entrypoint,
-                command_inputs=value,
-                providers={"selected_instance": providers, "published_scenario_closure": providers, "runtime": providers, "target_resolver": {"latest_compatible_target": target}},
+                rules=record["rules"], entrypoint=entrypoint, command_inputs=value,
+                providers={"selected_instance": providers, "published_scenario_closure": providers,
+                           "runtime": providers, "target_resolver": {"latest_compatible_target": target}},
                 runner=ExternalProcessPolicy([], timeout_sec=int(getattr(config, "command_timeout_sec", 1800) or 1800)),
-                cwd=str(providers["application_root"]),
+                # New commands use their closure as cwd; existing target-based
+                # commands preserve their established application-root cwd.
+                cwd=str(providers["application_root"]) if uses_target else str(stage.name),
             )
-            return {"status": result.get("status"), "scenario": {"id": record["scenario_id"], "revision": record["scenario_revision"]}, "requested_target": requested_target or None, "resolved_target": target, "terminal_receipt": result.get("terminal_receipt"), "runner": result.get("runner")}
+            return {"status": result.get("status"),
+                    "scenario": {"id": record["scenario_id"], "revision": record["scenario_revision"]},
+                    **({"requested_target": requested_target or None, "resolved_target": target} if uses_target else {}),
+                    "terminal_receipt": result.get("terminal_receipt"), "runner": result.get("runner")}
         finally:
             stage.cleanup()
     except RunnerExecutionError as exc:
-        result = getattr(exc, "result", None)
+        result = getattr(exc, "terminal_receipt", getattr(exc, "result", None))
         return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_failed"))[:128], "terminal_receipt": dict(result) if isinstance(result, Mapping) else None, "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
     except RunnerTimeoutError as exc:
         return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_timeout"))[:128], "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
     except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError) as exc:
-        return {"status": "failed", "reason": str(getattr(exc, "code", None) or exc)[:256]}
+        return {"status": "failed", "reason": getattr(exc, "code", "scenario_command_context_failed")}

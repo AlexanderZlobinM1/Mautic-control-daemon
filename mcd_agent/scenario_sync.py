@@ -16,7 +16,7 @@ import secrets
 import shutil
 import tempfile
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib import request
 from urllib.error import HTTPError, URLError
 
@@ -111,7 +111,7 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             "id", "version", "entrypoint", "package", "dependencies", "download_url",
             "execution_contract", "scenario_catalog", "scenario_cache",
             "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache",
-            "upgrade_transition",
+            "upgrade_transition", "scenario_catalog_integrity",
         }
         if not set(raw).issubset(allowed) or not {"id", "version", "entrypoint", "package", "dependencies", "download_url"}.issubset(raw):
             raise ScenarioSyncError("scenario_sync_scenario_fields_invalid")
@@ -174,6 +174,13 @@ def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(transition, Mapping):
                 raise ScenarioSyncError("scenario_sync_upgrade_transition_invalid")
             row["upgrade_transition"] = dict(transition)
+        if "scenario_catalog_integrity" in raw:
+            pin = raw["scenario_catalog_integrity"]
+            if not isinstance(pin, Mapping) or set(pin) != {"sha256", "size"} or type(pin.get("size")) is not int or not 1 <= pin["size"] <= MAX_PACKAGE_BYTES:
+                raise ScenarioSyncError("scenario_sync_catalog_pin_invalid")
+            row["scenario_catalog_integrity"] = {"sha256": "sha256:" + _raw_sha(pin["sha256"]), "size": pin["size"]}
+            if row.get("execution_contract") != "standalone-cli-v1" or not str(row.get("scenario_catalog", "")).startswith("https://"):
+                raise ScenarioSyncError("scenario_sync_catalog_pin_invalid")
         if "execution_contract" in row and row["execution_contract"] != "standalone-cli-v1":
             raise ScenarioSyncError("scenario_sync_execution_contract_invalid")
         rows.append(row)
@@ -196,7 +203,7 @@ def _manifest_projection(*, family: str, rows: list[dict[str, Any]]) -> dict[str
                     "size": row["package"]["size"],
                 },
                 "dependencies": row["dependencies"],
-                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition") if key in row},
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition", "scenario_catalog_integrity") if key in row},
             }
             for row in rows
         ],
@@ -226,6 +233,11 @@ def _validate_sync(config: Any, value: Mapping[str, Any]) -> tuple[str, str, lis
         expected_prefix = f"/api/v1/agent/scenarios/{family}/{row['id']}/{row['version']}/artifact"
         if parsed.path != expected_prefix:
             raise ScenarioSyncError("scenario_sync_download_path_invalid")
+        if row.get("scenario_catalog_integrity"):
+            _closure_location(Path("/"), row)
+            catalog = urlsplit(row["scenario_catalog"])
+            if not catalog.path.startswith(f"/api/v1/agent/scenarios/{family}/{row['id']}/{row['version']}/catalog/"):
+                raise ScenarioSyncError("scenario_sync_catalog_url_invalid")
     return family, str(value["manifest_sha256"]).lower(), rows
 
 
@@ -237,7 +249,7 @@ def _package_path(root: Path, row: Mapping[str, Any]) -> Path:
 def _package_matches(path: Path, row: Mapping[str, Any]) -> bool:
     try:
         package = row["package"]
-        return path.is_file() and not path.is_symlink() and path.stat().st_size == int(package["size"]) and _sha256(path.read_bytes()) == package["sha256"]
+        return path.is_file() and not path.is_symlink() and path.stat().st_size == int(package["size"]) and _sha256(path.read_bytes()) == _raw_sha(package["sha256"])
     except (OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -266,6 +278,8 @@ def read_runtime(config: Any) -> dict[str, Any]:
             return {}
         for row in rows:
             if not _package_matches(_package_path(root, row), row):
+                return {}
+            if row.get("scenario_catalog_integrity") and not _closure_matches(root, row):
                 return {}
         return {**manifest, "manifest_sha256": expected}
     except (OSError, ValueError, TypeError, KeyError, JSONDecodeError, ScenarioSyncError):
@@ -304,7 +318,7 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
                     "revision": revision,
                     "artifact_digest": digest,
                 },
-                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition") if key in row},
+                **{key: row[key] for key in ("execution_contract", "scenario_catalog", "scenario_cache", "patch_catalog", "patch_cache", "zip_artifact_catalog", "zip_artifact_cache", "upgrade_transition", "scenario_catalog_integrity") if key in row},
             },
         }
     return None
@@ -347,6 +361,76 @@ def _write_receipt(config: Any, receipt: Mapping[str, Any]) -> None:
     os.replace(temporary, path)
 
 
+def _closure_location(root: Path, row: Mapping[str, Any]) -> tuple[Path, str, str]:
+    from mcd_agent.scenario_rules import _safe_relative
+    url = urlsplit(str(row.get("scenario_catalog") or ""))
+    prefix = f"/api/v1/agent/scenarios/"
+    # Only the existing catalog route for this exact published release.
+    tail = f"/{row['id']}/{row['version']}/catalog/"
+    if (url.scheme != "https" or not url.netloc or url.username or url.password or url.query or url.fragment
+        or not url.path.startswith(prefix) or tail not in url.path):
+        raise ScenarioSyncError("scenario_sync_catalog_url_invalid")
+    base, relative = url.path.split(tail, 1)
+    family = base[len(prefix):]
+    if not _NAME_RE.fullmatch(family):
+        raise ScenarioSyncError("scenario_sync_catalog_url_invalid")
+    relative = _safe_relative(relative, "scenario_sync_catalog_path_invalid")
+    origin = f"https://{url.netloc}{base}{tail}"
+    return root / row["id"] / row["version"] / "bundle", relative, origin
+
+
+def _closure_files(manifest_path: Path) -> list[Mapping[str, Any]]:
+    from mcd_agent.scenario_rules import _safe_relative
+    doc = json.loads(manifest_path.read_bytes())
+    if not isinstance(doc, Mapping) or doc.get("schema") != "mcc-standalone-scenario-manifest-v1" or not isinstance(doc.get("publication"), Mapping) or doc["publication"].get("status") not in {"published", "active", "verified", "ready"}:
+        raise ScenarioSyncError("scenario_sync_catalog_manifest_invalid")
+    files = doc.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 256:
+        raise ScenarioSyncError("scenario_sync_catalog_manifest_invalid")
+    seen = set()
+    total = 0
+    for item in files:
+        if not isinstance(item, Mapping):
+            raise ScenarioSyncError("scenario_sync_catalog_manifest_invalid")
+        relative = _safe_relative(item.get("path"), "scenario_sync_catalog_path_invalid")
+        if relative in seen or type(item.get("size")) is not int or not 0 <= item["size"] <= MAX_PACKAGE_BYTES:
+            raise ScenarioSyncError("scenario_sync_catalog_manifest_invalid")
+        _raw_sha(item.get("sha256"))
+        seen.add(relative)
+        total += item["size"]
+    if total > 64 * 1024 * 1024:
+        raise ScenarioSyncError("scenario_sync_catalog_manifest_invalid")
+    return files
+
+
+def _closure_matches(root: Path, row: Mapping[str, Any]) -> bool:
+    try:
+        directory, relative, _url = _closure_location(root, row)
+        if not _package_matches(directory / relative, {"package": row["scenario_catalog_integrity"]}):
+            return False
+        return all(_package_matches(directory / item["path"], {"package": item}) for item in _closure_files(directory / relative))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path) -> None:
+    from mcd_agent.scenario_rules import load_local_command_rules
+    directory, relative, base_url = _closure_location(stage, row)
+    def obtain(relative: str, pin: Mapping[str, Any]) -> None:
+        target = directory / relative
+        normalized = {"package": {**pin, "sha256": _raw_sha(pin["sha256"])}, "download_url": base_url + quote(relative, safe="/")}
+        if not _package_matches(target, normalized):
+            _download(config, normalized, target)
+    obtain(relative, row["scenario_catalog_integrity"])
+    for item in _closure_files(directory / relative):
+        if item["path"] == relative:
+            raise ScenarioSyncError("scenario_sync_catalog_self_reference")
+        obtain(item["path"], item)
+    records = load_local_command_rules(config, catalog_root=stage)
+    if not any(Path(record["catalog_path"]) == directory / relative for record in records):
+        raise ScenarioSyncError("scenario_sync_catalog_rules_invalid")
+
+
 def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
     """Validate, fetch and atomically activate one MCC runtime catalog."""
     try:
@@ -379,6 +463,8 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
                 else:
                     _download(config, row, destination)
                     downloaded.append(f"{row['id']}@{row['version']}")
+                if row.get("scenario_catalog_integrity"):
+                    _sync_closure(config, row, stage)
             manifest = {**_manifest_projection(family=family, rows=rows), "manifest_sha256": manifest_sha}
             manifest_path = stage / "manifest.json"
             manifest_path.write_bytes(_canonical(manifest) + b"\n")

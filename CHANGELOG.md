@@ -1,3 +1,6 @@
+## 1.7.96 - 2026-12-08
+- Execute published rules-driven commands without implicit upgrade target or patch catalog. Fetch and verify pinned scenario closures through the existing authenticated catalog route; preserve offline/manual cache parity, terminal receipts and durable no-replay policy.
+
 ## 1.7.95 - 2026-12-08
 - Recover confirmed corrupt SQLite state after three failed startup checks: quarantine forensic bytes, atomically initialize fresh native state, preserve valid operator settings and wait for MCC before admission. Re-adopt live imports/segments/campaigns without restoring old task intent; defer unavailable recovery inside the daemon.
 

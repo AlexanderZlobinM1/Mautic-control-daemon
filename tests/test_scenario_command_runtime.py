@@ -65,7 +65,7 @@ def test_runner_failure_keeps_bounded_terminal_receipt(monkeypatch) -> None:
     })
     monkeypatch.setattr(runtime, "translate_argv", lambda *_args, **_kwargs: ["/tmp/scenario.sh"])
     try:
-        runtime.launch(rules={}, entrypoint=Path("/tmp/scenario.sh"), command_inputs={}, providers={}, runner=FakeRunner(), cwd="/tmp")
+        runtime.launch(rules={"receipt": {"schema": "mcd-self-hosted-terminal-receipt-v2"}}, entrypoint=Path("/tmp/scenario.sh"), command_inputs={}, providers={}, runner=FakeRunner(), cwd="/tmp")
     except Exception as exc:
         from mcd_agent.commercial_self_hosted import RunnerExecutionError
 
