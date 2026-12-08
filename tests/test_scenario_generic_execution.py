@@ -341,3 +341,17 @@ def test_unselected_optional_catalog_reference_does_not_block_generic_command(tm
     p.write_text(json.dumps(doc))
     assert runtime.execute(job,config=cfg)['status']=='succeeded'
     assert count.read_text()=='1'
+
+
+def test_unused_host_provider_is_not_resolved_for_existing_context(tmp_path,monkeypatch):
+    from mcd_agent.scenario_context import provide
+    from mcd_agent import inventory,mautic_version_cache,host_identity
+    install=SimpleNamespace(instance_uid='fixture-1',root=str(tmp_path),name='sample',primary_domain='sample.invalid',install_type='zip')
+    class Inventory:
+        def __init__(self,*a):pass
+        def list_instances(self):return [install]
+        def close(self):pass
+    monkeypatch.setattr(inventory,'InstanceInventory',Inventory)
+    monkeypatch.setattr(mautic_version_cache,'read_mautic_version_evidence_read_only',lambda _: {'version':'6.0.10'})
+    monkeypatch.setattr(host_identity,'resolve_agent_identity',lambda _:pytest.fail('unselected provider must not create a template marker'))
+    assert provide(SimpleNamespace(state_db_path=str(tmp_path/'state.db')),'fixture-1')['source_version']=='6.0.10'

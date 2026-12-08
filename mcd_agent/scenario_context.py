@@ -38,7 +38,7 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     health_url = str(getattr(install, "health_url", "") or "").strip() or ("https://" + domain.rstrip("/") + "/s/login" if domain else "")
     if not health_url and "health_url" in required:
         raise ValueError("scenario_context_health_url_unavailable")
-    identity = resolve_agent_identity(config)
+    identity = resolve_agent_identity(config) if required & {"host_name", "local_hostname"} else {}
     return {
         "instance_uid": instance_uid,
         "application_root": root,
