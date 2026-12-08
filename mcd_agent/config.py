@@ -1867,6 +1867,91 @@ def upsert_section_values(config_path: str, section_name: str, updates: dict[str
     return str(p), True
 
 
+def _upsert_section_values_text(text: str, section_name: str, updates: dict[str, object]) -> str:
+    if section_name == "runtime":
+        _validate_required_runtime_values(updates)
+    if not updates:
+        return text
+    section_lines = [f"{k} = {_toml_literal(v)}" for k, v in updates.items()]
+    section = f"[{section_name}]\n" + "\n".join(section_lines) + "\n\n"
+    m = re.search(rf"(?ms)^(\[{re.escape(section_name)}\]\s*\n)(.*?)(?=^\[|\Z)", text)
+    if not m:
+        text2 = section + text
+        if text2 == text:
+            return text
+        return text2
+    body = m.group(2)
+    # Runtime reconciliation may repeat the same effective values after a
+    # restart.  Do not rewrite the mutable include merely to normalize
+    # quoting, ordering, or whitespace: startup/reload must be byte-stable
+    # when the operator did not change the configuration.
+    try:
+        current = tomllib.loads(m.group(1) + body)
+        current_section = current.get(section_name, {})
+        if isinstance(current_section, dict) and all(
+            key in current_section and current_section[key] == value
+            for key, value in updates.items()
+        ):
+            return text
+    except Exception:
+        pass
+    key_set = set(updates.keys())
+    out_lines: list[str] = []
+    key_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
+    for raw in body.splitlines():
+        km = key_re.match(raw)
+        if km and km.group(1) in key_set:
+            continue
+        out_lines.append(raw)
+    while out_lines and not out_lines[0].strip():
+        out_lines.pop(0)
+    merged: list[str] = list(section_lines)
+    if out_lines:
+        merged.append("")
+        merged.extend(out_lines)
+    new_body = "\n".join(merged).rstrip("\n")
+    tail = text[m.end(2) :]
+    # Keep section boundary valid even when original body had no trailing EOL
+    # right before next section header.
+    if tail and not tail.startswith("\n") and not new_body.endswith("\n"):
+        new_body = new_body + "\n"
+    text2 = text[: m.start(2)] + new_body + tail
+    if text2 == text:
+        return text
+    return text2
+
+
+
+def persist_recovery_runtime_values(config_path: str, updates: dict[str, object]) -> tuple[str, bool]:
+    """Atomically fill recovered fields without rewriting unrelated settings."""
+    import os
+    import tempfile
+    p = _resolve_mutable_config_path(config_path).resolve()
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    text2 = _upsert_section_values_text(text, "runtime", updates)
+    # Native text edits must never replace an otherwise valid operator file
+    # with invalid TOML (for example an unsupported multiline target value).
+    tomllib.loads(text2)
+    if text2 == text:
+        return str(p), False
+    p.parent.mkdir(parents=True, exist_ok=True)
+    before = p.stat() if p.exists() else None
+    fd, temporary = tempfile.mkstemp(prefix="." + p.name + ".", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if before is not None:
+                os.fchmod(stream.fileno(), before.st_mode & 0o7777)
+                if os.geteuid() == 0:
+                    os.fchown(stream.fileno(), before.st_uid, before.st_gid)
+            stream.write(text2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, p)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return str(p), True
+
+
 def upsert_runtime_values(config_path: str, updates: dict[str, object]) -> tuple[str, bool]:
     return upsert_section_values(config_path, "runtime", updates)
 

@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -37,6 +38,8 @@ from mcd_agent.config import (
     AgentConfig,
     DEFAULT_PAGE_HITS_ORPHAN_CLEANUP_GRACE_MIN,
     _invalid_required_runtime_values,
+    apply_runtime_overrides,
+    persist_recovery_runtime_values,
     check_profile_drift_with_mcc,
     load_config,
     persist_profile_authority,
@@ -78,6 +81,7 @@ from mcd_agent.email_counters import repair_campaign_email_counters
 from mcd_agent.executor import render_mautic_command
 from mcd_agent.native_comparator import shared_root_fence_path
 from mcd_agent.state_db import connect_state_db, passive_checkpoint
+from mcd_agent import state_recovery
 from mcd_agent.empty_leads_cleanup import CleanupBusy, delete_empty_leads_safely
 from mcd_agent.cleanup_schedule import in_hhmm_window as _in_hhmm_window
 from mcd_agent.fail2ban_guard import ensure_nginx_4xx_scan_safety
@@ -2768,12 +2772,130 @@ def _drop_invalid_required_remote_runtime_values(
     return cleaned
 
 
+def _state_reset_runtime_is_valid(value: object, effective: object) -> bool:
+    if isinstance(effective, bool):
+        return isinstance(value, bool)
+    if isinstance(effective, int):
+        if isinstance(value, bool):
+            return False
+        try:
+            int(value)
+            return True
+        except (ValueError, TypeError, OverflowError):
+            return False
+    if isinstance(effective, float):
+        try:
+            return math.isfinite(float(value))
+        except (ValueError, TypeError, OverflowError):
+            return False
+    if isinstance(effective, dict):
+        return isinstance(value, dict)
+    if isinstance(effective, list):
+        return isinstance(value, (list, str))
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _state_reset_fill_missing(current: Mapping, remote: Mapping) -> dict:
+    result = deepcopy(dict(current))
+    for key, value in remote.items():
+        if key not in result:
+            result[key] = deepcopy(value)
+        elif isinstance(result[key], dict) and result[key] and isinstance(value, dict):
+            # Empty containers are explicit valid operator values. A partial
+            # non-empty instance row can receive only its absent fields.
+            fallback = dict(value)
+            if _is_instance_runtime_map_key(str(key)):
+                fallback = {(_matching_instance_runtime_entry(result[key], str(uid)) or str(uid)): row
+                            for uid, row in value.items()}
+            result[key] = _state_reset_fill_missing(result[key], fallback)
+    return result
+
+
+def _accept_runtime_after_state_reset(config: AgentConfig, store: object,
+                                      response: Mapping, remote_runtime: Mapping) -> None:
+    current = local_runtime_overrides(config)
+    effective = runtime_effective_map(config)
+    allowed = runtime_remote_allowed_keys()
+    def valid(key, value):
+        if key not in allowed or not _state_reset_runtime_is_valid(value, effective.get(key)):
+            return False
+        try:
+            _, applied, unsupported, blocked = apply_runtime_overrides(config, {key: value}, allowed_keys=allowed)
+            return key in applied and not unsupported and not blocked
+        except Exception:
+            return False
+    valid_local = {key: value for key, value in current.items() if valid(key, value)}
+    valid_remote = {key: value for key, value in remote_runtime.items() if valid(key, value)}
+    recovered = _state_reset_fill_missing(valid_local, valid_remote)
+    # These are MCC-derived catalogs, not operator settings. A fresh digest
+    # must describe the bytes actually accepted into the runtime config.
+    derived = {_PLUGIN_OPERATIONS_RUNTIME_KEY, _PATCH_INVENTORY_CATALOG_RUNTIME_KEY}
+    for key in derived & valid_remote.keys():
+        recovered[key] = deepcopy(valid_remote[key])
+    updates = {key: value for key, value in recovered.items()
+               if key not in current or current[key] != value}
+    apply_runtime_overrides(config, recovered, allowed_keys=allowed)
+    if updates:
+        persist_recovery_runtime_values(config.config_file_path, updates)
+        logging.info("MCD state recovery filled runtime keys: %s", ",".join(sorted(updates)))
+    remote_metadata = _runtime_metadata_from_response(response, valid_remote, recovered)
+    _store_runtime_fetch_snapshot(store, response, dict(valid_remote), remote_metadata)
+    store.put_runtime_sync("local_runtime", recovered)
+    store.put_runtime_sync(_LOCAL_RUNTIME_METADATA_KEY,
+                           _runtime_metadata_for_snapshot(None, recovered, source="mcd"))
+    state_recovery.update_receipt(config.state_db_path, runtime_keys_filled=sorted(set(updates) - derived),
+                                  derived_keys_refreshed=sorted(set(updates) & derived),
+                                  desired_state_received=True)
+
+
+def _initialize_recovery_state_schema(path: Path) -> None:
+    store = TaskStore(str(path))
+    try:
+        inventory = InstanceInventory(str(path))
+        inventory.close()
+    finally:
+        store.close()
+
+
+def _bootstrap_reset_runtime_before_admission(config: AgentConfig, store: object,
+                                             instance_uids: list[str], *, stop_event=None,
+                                             single_cycle: bool = False) -> str:
+    stop = stop_event if stop_event is not None else threading.Event()
+    while not stop.is_set():
+        status = "mcc_bootstrap_unavailable"
+        error_type = None
+        for attempt in range(state_recovery.ATTEMPTS):
+            try:
+                status = _bootstrap_remote_runtime_before_local_baseline(
+                    config, store, instance_uids, recover_after_state_reset=True)
+                if status == "applied":
+                    load_config(config.config_file_path, allow_recover_from_mcc=False)
+                    return status
+                if status not in {"disabled", "error", "deferred_remote_stale"}:
+                    status = "mcc_desired_state_unavailable"
+            except Exception as exc:
+                status = "runtime_recovery_failed"
+                error_type = type(exc).__name__
+            if attempt + 1 < state_recovery.ATTEMPTS and stop.wait(0.1 * (attempt + 1)):
+                raise state_recovery.RecoveryDeferred("state_recovery_stopped")
+        state_recovery.update_receipt(config.state_db_path, status="waiting",
+                                      reason=status, runtime_attempts=state_recovery.ATTEMPTS,
+                                      runtime_error_type=error_type)
+        logging.error("MCD state recovery waiting for desired state: reason=%s attempts=%s retry_after_sec=%s",
+                      status, state_recovery.ATTEMPTS, state_recovery.RETRY_WAIT_SEC)
+        if single_cycle:
+            raise state_recovery.RecoveryDeferred(status, attempts=state_recovery.ATTEMPTS)
+        stop.wait(state_recovery.RETRY_WAIT_SEC)
+    raise state_recovery.RecoveryDeferred("state_recovery_stopped")
+
+
 def _bootstrap_remote_runtime_before_local_baseline(
     config: AgentConfig,
     store: object,
     instance_uids: list[str],
     *,
     recover_after_update: bool = False,
+    recover_after_state_reset: bool = False,
 ) -> str:
     """Read canonical MCC state before startup can mistake a missing file row for deletion."""
     if not config.mcc_url or not config.mcc_token:
@@ -2808,6 +2930,9 @@ def _bootstrap_remote_runtime_before_local_baseline(
         (accepted_runtime, previous_mcc_runtime),
     )
     remote_runtime = _drop_invalid_required_remote_runtime_values(remote_runtime)
+    if recover_after_state_reset:
+        _accept_runtime_after_state_reset(config, store, response, remote_runtime)
+        return "applied"
 
     # During the first start after an MCD package/source transition, the
     # mutable include may contain a reset snapshot that was self-stamped by
@@ -3855,6 +3980,7 @@ _DB_DISPATCH_PAUSE_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 _EXTERNAL_TASK_TYPES = {
+    "mautic:import": "import",
     "mautic:segments:update": "segment",
     "mautic:campaign:trigger": "campaign_trigger",
     "mautic:campaigns:trigger": "campaign_trigger",
@@ -13012,7 +13138,11 @@ class TaskStore:
         self._db_lock = threading.RLock()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
-        self._init_sqlite_schema()
+        try:
+            self._init_sqlite_schema()
+        except BaseException:
+            self.conn.close()
+            raise
         self._node_id = _state_node_id(cfg)
         aliases = {str(self._node_id or "").strip()}
         if cfg is not None:
@@ -15370,6 +15500,19 @@ def _sync_external_running_tasks(
         )
 
 
+def _record_external_task_observation(store: object, task: RunningTask, status: str) -> None:
+    record = getattr(store, "put_runtime_sync", None)
+    if not callable(record):
+        return
+    identity = f"{task.root}|{task.task_type}|{task.pid}|{task.pid_start_time}"
+    record("external_task_observation:" + hashlib.sha256(identity.encode()).hexdigest(),
+           {"schema": "mcd-external-task-observation-v1", "root": task.root,
+            "task_type": task.task_type, "entity_id": task.entity_id,
+            "pid": task.pid, "pid_start_time": task.pid_start_time,
+            "command_sha256": hashlib.sha256(task.command_str.encode()).hexdigest(),
+            "status": status, "observed_at": time.time(), "executable_intent": False})
+
+
 def _sync_external_running_tasks_unfenced(
     *,
     installs: list[object],
@@ -15445,13 +15588,18 @@ def _sync_external_running_tasks_unfenced(
         if key not in observed_by_key:
             running.pop(key, None)
             popens.pop(key, None)
+            if store is not None:
+                _record_external_task_observation(store, task, "released")
             stats["released"] += 1
 
     for key, task in observed_by_key.items():
         cur = running.get(key)
         if cur is None:
-            if not task.external and store is not None:
-                task.row_id = store.add_running(task)
+            if store is not None:
+                if not task.external:
+                    task.row_id = store.add_running(task)
+                else:
+                    _record_external_task_observation(store, task, "observed")
             running[key] = task
             stats["adopted"] += 1
             continue
@@ -15461,7 +15609,11 @@ def _sync_external_running_tasks_unfenced(
             or cur.entity_id != task.entity_id
             or cur.task_type != task.task_type
             or cur.command_str != task.command_str
+            or cur.pid_start_time != task.pid_start_time
         ):
+            if store is not None and task.external:
+                _record_external_task_observation(store, cur, "released")
+                _record_external_task_observation(store, task, "observed")
             running[key] = task
             stats["updated"] += 1
     return stats
@@ -21422,6 +21574,16 @@ def run_loop(
 
     global _ACTIVE_PRIORITY_EXECUTOR, _SEGMENT_DISPATCH_WAKEUP, _ORDINARY_REFILL_WAKEUP
     assert_production_runtime_origin(getattr(config, "mcd_install_dir", "/opt/mcd"))
+    try:
+        reset_receipt = state_recovery.wait_for_state_database(
+            config.state_db_path, _initialize_recovery_state_schema,
+            stop_event=_test_stop_event, single_cycle=single_cycle,
+            allow_reset=normalized_state_backend(config) == "sqlite")
+    except state_recovery.RecoveryDeferred as exc:
+        if exc.reason == "state_recovery_stopped":
+            return
+        raise
+    reset_pending = bool(reset_receipt and reset_receipt.get("phase") == "runtime_sync_pending")
     logging.info("MCD loop started")
     # Per-root context metadata is reset before each root pass below.  Keep a
     # function-scope default as well because the first pass may reach the
@@ -21508,13 +21670,28 @@ def run_loop(
             installs = _scheduler_runnable_installs(inventory.list_instances())
     else:
         installs = _scheduler_runnable_installs(inventory.list_instances())
-    recover_after_update = _mcd_runtime_update_recovery_needed(store)
-    bootstrap_status = _bootstrap_remote_runtime_before_local_baseline(
-        config,
-        store,
-        [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
-        recover_after_update=recover_after_update,
-    )
+    if reset_pending:
+        # Observe live processes from the new inventory before any executor
+        # thread or admission can run. This never restores quarantined rows.
+        adopted = _sync_external_running_tasks_unfenced(
+            installs=installs, running=running, popens=popens, store=store)
+        state_recovery.update_receipt(config.state_db_path, live_processes_observed=adopted)
+        recover_after_update = False
+        try:
+            bootstrap_status = _bootstrap_reset_runtime_before_admission(
+                config, store, [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
+                stop_event=_test_stop_event, single_cycle=single_cycle)
+        except state_recovery.RecoveryDeferred as exc:
+            inventory.close()
+            store.close()
+            if exc.reason == "state_recovery_stopped":
+                return
+            raise
+    else:
+        recover_after_update = _mcd_runtime_update_recovery_needed(store)
+        bootstrap_status = _bootstrap_remote_runtime_before_local_baseline(
+            config, store, [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
+            recover_after_update=recover_after_update)
     if bootstrap_status == "applied":
         try:
             config = load_config(config.config_file_path, allow_recover_from_mcc=False)
@@ -21540,6 +21717,9 @@ def run_loop(
         except Exception as exc:
             logging.warning("runtime-overrides post-update recovery reload failed: %s", exc)
     _mark_mcd_runtime_agent_version(store)
+    if reset_pending:
+        state_recovery.update_receipt(config.state_db_path, status="recovered", phase="ready",
+                                      fresh_inventory=True, temporary_state_restored=False, replayed_tasks=0)
     _sync_segment_whitelist_file(config, installs)
     _refresh_instance_db_maps(installs, db_configs_by_root, mautic_timezones_by_root)
     _apply_instance_runtime_guard(installs, reason="startup")
