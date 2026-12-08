@@ -3009,6 +3009,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             nested = current.add_subparsers(dest=f"_scenario_token_{index}", required=True)
             current = nested.add_parser(token, help="Published scenario command")
         current.add_argument("--config", default=default_cfg)
+        current.add_argument("--scenario-catalog-sha256", dest="_scenario_catalog_sha256", help="Expected immutable scenario closure SHA-256")
         inputs = rules["command"]["inputs"]
         for item in inputs["required"] + inputs["optional"]:
             current.add_argument(str(item["flag"]), dest=str(item["name"]), required=item in inputs["required"])
@@ -3040,6 +3041,15 @@ def _dynamic_config_path(argv: list[str]) -> str:
     return _default_config_path()
 
 
+def _dynamic_scenario_pin(argv: list[str]) -> str | None:
+    for index, value in enumerate(argv):
+        if value == "--scenario-catalog-sha256" and index + 1 < len(argv):
+            return argv[index + 1]
+        if value.startswith("--scenario-catalog-sha256="):
+            return value.split("=", 1)[1]
+    return None
+
+
 def main() -> int:
     normalized_argv = _normalize_help_tokens(sys.argv[1:])
     dynamic_rules: list[dict[str, object]] = []
@@ -3050,7 +3060,8 @@ def main() -> int:
         # local config explicitly identifies the runtime catalog.
         if dynamic_config_path.is_file():
             dynamic_config = load_config(str(dynamic_config_path), allow_recover_from_mcc=False)
-            dynamic_rules = load_local_command_rules(dynamic_config)
+            pin = _dynamic_scenario_pin(normalized_argv)
+            dynamic_rules = load_local_command_rules(dynamic_config, expected_catalog_sha256=pin) if pin is not None else load_local_command_rules(dynamic_config)
     except Exception:
         # Dynamic commands are local-only.  If the verified rules catalog is
         # unavailable, argparse must not register those commands.
@@ -3084,6 +3095,7 @@ def main() -> int:
                 "command": {"command_id": command_identity(rules)[-1]},
                 "input": value,
                 "_local_scenario": True,
+                **({"scenario_catalog_sha256": args._scenario_catalog_sha256} if args._scenario_catalog_sha256 is not None else {}),
             },
             config=cfg,
             scenario_downloader=None,

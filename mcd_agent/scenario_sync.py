@@ -254,7 +254,7 @@ def _package_matches(path: Path, row: Mapping[str, Any]) -> bool:
         return False
 
 
-def read_runtime(config: Any) -> dict[str, Any]:
+def read_runtime(config: Any, *, verify_objects: bool = True) -> dict[str, Any]:
     """Return the verified projection sent back to MCC, or an empty object."""
     try:
         root = runtime_root(config)
@@ -276,7 +276,7 @@ def read_runtime(config: Any) -> dict[str, Any]:
         expected = "sha256:" + _sha256(_canonical(manifest))
         if str(value.get("manifest_sha256") or "").lower() != expected:
             return {}
-        for row in rows:
+        for row in rows if verify_objects else []:
             if not _package_matches(_package_path(root, row), row):
                 return {}
             if row.get("scenario_catalog_integrity") and not _closure_matches(root, row):
@@ -416,19 +416,58 @@ def _closure_matches(root: Path, row: Mapping[str, Any]) -> bool:
 def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path) -> None:
     from mcd_agent.scenario_rules import load_local_command_rules
     directory, relative, base_url = _closure_location(stage, row)
+    available = [_package_path(stage, row)]
     def obtain(relative: str, pin: Mapping[str, Any]) -> None:
         target = directory / relative
         normalized = {"package": {**pin, "sha256": _raw_sha(pin["sha256"])}, "download_url": base_url + quote(relative, safe="/")}
         if not _package_matches(target, normalized):
-            _download(config, normalized, target)
+            cached = next((path for path in available if path != target and _package_matches(path, normalized)), None)
+            if cached is None:
+                cached = _matching_cached_bytes(stage, normalized)
+            if cached is not None:
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                shutil.copyfile(cached, target)
+                target.chmod(0o600)
+            else:
+                _download(config, normalized, target)
     obtain(relative, row["scenario_catalog_integrity"])
-    for item in _closure_files(directory / relative):
+    files = _closure_files(directory / relative)
+    available.extend(directory / item["path"] for item in files)
+    for item in files:
         if item["path"] == relative:
             raise ScenarioSyncError("scenario_sync_catalog_self_reference")
         obtain(item["path"], item)
-    records = load_local_command_rules(config, catalog_root=stage)
+    records = load_local_command_rules(config, catalog_root=stage, active_rows=[row])
     if not any(Path(record["catalog_path"]) == directory / relative for record in records):
         raise ScenarioSyncError("scenario_sync_catalog_rules_invalid")
+
+
+def _cached_package(root: Path, row: Mapping[str, Any]) -> Path | None:
+    from mcd_agent.scenario_rules import _safe_relative
+    current = _package_path(root, row)
+    if _package_matches(current, row):
+        return current
+    if row.get("scenario_catalog_integrity"):
+        try:
+            directory, relative, _url = _closure_location(root, row)
+            manifest_path = directory / relative
+            if _package_matches(manifest_path, {"package": row["scenario_catalog_integrity"]}):
+                manifest = json.loads(manifest_path.read_bytes())
+                candidate = directory / _safe_relative(manifest["entrypoint"]["path"], "scenario_sync_catalog_path_invalid")
+                if _package_matches(candidate, row):
+                    return candidate
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return _matching_cached_bytes(root, row)
+
+
+def _matching_cached_bytes(root: Path, row: Mapping[str, Any]) -> Path | None:
+    # Cache location or delivery provenance is not an execution authority.
+    # Only the selected task's expected size/digest matters here.
+    try:
+        return next((path for path in root.rglob("*") if _package_matches(path, row)), None)
+    except OSError:
+        return None
 
 
 def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -455,8 +494,8 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
             current_root = root
             for row in rows:
                 destination = _package_path(stage, row)
-                current_path = _package_path(current_root, row)
-                if _package_matches(current_path, row):
+                current_path = _cached_package(current_root, row)
+                if current_path is not None:
                     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     shutil.copyfile(current_path, destination)
                     cached.append(f"{row['id']}@{row['version']}")

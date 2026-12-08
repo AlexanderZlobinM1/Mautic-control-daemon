@@ -66,7 +66,7 @@ def _arg(value: Any, code: str) -> dict[str, Any]:
         raise ScenarioRulesError(code)
     name = _text(item["name"], code, 64)
     flag = _text(item["flag"], code, 128)
-    if not _FIELD_RE.fullmatch(name) or not re.fullmatch(r"--[a-z][a-z0-9-]{0,63}", flag) or item["type"] not in _ALLOWED_TYPES:
+    if not _FIELD_RE.fullmatch(name) or flag in {"--config", "--scenario-catalog-sha256"} or not re.fullmatch(r"--[a-z][a-z0-9-]{0,63}", flag) or item["type"] not in _ALLOWED_TYPES:
         raise ScenarioRulesError(code)
     return {"name": name, "flag": flag, "type": item["type"]}
 
@@ -269,7 +269,7 @@ def capability_id(rules: Mapping[str, Any]) -> str:
     return str(root["module"]["id"]).replace("-", "_")
 
 
-def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -> list[dict[str, Any]]:
+def load_local_command_rules(config: Any, *, catalog_root: Path | None = None, active_rows: list[Mapping[str, Any]] | None = None, expected_catalog_sha256: str | None = None) -> list[dict[str, Any]]:
     """Read only verified rules from the active local scenario catalog.
 
     No network fetch or state mutation is allowed here.  A rules command is
@@ -279,8 +279,12 @@ def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -
     try:
         from mcd_agent.scenario_sync import read_runtime, runtime_root
 
-        runtime = read_runtime(config) if catalog_root is None else {}
+        expected = _sha(expected_catalog_sha256, "scenario_rules_catalog_pin_invalid") if expected_catalog_sha256 is not None else None
+        runtime = read_runtime(config, verify_objects=False) if catalog_root is None else {"scenarios": active_rows or []}
         root = runtime_root(config) if catalog_root is None else catalog_root
+        if not expected and catalog_root is None and not runtime and (root / "manifest.json").exists():
+            # A damaged selection record is not permission to run history.
+            return []
     except Exception:
         return []
     records: list[dict[str, Any]] = []
@@ -314,7 +318,12 @@ def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -
             if not isinstance(rules_ref, Mapping) or not isinstance(catalog_ref, str):
                 continue
             standalone_path = catalog_path.parent / _safe_relative(catalog_ref, "scenario_rules_catalog_invalid")
-            standalone = json.loads(standalone_path.read_text(encoding="utf-8"))
+            standalone_raw = standalone_path.read_bytes()
+            if isinstance(row, Mapping) and row.get("scenario_catalog_integrity"):
+                pin = row["scenario_catalog_integrity"]
+                if len(standalone_raw) != pin["size"] or hashlib.sha256(standalone_raw).hexdigest() != _sha(pin["sha256"], "scenario_rules_catalog_invalid"):
+                    raise ScenarioRulesError("scenario_rules_bundle_integrity_mismatch")
+            standalone = json.loads(standalone_raw)
             if not isinstance(standalone, Mapping) or standalone.get("schema") != "mcc-standalone-scenario-manifest-v1":
                 raise ScenarioRulesError("scenario_rules_bundle_invalid")
             publication = standalone.get("publication")
@@ -346,6 +355,8 @@ def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -
             if len(matches) != 1 or executable["path"] != entrypoint_rel or _sha(executable["sha256"], "scenario_rules_executable_invalid") != _sha(matches[0].get("sha256"), "scenario_rules_executable_invalid") or executable["size"] != matches[0].get("size"):
                 raise ScenarioRulesError("scenario_rules_executable_binding_mismatch")
             package_path = standalone_path.parent / str(entrypoint.get("path") or "")
+            if isinstance(row, Mapping) and (package_path.stat().st_size != row["package"]["size"] or hashlib.sha256(package_path.read_bytes()).hexdigest() != _sha(row["package"]["sha256"], "scenario_rules_executable_invalid")):
+                raise ScenarioRulesError("scenario_rules_executable_binding_mismatch")
             records.append({
                 "rules": rules,
                 "scenario_id": str(row.get("id") if isinstance(row, Mapping) else manifest.get("id") or standalone.get("scenario_id") or rules["module"]["id"]),
@@ -353,11 +364,38 @@ def load_local_command_rules(config: Any, *, catalog_root: Path | None = None) -
                 "package_path": package_path,
                 "catalog_path": standalone_path,
                 "bundle_manifest_path": catalog_path,
-                "catalog_sha256": hashlib.sha256(standalone_path.read_bytes()).hexdigest(),
+                "catalog_sha256": hashlib.sha256(standalone_raw).hexdigest(),
                 "bundle_manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
                 "rules_sha256": _sha(rules_ref["sha256"], "scenario_rules_sha256_invalid"),
+                "runtime_selected": isinstance(row, Mapping),
                 "upgrade_transition": dict(row.get("upgrade_transition") or {}) if isinstance(row, Mapping) and isinstance(row.get("upgrade_transition"), Mapping) else {},
             })
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, ScenarioRulesError):
             continue
-    return records
+    grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for record in records:
+        if expected and record["catalog_sha256"] != expected:
+            continue
+        pinned = [row for row in runtime.get("scenarios", []) if row.get("id") == record["scenario_id"]
+                  and (row.get("scenario_catalog_integrity") or Path(str(row.get("scenario_catalog") or "")).is_absolute())]
+        if not expected and pinned and not record["runtime_selected"]:
+            # Exact pinned bytes may be manually cached at another location.
+            # A different historical revision is never a fallback for a
+            # missing/corrupt currently selected publication.
+            matching = [row for row in pinned if row.get("version") == record["scenario_revision"]
+                        and row.get("scenario_catalog_integrity")
+                        and _sha(row["scenario_catalog_integrity"]["sha256"], "scenario_rules_catalog_invalid") == record["catalog_sha256"]
+                        and _sha(row["package"]["sha256"], "scenario_rules_executable_invalid") == _sha(record["rules"]["argv_translation"]["executable"]["sha256"], "scenario_rules_executable_invalid")]
+            if not matching:
+                continue
+            record["runtime_selected"] = True
+            record["upgrade_transition"] = dict(matching[0].get("upgrade_transition") or {})
+        grouped.setdefault(command_identity(record["rules"]), []).append(record)
+    selected = []
+    for group in grouped.values():
+        active = [record for record in group if record["runtime_selected"]]
+        choices = active or group
+        identities = {(record["scenario_id"], record["scenario_revision"], record["catalog_sha256"], record["bundle_manifest_sha256"], record["rules_sha256"]) for record in choices}
+        if len(identities) == 1:
+            selected.append(choices[0])
+    return selected

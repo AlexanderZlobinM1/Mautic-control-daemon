@@ -17,7 +17,13 @@
     "stdout_marker": "MCD_SCENARIO_RECEIPT=",
     "stdout_framing": "one JSON object after marker on one line",
     "success_exit_code": 0,
-    "failure_exit_code": 1
+    "failure_exit_code": 1,
+    "publication_pin_argument": [
+      "--scenario-catalog-sha256",
+      "<selected standalone manifest SHA-256>"
+    ],
+    "publication_pin_required_for_mcc": true,
+    "publication_pin_semantics": "Executor metadata, excluded from normalized inputs/input_sha256; selects exact verified local closure before parsing/execution. No fallback if unavailable."
   },
   "types": {
     "common": {
@@ -113,7 +119,8 @@
     },
     "closure": "standalone files all pinned by SHA/size, including outer manifest and rules; no self-reference",
     "cache": "exact matching online/manual/preinstalled bytes are reused without GET/HEAD",
-    "activation": "verify closure/rules/executable before atomic activation; preserve previous active runtime on failure"
+    "activation": "verify closure/rules/executable before atomic activation; preserve previous active runtime on failure",
+    "revision_selection": "Explicit request catalog pin selects matching verified bytes. Otherwise one current local catalog pin overrides preserved history. Ambiguous manual revisions are unavailable; no local latest."
   },
   "identity": {
     "command_tokens": "rules.command.tokens",

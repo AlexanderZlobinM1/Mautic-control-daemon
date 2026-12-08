@@ -64,3 +64,24 @@ has no release-generation list or operation policy. Unsupported predicates,
 missing observations and failed comparisons block before materialization/exec.
 The terminal schema identifier also comes from `rules.receipt.schema`; existing
 rules retain their existing identifier and result behavior.
+
+A selected local MCC catalog pin wins over cached historical revisions of the
+same command. History remains stored. A missing/corrupt selected publication
+never falls back to history. With no selection metadata, a single verified
+manual publication is usable; conflicting manual revisions are unavailable,
+not resolved by a local "latest" guess. Unrelated unavailable objects do not
+hide a complete selected command. Existing unpinned legacy URL rows do not
+replace an independently installed rules bundle.
+
+Identical required bytes are reused across the main artifact and its closure
+paths. A manually seeded complete closure can also populate the main artifact
+cache without a GET/HEAD. This is reuse of expected digests, not new provenance
+or an additional cache authority.
+
+MCC invokes a selected publication with generic executor metadata
+`--scenario-catalog-sha256 <standalone-manifest-sha256>`. This is excluded from
+script inputs/input SHA. The parser and executor use only that exact verified
+closure, including matching cached history if explicitly requested. An absent
+pin match never falls back to the current command. Existing invocations without
+this optional metadata keep their established behavior. This binds the selected
+artifact before mutation instead of detecting a publication race afterward.

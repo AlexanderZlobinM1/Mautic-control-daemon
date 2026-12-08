@@ -233,13 +233,15 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
     command = str((job.get("command") or {}).get("command_id") or "")
     requested_capability = str((job.get("capability") or {}).get("capability_id") or "")
     record = None
-    for candidate in load_local_command_rules(config):
+    expected = job.get("scenario_catalog_sha256")
+    records = load_local_command_rules(config, expected_catalog_sha256=expected) if expected is not None else load_local_command_rules(config)
+    for candidate in records:
         rules = candidate["rules"]
         if requested_capability == capability_id(rules) and command == command_identity(rules)[-1]:
             record = candidate
             break
     if record is None:
-        return {"status": "failed", "reason": "scenario_command_not_registered"}
+        return {"status": "failed", "reason": "scenario_command_pin_unavailable" if expected is not None else "scenario_command_not_registered"}
     try:
         value = validate_command_inputs(record["rules"], job.get("input") or {})
         result = _run_once(config, record, value, lambda: _execute_record(record, value, job, config))

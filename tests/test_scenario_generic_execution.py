@@ -230,7 +230,7 @@ def test_online_pinned_closure_registers_executes_and_reuses_cache_without_reque
     from mcd_agent import scenario_sync
     cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
     assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
-    assert len(calls)==5 # executable + pinned manifest + three manifest files
+    assert len(calls)==4 # main bytes reused for closure entrypoint, not downloaded twice
     assert scenario_sync.read_runtime(cfg)['manifest_sha256']==payload['manifest_sha256']
     assert runtime.execute(job,config=cfg)['status']=='succeeded'
     calls.clear()
@@ -240,7 +240,7 @@ def test_online_pinned_closure_registers_executes_and_reuses_cache_without_reque
     bundle=Path(cfg.mcd_install_dir)/'runtime/scenario/sample-scenario/1.0.0/bundle'
     (bundle/'scenario.py').write_bytes(b'corrupt')
     assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
-    assert len(calls)==1 and calls[0].endswith('/catalog/scenario.py')
+    assert calls==[] # exact main bytes already exist in the artifact cache
 
 
 def test_manually_seeded_exact_cache_activates_without_network_or_transport_provenance(tmp_path,monkeypatch):
@@ -248,7 +248,6 @@ def test_manually_seeded_exact_cache_activates_without_network_or_transport_prov
     cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
     directory=Path(cfg.mcd_install_dir)/'runtime/scenario/sample-scenario/1.0.0'
     (directory/'bundle').mkdir(parents=True)
-    (directory/'sample-scenario-1.0.0.sh').write_bytes(content['scenario.py'])
     for name,data in content.items():(directory/'bundle'/name).write_bytes(data)
     monkeypatch.setattr(scenario_sync.request,'urlopen',lambda *a,**k:pytest.fail('exact cache must not fetch or HEAD'))
     assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
@@ -306,7 +305,7 @@ def test_cli_marker_binding_and_single_post_operation_refresh_survive_sync_failu
         return {'status':'ok'}
     monkeypatch.setattr(state_push,'sync_patch_inventory_after_operation',sync)
     def invoke():
-        monkeypatch.setattr(sys,'argv',['mcd-cli','sample','invoke','--config',str(config_file),*[s for k,v in job['input'].items() for s in ('--'+k.replace('_','-'),v)]])
+        monkeypatch.setattr(sys,'argv',['mcd-cli','sample','invoke','--config',str(config_file),'--scenario-catalog-sha256',hashlib.sha256((directory/'standalone-manifest.json').read_bytes()).hexdigest(),*[s for k,v in job['input'].items() for s in ('--'+k.replace('_','-'),v)]])
         assert cli.main()==0
         output=capsys.readouterr().out
         assert output.count('MCD_SCENARIO_RECEIPT=')==1
@@ -355,3 +354,93 @@ def test_unused_host_provider_is_not_resolved_for_existing_context(tmp_path,monk
     monkeypatch.setattr(mautic_version_cache,'read_mautic_version_evidence_read_only',lambda _: {'version':'6.0.10'})
     monkeypatch.setattr(host_identity,'resolve_agent_identity',lambda _:pytest.fail('unselected provider must not create a template marker'))
     assert provide(SimpleNamespace(state_db_path=str(tmp_path/'state.db')),'fixture-1')['source_version']=='6.0.10'
+
+
+def test_new_active_revision_supersedes_cached_history_without_duplicate_cli_tokens(tmp_path,monkeypatch):
+    import shutil
+    from mcd_agent import scenario_sync
+    cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
+    old=Path(cfg.mcd_install_dir)/'runtime/scenario/history/0.9.0'
+    old.mkdir(parents=True)
+    for name,data in content.items():(old/name).write_bytes(data)
+    p=old/'manifest.json';doc=json.loads(p.read_text());doc['version']='0.9.0';p.write_text(json.dumps(doc))
+    manifest=old/'standalone-manifest.json';doc=json.loads(manifest.read_text())
+    for item in doc['files']:
+        if item['path']=='manifest.json':item.update(sha256=hashlib.sha256(p.read_bytes()).hexdigest(),size=p.stat().st_size)
+    manifest.write_text(json.dumps(doc))
+    assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
+    records=load_local_command_rules(cfg)
+    assert len(records)==1 and records[0]['scenario_revision']=='1.0.0'
+    from mcd_agent.cli import _build_parser
+    _build_parser(records)
+    assert old.exists() # immutable cached history stays on disk
+    assert not any(url.endswith('/artifact') for url in calls)
+    old_pin=hashlib.sha256((old/'standalone-manifest.json').read_bytes()).hexdigest()
+    exact=load_local_command_rules(cfg,expected_catalog_sha256='sha256:'+old_pin)
+    assert len(exact)==1 and exact[0]['scenario_revision']=='0.9.0'
+    job['scenario_catalog_sha256']='sha256:'+old_pin
+    result=runtime.execute(job,config=cfg)
+    assert result['status']=='succeeded' and result['scenario']['catalog_sha256']==old_pin
+    assert result['scenario']['revision']=='0.9.0'
+    job['input']['operation_id']='must-not-run'
+    job['scenario_catalog_sha256']='f'*64
+    assert runtime.execute(job,config=cfg)['reason']=='scenario_command_pin_unavailable'
+    assert count.read_text()=='1'
+
+
+def test_ambiguous_manual_revisions_never_choose_a_local_latest(tmp_path,monkeypatch):
+    import shutil
+    cfg,directory,root,count,job=_bundle(tmp_path,monkeypatch)
+    other=directory.parent/'2.0.0';shutil.copytree(directory,other)
+    p=other/'manifest.json';doc=json.loads(p.read_text());doc['version']='2.0.0';p.write_text(json.dumps(doc))
+    assert load_local_command_rules(cfg)==[]
+    assert runtime.execute(job,config=cfg)['reason']=='scenario_command_not_registered'
+
+
+def test_corrupt_active_publication_never_falls_back_to_cached_history(tmp_path,monkeypatch):
+    from mcd_agent import scenario_sync
+    cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
+    old=Path(cfg.mcd_install_dir)/'runtime/scenario/history/0.9.0';old.mkdir(parents=True)
+    for name,data in content.items():(old/name).write_bytes(data)
+    p=old/'manifest.json';doc=json.loads(p.read_text());doc['version']='0.9.0';p.write_text(json.dumps(doc))
+    p=old/'standalone-manifest.json';doc=json.loads(p.read_text())
+    for item in doc['files']:
+        if item['path']=='manifest.json':
+            raw=(old/'manifest.json').read_bytes();item.update(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+    p.write_text(json.dumps(doc))
+    assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
+    active=Path(cfg.mcd_install_dir)/'runtime/scenario/sample-scenario/1.0.0/bundle/scenario.py'
+    active.write_bytes(b'corrupt')
+    assert load_local_command_rules(cfg)==[]
+    assert not count.exists()
+
+
+def test_unrelated_unavailable_object_does_not_hide_a_complete_selected_command(tmp_path,monkeypatch):
+    from mcd_agent import scenario_sync
+    cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
+    assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
+    p=Path(cfg.mcd_install_dir)/'runtime/scenario/manifest.json';doc=json.loads(p.read_text())
+    other=deepcopy(doc['scenarios'][0]);other['id']='unavailable-other'
+    other['scenario_catalog']=other['scenario_catalog'].replace('/sample-scenario/','/unavailable-other/')
+    doc['scenarios'].append(other)
+    projection=scenario_sync._manifest_projection(family='debian',rows=doc['scenarios'])
+    doc['manifest_sha256']='sha256:'+hashlib.sha256(scenario_sync._canonical(projection)).hexdigest();p.write_text(json.dumps(doc))
+    assert scenario_sync.read_runtime(cfg)=={}
+    assert len(load_local_command_rules(cfg))==1
+    assert runtime.execute(job,config=cfg)['status']=='succeeded'
+    # Corrupt selection metadata itself never means "choose a local latest".
+    p.write_text('broken selection')
+    assert load_local_command_rules(cfg)==[]
+
+
+def test_legacy_unpinned_url_does_not_hide_existing_preinstalled_command(tmp_path,monkeypatch):
+    from mcd_agent import scenario_sync
+    cfg,root,count,job,payload,content,calls=_online_bundle(tmp_path,monkeypatch)
+    manual=Path(cfg.mcd_install_dir)/'runtime/scenario/preinstalled';manual.mkdir(parents=True)
+    for name,data in content.items():(manual/name).write_bytes(data)
+    del payload['scenarios'][0]['scenario_catalog_integrity']
+    projection=scenario_sync._manifest_projection(family='debian',rows=payload['scenarios'])
+    payload['manifest_sha256']='sha256:'+hashlib.sha256(scenario_sync._canonical(projection)).hexdigest()
+    assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
+    assert len(load_local_command_rules(cfg))==1
+    assert runtime.execute(job,config=cfg)['status']=='succeeded'
