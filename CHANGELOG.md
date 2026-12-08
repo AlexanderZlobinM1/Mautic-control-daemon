@@ -1,3 +1,6 @@
+## 1.7.95 - 2026-12-08
+- Recover confirmed corrupt SQLite state after three failed startup checks: quarantine forensic bytes, atomically initialize fresh native state, preserve valid operator settings and wait for MCC before admission. Re-adopt live imports/segments/campaigns without restoring old task intent; defer unavailable recovery inside the daemon.
+
 ## 1.7.94 - 2026-12-06
 - Resolve ordinary dependency-chain tiers from one normalized cycle snapshot per lookup, avoiding repeated normalization of every baseline for every candidate on large instances. Preserve tier/ancestor guards and fresh-state behavior.
 

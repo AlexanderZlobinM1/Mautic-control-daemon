@@ -1713,6 +1713,36 @@ def persist_profile_runtime_values(config_path: str, profile_name: str, updates:
     return str(p), True
 
 
+def persist_recovery_runtime_values(config_path: str, updates: dict[str, object]) -> tuple[str, bool]:
+    """Atomically fill recovered fields without rewriting unrelated settings."""
+    import os
+    import tempfile
+    p = _resolve_mutable_config_path(config_path).resolve()
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    text2 = _upsert_section_values_text(text, "runtime", updates)
+    # Native text edits must never replace an otherwise valid operator file
+    # with invalid TOML (for example an unsupported multiline target value).
+    tomllib.loads(text2)
+    if text2 == text:
+        return str(p), False
+    p.parent.mkdir(parents=True, exist_ok=True)
+    before = p.stat() if p.exists() else None
+    fd, temporary = tempfile.mkstemp(prefix="." + p.name + ".", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if before is not None:
+                os.fchmod(stream.fileno(), before.st_mode & 0o7777)
+                if os.geteuid() == 0:
+                    os.fchown(stream.fileno(), before.st_uid, before.st_gid)
+            stream.write(text2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, p)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return str(p), True
+
+
 def upsert_runtime_values(config_path: str, updates: dict[str, object]) -> tuple[str, bool]:
     return upsert_section_values(config_path, "runtime", updates)
 

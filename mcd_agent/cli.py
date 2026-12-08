@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from mcd_agent import __version__
+from mcd_agent import __version__, state_recovery
 from mcd_agent.backup import (
     backup_preflight,
     backup_profile_apply_sync,
@@ -3150,6 +3150,7 @@ def main() -> int:
 
     if args.cmd == "health":
         versions = agent_version_payload()
+        cfg = None
         try:
             cfg = load_config(args.config, allow_recover_from_mcc=False)
             install_dir = str(getattr(cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")
@@ -3168,6 +3169,17 @@ def main() -> int:
         }
         if integrity.get("status") == "failed":
             payload["reason"] = str((integrity.get("errors") or [{}])[0].get("code") or "runtime_integrity_failed")
+        state_path = getattr(cfg, "state_db_path", None)
+        if state_path:
+            try:
+                recovery = state_recovery.read_receipt(state_path)
+                if recovery is not None:
+                    payload["state_recovery"] = {key: recovery.get(key) for key in ("schema", "status", "phase", "attempts")}
+                    if recovery.get("phase") != "ready" and payload["status"] == "ok":
+                        payload.update(status="error", reason="state_db_recovery_pending")
+            except (OSError, state_recovery.RecoveryDeferred):
+                if payload["status"] == "ok":
+                    payload.update(status="error", reason="state_db_recovery_receipt_unavailable")
         if args.json:
             print(json.dumps(payload))
         else:

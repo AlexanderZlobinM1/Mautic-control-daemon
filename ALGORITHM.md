@@ -1,5 +1,15 @@
 # Алгоритм MCD: admission и dispatch сегментов
 
+Повреждённая SQLite state DB проверяется три раза перед запуском scheduler.
+При подтверждённом CORRUPT/NOTADB исходные DB/WAL/SHM уходят в quarantine с SHA,
+чистая штатная схема публикуется атомарно. Старые task rows, очереди, claims,
+cursors и replay intents не восстанавливаются. Только текущий inventory и MCC
+desired state заполняют missing/invalid runtime keys без замены валидных локальных
+настроек. Уже живые Mautic-процессы заново наблюдаются по PID/command/root до новых
+admission; для import используется тот же adoption/watchdog путь. При невозможном
+reset или MCC sync daemon ждёт внутри процесса, не создавая restart-loop.
+Контракт и фазы описаны в docs/mcd-state-db-recovery.md.
+
 При построении ordinary dependency chain карта important/remaining вычисляется
 один раз для выбранного cycle snapshot. Проверки каждого кандидата используют
 эту карту без повторной нормализации всех baseline. Карта не кешируется между

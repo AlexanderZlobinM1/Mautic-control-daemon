@@ -10,6 +10,9 @@ checkpointing may give up immediately when a reader is active.
 from __future__ import annotations
 
 import sqlite3
+import fcntl
+import os
+from urllib.parse import unquote, urlsplit
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -20,6 +23,47 @@ STATE_DB_TIMEOUT_SECONDS = 15.0
 STATE_DB_BUSY_TIMEOUT_MS = 5000
 STATE_DB_AUTOCHECKPOINT_PAGES = 1000
 _T = TypeVar("_T")
+
+
+def state_db_access_lease(path: str | Path, *, exclusive: bool = False, blocking: bool = True,
+                          timeout: float = STATE_DB_TIMEOUT_SECONDS):
+    """Keep recovery replacement mutually exclusive with writable store handles."""
+    value = str(path)
+    if value == ":memory:" or value.startswith("file::memory:"):
+        return None
+    if value.startswith("file:"):
+        value = unquote(urlsplit(value).path)
+    canonical = Path(value).resolve()
+    lock_path = canonical.with_name(canonical.name + ".access.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    stream = os.fdopen(fd, "rb+")
+    try:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not blocking or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+class _StateConnection(sqlite3.Connection):
+    _state_access_lease = None
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            lease, self._state_access_lease = self._state_access_lease, None
+            if lease is not None:
+                lease.close()
 
 
 def configure_state_db_connection(
@@ -53,15 +97,26 @@ def connect_state_db(
 ) -> sqlite3.Connection:
     """Open a state connection with the shared WAL/lock policy."""
 
-    conn = sqlite3.connect(
-        str(path),
-        timeout=max(0.1, float(timeout)),
-        check_same_thread=check_same_thread,
-        uri=uri,
-    )
-    if row_factory is not None:
-        conn.row_factory = row_factory
-    return configure_state_db_connection(conn, read_only=read_only)
+    lease = None if read_only else state_db_access_lease(path, timeout=timeout)
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            str(path),
+            timeout=max(0.1, float(timeout)),
+            check_same_thread=check_same_thread,
+            uri=uri,
+            factory=_StateConnection,
+        )
+        conn._state_access_lease = lease
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        return configure_state_db_connection(conn, read_only=read_only)
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        elif lease is not None:
+            lease.close()
+        raise
 
 
 def passive_checkpoint(conn: sqlite3.Connection) -> tuple[int, int, int] | None:
