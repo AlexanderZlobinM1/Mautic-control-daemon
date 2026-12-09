@@ -1,3 +1,6 @@
+## 1.7.98 - 2026-12-09
+- Resolve observed instance context only when published bindings or applicability require it. Caller-only external commands keep their declared inputs and no-replay semantics without a live inventory dependency; missing required instance/version/health observations return concrete typed failures before staging.
+
 ## 1.7.97 - 2026-12-09
 - Keep configuration and dynamic command discovery available during scenario-sync activation: classify exact sync/retired transaction directories as transient cache only for installed-runtime verification. Detached release payloads still reject them; update preservation carries only the active scenario cache.
 

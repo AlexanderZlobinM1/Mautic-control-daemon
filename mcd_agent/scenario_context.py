@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from mcd_agent.scenario_rules import ScenarioRulesError
+
 
 def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None = None) -> dict[str, Any]:
     from mcd_agent.instance_uid import canonical_instance_uid
@@ -25,19 +27,19 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     finally:
         inventory.close()
     if len(matches) != 1:
-        raise ValueError("scenario_context_instance_not_current")
+        raise ScenarioRulesError("scenario_context_instance_not_current")
     install = matches[0]
     root = str(getattr(install, "root", "") or "")
     evidence = read_mautic_version_evidence_read_only(root)
     source_version = str(evidence.get("version") or "").strip()
     if not source_version and "source_version" in required:
-        raise ValueError("scenario_context_version_unavailable")
+        raise ScenarioRulesError("scenario_context_version_unavailable")
     php_bin = str(getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php")
     run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
     domain = str(getattr(install, "primary_domain", "") or "").strip()
     health_url = str(getattr(install, "health_url", "") or "").strip() or ("https://" + domain.rstrip("/") + "/s/login" if domain else "")
     if not health_url and "health_url" in required:
-        raise ValueError("scenario_context_health_url_unavailable")
+        raise ScenarioRulesError("scenario_context_health_url_unavailable")
     identity = resolve_agent_identity(config) if required & {"host_name", "local_hostname"} else {}
     return {
         "instance_uid": instance_uid,

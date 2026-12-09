@@ -92,3 +92,12 @@ are present beside the active cache. Only these exact directory names are
 transport cache, never command-registry roots or agent release payloads. Symlink
 replacements and unrelated payload files are rejected. Agent updates preserve
 only the active scenario cache, never an interrupted sync/replay transaction.
+
+Since MCD 1.7.98, native instance observation is resolved only when a binding
+or applicability condition requests it. Rules using only `command.inputs.*`
+can execute without a live inventory record. They retain the same declared
+inputs, publication pin, supervisor and no-replay policy. Their executable owns
+local discovery and preflight; MCD does not infer a root or manufacture an
+inventory entry. Required instance/version/health observations remain fail-closed
+with `scenario_context_instance_not_current`, `scenario_context_version_unavailable`
+or `scenario_context_health_url_unavailable` before materialization.

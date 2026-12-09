@@ -444,3 +444,49 @@ def test_legacy_unpinned_url_does_not_hide_existing_preinstalled_command(tmp_pat
     assert scenario_sync.apply_sync(cfg,payload)['status']=='activated'
     assert len(load_local_command_rules(cfg))==1
     assert runtime.execute(job,config=cfg)['status']=='succeeded'
+
+
+def test_caller_only_rules_do_not_require_a_current_inventory_instance(tmp_path, monkeypatch):
+    cfg, directory, root, count, job = _bundle(tmp_path, monkeypatch)
+    rules_path = directory / 'rules.json'
+    rules = json.loads(rules_path.read_bytes())
+    rules['context']['bindings']['application_root'] = 'command.inputs.expected_root'
+    raw = json.dumps(rules).encode()
+    rules_path.write_bytes(raw)
+    reference = dict(file='rules.json', sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
+    manifest_path = directory / 'manifest.json'
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest['command_rules'] = reference
+    manifest_path.write_text(json.dumps(manifest))
+    standalone_path = directory / 'standalone-manifest.json'
+    standalone = json.loads(standalone_path.read_bytes())
+    for item in standalone['files']:
+        if item['path'] == 'rules.json':
+            item.update(sha256=reference['sha256'], size=reference['size'])
+    standalone_path.write_text(json.dumps(standalone))
+    monkeypatch.setattr(runtime, 'provide', lambda *a, **k: pytest.fail('unrequested instance provider'))
+    result = runtime.execute(job, config=cfg)
+    assert result['status'] == 'succeeded', result
+    assert result['binding']['instance_uid'] == job['input']['instance_uid']
+    assert count.read_text() == '1'
+    assert runtime.execute(job, config=cfg)['no_replay']
+    assert count.read_text() == '1'
+
+
+def test_missing_required_instance_is_typed_and_never_materializes(tmp_path, monkeypatch):
+    from mcd_agent import inventory
+    from mcd_agent.scenario_context import provide
+    cfg, directory, root, count, job = _bundle(tmp_path, monkeypatch)
+
+    class Inventory:
+        def __init__(self, *a): pass
+        def list_instances(self): return []
+        def close(self): pass
+
+    monkeypatch.setattr(inventory, 'InstanceInventory', Inventory)
+    monkeypatch.setattr(runtime, 'provide', provide)
+    monkeypatch.setattr(runtime, '_materialize', lambda _: pytest.fail('missing binding must fail before staging'))
+    result = runtime.execute(job, config=cfg)
+    assert result['status'] == 'failed'
+    assert result['reason'] == 'scenario_context_instance_not_current'
+    assert not count.exists()

@@ -1,5 +1,7 @@
 # Алгоритм MCD: admission и dispatch сегментов
 
+Native instance context запрашивается только для выбранных rules bindings или applicability. Caller-only rules не требуют live inventory; проверки локальных ресурсов остаются во внешнем executable. Если выбранные rules требуют current instance/version/health, отсутствие наблюдения даёт конкретный typed fail до staging/exec; UID не выводится из имени и inventory не дополняется искусственно.
+
 Проверка установленного runtime отличает immutable payload от точных временных каталогов .scenario-sync-* и .scenario-old-* штатной атомарной синхронизации. Во время download/activation чтение конфигурации остаётся доступным; эти каталоги не регистрируют команды и не переносятся при обновлении агента. В detached release они запрещены, посторонние файлы и symlink вместо cache directory по-прежнему отвергаются.
 
 Команды сценариев регистрируются только из локальной verified rules closure. Target resolver и patch catalog используются только по выбранным bindings; произвольные typed поля идут из правил в argv без shell. Pinned online closure использует существующий MCC catalog route и тот же локальный registry, что preinstalled/manual bundles. Optional replay_policy=never записывает intent до exec в native runtime_sync; terminal возвращается повторно, started без terminal не исполняется заново.

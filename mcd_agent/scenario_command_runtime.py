@@ -279,7 +279,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         uses_target = any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|"))
         if uses_target:
             fields.update({"source_version", "install_type"})
-        providers = provide(config, str(value["instance_uid"]), required_fields=fields)
+        providers = provide(config, str(value["instance_uid"]), required_fields=fields) if fields else {}
         _check_applicability(record["rules"], providers)
         requested_target = str(value.get("target") or "")
         catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))
