@@ -85,3 +85,10 @@ closure, including matching cached history if explicitly requested. An absent
 pin match never falls back to the current command. Existing invocations without
 this optional metadata keep their established behavior. This binds the selected
 artifact before mutation instead of detecting a publication race afterward.
+
+MCD 1.7.97 keeps installed-runtime verification available while the existing
+`.scenario-sync-<8-character suffix>` and `.scenario-old-<16 hex>` transactions
+are present beside the active cache. Only these exact directory names are
+transport cache, never command-registry roots or agent release payloads. Symlink
+replacements and unrelated payload files are rejected. Agent updates preserve
+only the active scenario cache, never an interrupted sync/replay transaction.

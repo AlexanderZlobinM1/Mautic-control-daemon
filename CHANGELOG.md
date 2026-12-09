@@ -1,3 +1,6 @@
+## 1.7.97 - 2026-12-09
+- Keep configuration and dynamic command discovery available during scenario-sync activation: classify exact sync/retired transaction directories as transient cache only for installed-runtime verification. Detached release payloads still reject them; update preservation carries only the active scenario cache.
+
 ## 1.7.96 - 2026-12-08
 - Execute published rules-driven commands without implicit upgrade target or patch catalog. Fetch and verify pinned scenario closures through the existing authenticated catalog route; preserve offline/manual cache parity, terminal receipts and durable no-replay policy.
 

@@ -267,3 +267,85 @@ def test_state_push_control_consumes_scenario_sync(monkeypatch, tmp_path):
         config,
     )
     assert received == [(config, {"schema": scenario_sync.SYNC_SCHEMA, "contract_version": "1.0"})]
+
+
+def test_inflight_sync_and_retired_catalog_do_not_poison_ready_runtime(tmp_path, monkeypatch):
+    """A config read during download must see a ready package, not checkout drift."""
+    from mcd_agent import config as config_module, self_update
+
+    config = _config(tmp_path)
+    runtime = Path(config.mcd_install_dir) / "runtime"
+    _runtime_release_fixture(runtime)
+    monkeypatch.setattr(config_module, "DEFAULT_RUNTIME_ARTIFACT_DIR", str(runtime))
+    config_path = tmp_path / "mcd.toml"
+    config_path.write_text('[mcc]\nurl="https://mcc.example"\ntoken="token"\n[state]\nbackend="sqlite"\n')
+    package = b"#!/bin/sh\nexit 0\n"
+    payload = _payload(package)
+    checks = []
+
+    class Response:
+        def __enter__(self):
+            stage = next(runtime.glob(".scenario-sync-*"))
+            (stage / "manifest.json").write_text("{}")
+            retired = runtime / (".scenario-old-" + "a" * 16)
+            retired.mkdir(exist_ok=True)
+            (retired / "manifest.json").write_text("{}")
+            assert self_update._runtime_manifest(runtime, allow_runtime_cache=True)
+            assert config_module.load_config(str(config_path), allow_recover_from_mcc=False).mcc_url == "https://mcc.example"
+            checks.append(True)
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, *_args):
+            return package
+
+    monkeypatch.setattr(scenario_sync.request, "urlopen", lambda *_args, **_kwargs: Response())
+    assert scenario_sync.apply_sync(config, payload)["status"] == "activated"
+    assert checks == [True]
+    assert scenario_sync.read_runtime(config)["manifest_sha256"] == payload["manifest_sha256"]
+    # Detached install packages still reject transport staging/cache contents.
+    import pytest
+    with pytest.raises(RuntimeError, match="mutable cache directory"):
+        self_update._runtime_manifest(runtime)
+    (runtime / ".scenario-other").mkdir()
+    (runtime / ".scenario-other" / "payload.py").write_text("unexpected")
+    with pytest.raises(RuntimeError, match="unlisted payload"):
+        self_update._runtime_manifest(runtime, allow_runtime_cache=True)
+
+
+def test_runtime_rejects_symlink_in_place_of_sync_staging_directory(tmp_path):
+    import pytest
+    from mcd_agent import self_update
+
+    runtime = tmp_path / "runtime"
+    _runtime_release_fixture(runtime)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (runtime / ".scenario-sync-abcdefgh").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="mutable cache path is invalid"):
+        self_update._runtime_manifest(runtime, allow_runtime_cache=True)
+
+
+def test_sync_transaction_can_start_during_runtime_file_walk(tmp_path, monkeypatch):
+    from mcd_agent import self_update
+
+    runtime = tmp_path / "runtime"
+    _runtime_release_fixture(runtime)
+    original = Path.rglob
+
+    def walk(path, pattern):
+        if path == runtime:
+            stage = runtime / ".scenario-sync-abcdefgh"
+            stage.mkdir(exist_ok=True)
+            (stage / "manifest.json").write_text("{}")
+        return original(path, pattern)
+
+    monkeypatch.setattr(Path, "rglob", walk)
+    assert self_update._runtime_manifest(runtime, allow_runtime_cache=True)
+    # Interrupted staging is not update state and must never be replayed/carried.
+    destination = tmp_path / "next"
+    destination.mkdir()
+    assert self_update._preserve_runtime_cache(runtime, destination) == []
+    assert list(destination.iterdir()) == []

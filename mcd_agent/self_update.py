@@ -81,6 +81,7 @@ _RUNTIME_FORBIDDEN_TOP_LEVEL = {
     "tox.ini",
 }
 _RUNTIME_MUTABLE_CACHE_DIRECTORIES = {"scenario"}
+_RUNTIME_SCENARIO_TRANSACTION_RE = re.compile(r"\.(?:scenario-sync-[a-z0-9_]{8}|scenario-old-[0-9a-f]{16})")
 
 
 def assert_production_runtime_origin(install_dir: str | Path = "/opt/mcd") -> None:
@@ -529,7 +530,15 @@ def _runtime_manifest(
             raise RuntimeError(f"runtime manifest payload checksum mismatch: {rel}")
         listed_files.add(rel)
 
-    for name in _RUNTIME_MUTABLE_CACHE_DIRECTORIES:
+    # Sync builds a complete replacement beside scenario/, then atomically
+    # swaps it. These transport transactions are not release payloads and are
+    # never preserved across an agent update. Detached packages still reject
+    # them, exactly as they reject the active mutable scenario cache.
+    cache_names = _RUNTIME_MUTABLE_CACHE_DIRECTORIES | {
+        entry.name for entry in source_dir.iterdir()
+        if _RUNTIME_SCENARIO_TRANSACTION_RE.fullmatch(entry.name)
+    }
+    for name in cache_names:
         cache = source_dir / name
         if not cache.exists() and not cache.is_symlink():
             continue
@@ -545,7 +554,12 @@ def _runtime_manifest(
         and path.name != _RUNTIME_MANIFEST_NAME
         and "__pycache__" not in path.parts
         and path.suffix != ".pyc"
-        and path.relative_to(source_dir).parts[0] not in _RUNTIME_MUTABLE_CACHE_DIRECTORIES
+        and not (
+            allow_runtime_cache and (
+                path.relative_to(source_dir).parts[0] in _RUNTIME_MUTABLE_CACHE_DIRECTORIES
+                or _RUNTIME_SCENARIO_TRANSACTION_RE.fullmatch(path.relative_to(source_dir).parts[0])
+            )
+        )
     }
     unlisted = sorted(actual_files - listed_files)
     if unlisted:

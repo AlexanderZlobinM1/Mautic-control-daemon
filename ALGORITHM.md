@@ -1,5 +1,7 @@
 # Алгоритм MCD: admission и dispatch сегментов
 
+Проверка установленного runtime отличает immutable payload от точных временных каталогов .scenario-sync-* и .scenario-old-* штатной атомарной синхронизации. Во время download/activation чтение конфигурации остаётся доступным; эти каталоги не регистрируют команды и не переносятся при обновлении агента. В detached release они запрещены, посторонние файлы и symlink вместо cache directory по-прежнему отвергаются.
+
 Команды сценариев регистрируются только из локальной verified rules closure. Target resolver и patch catalog используются только по выбранным bindings; произвольные typed поля идут из правил в argv без shell. Pinned online closure использует существующий MCC catalog route и тот же локальный registry, что preinstalled/manual bundles. Optional replay_policy=never записывает intent до exec в native runtime_sync; terminal возвращается повторно, started без terminal не исполняется заново.
 
 Повреждённая SQLite state DB проверяется три раза перед запуском scheduler.
