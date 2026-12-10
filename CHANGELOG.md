@@ -1,3 +1,6 @@
+## 1.6.196 - 2026-12-10
+- Support per-instance required_empty_fields for empty-contact cleanup, including explicit custom-only selection. Verify all selected columns and AND their empty conditions without weakening age, bounded transactional batches, database locking or independent ring retries; malformed/missing selectors fail before deletion.
+
 ## 1.6.195 - 2026-12-08
 - Recover confirmed corrupt SQLite state after three failed startup checks: quarantine forensic bytes, atomically initialize fresh native state, preserve valid operator settings and wait for MCC before admission. Re-adopt live imports/segments/campaigns without restoring old task intent; defer unavailable recovery inside the daemon.
 

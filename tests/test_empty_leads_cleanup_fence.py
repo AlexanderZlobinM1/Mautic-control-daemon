@@ -45,6 +45,7 @@ def test_cleanup_uses_short_db_lock_even_when_instance_root_work_is_active():
         "batch_size": 5000,
         "max_batches": 1,
         "cutoff_utc": "2026-11-20 00:00:00",
+        "required_empty_fields": (),
     }]
     assert db.released == [db.connection]
 

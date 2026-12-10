@@ -20,7 +20,7 @@ def cleanup_fence(root: str, lock_directory: str = "/run/lock/mcd-tasks"):
 
 
 def delete_empty_leads_safely(db, root: str, *, mode: str, batch_size: int, cutoff_utc: str | None,
-                             lock_directory: str = "/run/lock/mcd-tasks"):
+                             required_empty_fields=(), lock_directory: str = "/run/lock/mcd-tasks"):
     """Delete at most one batch under a per-database advisory lock.
 
     ``cutoff_utc=None`` explicitly disables the age predicate for
@@ -44,6 +44,7 @@ def delete_empty_leads_safely(db, root: str, *, mode: str, batch_size: int, cuto
             batch_size=batch_size,
             max_batches=1,
             cutoff_utc=cutoff_utc,
+            required_empty_fields=required_empty_fields,
         )
         if isinstance(result, dict):
             result = dict(result)
