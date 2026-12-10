@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mcd-contact-field-metadata-v1.json",
+  "title": "Ordinary per-instance contact field metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "capability",
+    "mcd_version",
+    "status",
+    "generated_at",
+    "complete",
+    "last_known",
+    "last_known_generated_at",
+    "field_count",
+    "fields",
+    "errors"
+  ],
+  "properties": {
+    "schema": {
+      "const": "mcd-contact-field-metadata-v1"
+    },
+    "schema_version": {
+      "const": "1"
+    },
+    "capability": {
+      "const": "mcd-contact-field-metadata-v1"
+    },
+    "mcd_version": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "last_known": {
+      "type": "boolean"
+    },
+    "last_known_generated_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "field_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5000
+    },
+    "fields": {
+      "type": "array",
+      "maxItems": 5000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "alias",
+          "label",
+          "custom",
+          "classification",
+          "type",
+          "field_type",
+          "group",
+          "object",
+          "storage_type",
+          "max_length",
+          "numeric_precision",
+          "numeric_scale"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_]+$"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "custom": {
+            "type": "boolean"
+          },
+          "classification": {
+            "enum": [
+              "native",
+              "custom"
+            ]
+          },
+          "type": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "field_type": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "object": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "storage_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "max_length": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "numeric_precision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "numeric_scale": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": true
+          },
+          "last_known": {
+            "const": false
+          },
+          "last_known_generated_at": {
+            "type": "null"
+          },
+          "errors": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": false
+          },
+          "errors": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ]
+}

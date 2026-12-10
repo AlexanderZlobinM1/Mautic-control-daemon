@@ -1,3 +1,6 @@
+## 1.7.100 - 2026-12-10
+- Publish bounded contact field metadata for each instance through the ordinary state push. Refresh on its normal cadence, retain durable last-known metadata on failure, and report newly created fields without a UI-triggered job or host RPC.
+
 ## 1.7.99 - 2026-12-10
 - Support per-instance required_empty_fields for empty-contact cleanup, including explicit custom-only selection. Verify all selected columns and AND their empty conditions without weakening age, bounded transactional batches, database locking or independent ring retries; malformed/missing selectors fail before deletion.
 

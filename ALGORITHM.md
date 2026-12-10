@@ -4463,3 +4463,28 @@ MCC может передать до 256 запросов в `patch_inventory_ca
 Root-local observer пересчитывает blockers активного цикла после успешной logical-проверки. Failure cooldown использует текущее окно TaskStore. Контекст хранит failure_blocked_ids, logical_blocked_ids и blockers_checked_at. Ошибка logical scan или смена поколения сохраняет прежний guard; очередь и claims сохраняются.
 
 Суточный backup после назначенного времени остаётся допустимым при истечении interval и после закрытия предпочтительного окна. Занятые worker/lock/claim сохраняют pending_retry с reason и next_due через 60 секунд в backup_schedule_state; действующий claim сохраняется. Успешный receipt блокирует повтор того же дня после рестарта. Параметры StorageBox передаются обычному backup_run выбранным объектом config.
+
+
+### Contact field metadata в обычном state push
+
+Каждый `instances[]` передаёт `contact_field_metadata` по схеме
+`mcd-contact-field-metadata-v1.json`. MCD читает только metadata contact-полей
+из `lead_fields` и сведения о соответствующих колонках `leads`; значения
+контактов, defaults и properties не передаются. SELECT ограничен 5001
+строкой для обнаружения превышения лимита 5000; используется штатный DB
+context с per-session statement timeout 5 секунд. Company-поля исключены.
+
+Снимок привязан к UID/root/DB и сохраняется в существующем runtime_sync.
+Обычная сборка state push обновляет его не чаще `mcc_push_interval_sec`;
+ускоренный push и restart переиспользуют ещё свежий durable снимок. Новый
+contact field появляется после ближайшего due ordinary poll, без открытия
+UI, отдельного report job или другого транспорта. Одинаковая metadata не
+считается изменённой только из-за generated_at.
+
+Успех: status=ok, complete=true, last_known=false. Успешный пустой SELECT
+является полным пустым списком. Ошибка/overflow: status=error, complete=false,
+структурированная безопасная ошибка; последний успешный список сохраняется
+с last_known=true и last_known_generated_at. Без успешного наблюдения список
+пуст, но не authoritative. MCC хранит этот факт в InstanceCache; UI читает
+только MCC cache. Сбор metadata не меняет поля/контакты и не запускает
+очистку; destructive selector по-прежнему проверяет актуальные колонки.

@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 import pymysql
 from pymysql.cursors import DictCursor
 
+from mcd_agent.contact_field_metadata_report import observe as contact_field_metadata_observation
 from mcd_agent import __version__
 from mcd_agent.service_profiles import _configured_external_operation
 from mcd_agent.backup import backup_profile_for_push, backup_profile_sync_payload, backup_state_for_push
@@ -264,6 +265,12 @@ def stable_change_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 stable_patch_inventory.pop("observed_at_utc", None)
                 stable_patch_inventory.pop("last_known_observed_at_utc", None)
                 stable_item["patch_inventory"] = stable_patch_inventory
+            metadata = stable_item.get("contact_field_metadata")
+            if isinstance(metadata, dict):
+                metadata = dict(metadata)
+                metadata.pop("generated_at", None)
+                metadata.pop("last_known_generated_at", None)
+                stable_item["contact_field_metadata"] = metadata
             stable_instances.append(stable_item)
         out["instances"] = stable_instances
     return out
@@ -2760,6 +2767,10 @@ class MCCStatePusher:
                     "runtime_profile": runtime_profile.safe_dict(),
                     "plugins": plugins,
                     "plugin_inventory": plugin_observation,
+                    "contact_field_metadata": contact_field_metadata_observation(
+                        i, self.runtime_store, now_ts=now_ts,
+                        interval_sec=max(1, int(self.cfg.mcc_push_interval_sec)),
+                    ),
                     "sender_type": str(sender.get("sender_type", "") or "").strip() or "unknown",
                     "sender_key": str(sender.get("sender_key", "") or "").strip() or "unknown",
                     "sender_title": str(sender.get("sender_title", "") or "").strip(),
