@@ -207,10 +207,13 @@ class MauticDB:
         query_template: str,
         limit: int = 5000,
         context: dict[str, str] | None = None,
+        *, statement_timeout_sec: int | None = None,
     ) -> list[dict[str, Any]]:
         query = self._render_query(query_template, context=context)
         with self._connect() as conn:
             with conn.cursor() as cur:
+                if statement_timeout_sec is not None:
+                    self._apply_statement_timeout(cur, statement_timeout_sec)
                 cur.execute(query)
                 rows = cur.fetchall()
         out: list[dict[str, Any]] = []

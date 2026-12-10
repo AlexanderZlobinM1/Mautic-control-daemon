@@ -29,7 +29,7 @@ class FakeDB:
         self.query = ""
         self.limit = 0
 
-    def fetch_rows(self, query: str, limit: int = 5000, context: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    def fetch_rows(self, query: str, limit: int = 5000, context: dict[str, str] | None = None, *, statement_timeout_sec=None) -> list[dict[str, Any]]:
         self.query = query
         self.limit = limit
         return self.rows
@@ -81,7 +81,7 @@ class ContactFieldMetadataReportTests(unittest.TestCase):
         self.assertEqual(payload["fields"][0]["max_length"], 191)
         self.assertEqual(payload["fields"][1]["numeric_precision"], 18)
         self.assertEqual(payload["fields"][1]["numeric_scale"], 2)
-        self.assertEqual(db.limit, 5000)
+        self.assertEqual(db.limit, 5001)
         self.assertIn("FROM `ss_lead_fields`", db.query)
         self.assertIn("lf.`label` AS field_label", db.query)
         self.assertIn("lf.`is_fixed`", db.query)
@@ -101,13 +101,10 @@ class ContactFieldMetadataReportTests(unittest.TestCase):
         self.assertNotIn("DELETE ", db.query.upper())
 
     def test_skips_invalid_empty_alias_without_exposing_unrequested_values(self) -> None:
-        payload = collect_contact_field_metadata_report(
-            FakeDB([{"field_alias": "", "field_label": "ignored", "default_value": "private"}])
-        )
-
-        self.assertEqual(payload["field_count"], 0)
-        self.assertEqual(payload["fields"], [])
-        self.assertNotIn("private", str(payload))
+        with self.assertRaisesRegex(ValueError, "alias_invalid"):
+            collect_contact_field_metadata_report(
+                FakeDB([{"field_alias": "", "field_label": "ignored", "default_value": "private"}])
+            )
 
     def test_error_contract_is_structured_for_per_instance_jobs(self) -> None:
         payload = contact_field_metadata_error("database unavailable")
