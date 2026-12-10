@@ -1,3 +1,6 @@
+## 1.7.99 - 2026-12-10
+- Support per-instance required_empty_fields for empty-contact cleanup, including explicit custom-only selection. Verify all selected columns and AND their empty conditions without weakening age, bounded transactional batches, database locking or independent ring retries; malformed/missing selectors fail before deletion.
+
 ## 1.7.98 - 2026-12-09
 - Resolve observed instance context only when published bindings or applicability require it. Caller-only external commands keep their declared inputs and no-replay semantics without a live inventory dependency; missing required instance/version/health observations return concrete typed failures before staging.
 

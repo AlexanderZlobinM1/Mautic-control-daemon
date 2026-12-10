@@ -1230,6 +1230,7 @@ class MauticDB:
         batch_size: int,
         max_batches: int,
         cutoff_utc: str | None,
+        required_empty_fields: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """
         Delete contacts that are unusable for import/matching.
@@ -1240,22 +1241,42 @@ class MauticDB:
 
         Supported modes are intentionally narrow and mirror MCC UI choices.
         Empty means NULL or an empty string; Mautic installations commonly use
-        both representations for unusable contact values.
+        both representations for unusable contact values. Additional selected
+        fields are schema-verified and ANDed with the mode. An explicit empty
+        mode selects custom fields only; zero-length bytes distinguish empty
+        custom values from numeric zero.
         """
         table = self._safe_table(f"{self.cfg.table_prefix}leads")
-        normalized_mode = str(mode or "").strip().lower()
+        if not isinstance(required_empty_fields, (list, tuple)) or len(required_empty_fields) > 32:
+            raise ValueError("invalid_empty_leads_cleanup_fields")
+        fields: list[str] = []
+        seen: set[str] = set()
+        for value in required_empty_fields:
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > 64:
+                raise ValueError("invalid_empty_leads_cleanup_field")
+            field = self._safe_column(value.strip())
+            if field.casefold() not in seen:
+                seen.add(field.casefold())
+                fields.append(field)
+        if not isinstance(mode, str):
+            raise ValueError("invalid_empty_leads_cleanup_mode")
+        normalized_mode = mode.strip().lower()
         if normalized_mode == "email_or_mobile_null":
             normalized_mode = "both_null"
         email_empty = "(`email` IS NULL OR `email` = '')"
         mobile_empty = "(`mobile` IS NULL OR `mobile` = '')"
         if normalized_mode == "both_null":
-            predicate = f"{email_empty} AND {mobile_empty}"
+            conditions = [email_empty, mobile_empty]
         elif normalized_mode == "email_null":
-            predicate = email_empty
+            conditions = [email_empty]
         elif normalized_mode == "mobile_null":
-            predicate = mobile_empty
+            conditions = [mobile_empty]
+        elif normalized_mode in {"", "none"}:
+            conditions = []
         else:
             raise ValueError(f"unsupported_empty_leads_cleanup_mode:{normalized_mode}")
+        if not conditions and not fields:
+            raise ValueError("empty_leads_cleanup_conditions_required")
         if cutoff_utc is None:
             cutoff: str | None = None
         else:
@@ -1265,12 +1286,6 @@ class MauticDB:
         limit = max(1, int(batch_size))
         batches_left = max(1, int(max_batches))
         age_clause = " AND `date_added` < %s" if cutoff is not None else ""
-        select_sql = (
-            f"SELECT `id` FROM `{table}` "
-            f"WHERE {predicate}{age_clause} "
-            "ORDER BY `id` ASC "
-            "LIMIT %s FOR UPDATE"
-        )
         started = time.monotonic()
         total_deleted = 0
         batches_run = 0
@@ -1279,6 +1294,24 @@ class MauticDB:
         selected_total = 0
         last_selected = 0
         with self._connect() as conn:
+            if fields:
+                with conn.cursor() as cur:
+                    columns = self._table_columns(cur, table)
+                observed = {column.casefold(): column for column in columns}
+                resolved: list[str] = []
+                for field in fields:
+                    if field.casefold() not in observed:
+                        raise ValueError(f"unsupported_empty_leads_cleanup_field:{field}")
+                    resolved.append(self._safe_column(observed[field.casefold()]))
+                fields = resolved
+                conditions.extend(
+                    f"(`{field}` IS NULL OR OCTET_LENGTH(`{field}`) = 0)" for field in fields
+                )
+            predicate = " AND ".join(conditions)
+            select_sql = (
+                f"SELECT `id` FROM `{table}` WHERE {predicate}{age_clause} "
+                "ORDER BY `id` ASC LIMIT %s FOR UPDATE"
+            )
             while batches_run < batches_left:
                 conn.begin()
                 try:
@@ -1323,6 +1356,7 @@ class MauticDB:
                     break
         return {
             "mode": normalized_mode,
+            "required_empty_fields": fields,
             "batches_run": batches_run,
             "total_deleted": total_deleted,
             "last_deleted": last_deleted,

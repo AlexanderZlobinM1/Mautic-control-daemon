@@ -136,7 +136,7 @@ def test_legacy_ring_schedule_fields_are_ignored():
         },
     )
     effective = _empty_leads_cleanup_effective_setting(configured, inst)
-    assert effective == (True, "continuous_ring", "both_null", 123, 14, 660, "22:00", "09:00")
+    assert effective == (True, "continuous_ring", "both_null", 123, 14, 660, "22:00", "09:00", ())
 
 
 def test_schedule_mode_is_explicit_and_legacy_planner_fields_remain_ignored():

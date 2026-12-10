@@ -9237,6 +9237,7 @@ def _run_empty_leads_cleanup_ring_item(
         window_min,
         window_start,
         window_end,
+        required_empty_fields,
     ) = _empty_leads_cleanup_effective_setting(config, inst)
     previous_state = dict(empty_leads_cleanup_state_cache.get(root) or {})
     previous_finished_at = float(previous_state.get("finished_at") or 0.0)
@@ -9247,7 +9248,8 @@ def _run_empty_leads_cleanup_ring_item(
     effective_settings = {
         "enabled": bool(enabled),
         "schedule_mode": str(schedule_mode),
-        "mode": str(mode),
+        "mode": mode,
+        "required_empty_fields": required_empty_fields,
         "batch_size": int(batch_size),
         "min_contact_age_days": int(min_contact_age_days),
         "window_min": int(window_min),
@@ -9303,6 +9305,7 @@ def _run_empty_leads_cleanup_ring_item(
             mode=mode,
             batch_size=batch_size,
             cutoff_utc=query_cutoff_utc,
+            required_empty_fields=required_empty_fields,
         )
         deleted = int(result.get("total_deleted", 0) or 0)
         next_due = now if deleted > 0 else now + _MAINTENANCE_CLEANUP_IDLE_RETRY_SEC
@@ -9356,7 +9359,9 @@ def _run_empty_leads_cleanup_ring_item(
         logging.debug("[%s] empty_leads_cleanup ring deferred: %s", root, exc)
         return "deferred"
     except Exception as exc:
-        next_retry = now + _empty_leads_cleanup_retry_delay(config)
+        # Invalid selectors require operator correction, not a hot retry loop.
+        delay = _MAINTENANCE_CLEANUP_IDLE_RETRY_SEC if isinstance(exc, ValueError) else _empty_leads_cleanup_retry_delay(config)
+        next_retry = now + delay
         receipt = {**base_receipt, "event": "failed", "reason": str(exc), "next_due": next_retry}
         _empty_leads_cleanup_state_save(
             store,
@@ -9381,7 +9386,7 @@ def _run_empty_leads_cleanup_ring_item(
 def _empty_leads_cleanup_effective_setting(
     config: AgentConfig,
     inst: object,
-) -> tuple[bool, str, str, int, int, int, str, str]:
+) -> tuple[bool, str, Any, int, int, int, str, str, Any]:
     enabled = bool(getattr(config, "empty_leads_cleanup_enabled", False))
     batch_size = max(1, int(getattr(config, "empty_leads_cleanup_batch_size", 5000) or 5000))
     raw_min_contact_age_days = getattr(config, "empty_leads_cleanup_min_contact_age_days", 7)
@@ -9393,10 +9398,11 @@ def _empty_leads_cleanup_effective_setting(
     window_end = "09:00"
     window_min = max(1, min(1440, int(getattr(config, "empty_leads_cleanup_quiet_window_min", 660) or 660)))
     mode = "both_null"
+    required_empty_fields: Any = ()
     schedule_mode = "continuous_ring"
     settings = getattr(config, "empty_leads_cleanup_instance_settings", {})
     if not isinstance(settings, dict):
-        return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+        return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end, required_empty_fields
     for key in _instance_setting_keys(inst) + ["default"]:
         if key not in settings:
             continue
@@ -9424,15 +9430,18 @@ def _empty_leads_cleanup_effective_setting(
                     window_min = max(1, min(1440, int(raw.get("window_min", raw.get("quiet_window_min")) or window_min)))
                 except Exception:
                     pass
-            raw_mode = str(raw.get("mode", mode) or mode).strip().lower()
+            raw_mode = raw.get("mode", mode)
+            if isinstance(raw_mode, str):
+                raw_mode = raw_mode.strip().lower()
             if raw_mode == "email_or_mobile_null":
                 raw_mode = "both_null"
-            if raw_mode in {"both_null", "email_null", "mobile_null"}:
-                mode = raw_mode
-            return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+            mode = raw_mode
+            if "required_empty_fields" in raw:
+                required_empty_fields = raw["required_empty_fields"]
+            return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end, required_empty_fields
         if isinstance(raw, bool):
-            return bool(raw), schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
-    return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end
+            return bool(raw), schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end, required_empty_fields
+    return enabled, schedule_mode, mode, batch_size, min_contact_age_days, window_min, window_start, window_end, required_empty_fields
 
 
 def _page_hits_orphan_cleanup_effective_setting(
