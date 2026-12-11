@@ -19,9 +19,13 @@ class ImportLivenessMatrixTests(unittest.TestCase):
     production database, host, instance, profile, or command route.
     """
 
-    @staticmethod
-    def _config(**overrides: object) -> SimpleNamespace:
+    def setUp(self) -> None:
+        self._maintenance_runtime = tempfile.TemporaryDirectory(prefix="mcd-import-liveness-")
+        self.addCleanup(self._maintenance_runtime.cleanup)
+
+    def _config(self, **overrides: object) -> SimpleNamespace:
         values = {
+            "scheduler_pause_flag_path": str(Path(self._maintenance_runtime.name) / "scheduler.pause"),
             "enable_import_polling": True,
             "php_bin": "php",
             "mautic_run_as_user": "www-data",

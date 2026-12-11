@@ -283,3 +283,119 @@ def activate_verified_migration_target(root: str | Path, expected: dict[str, Any
     if verified_migration_target(root) != expected:
         raise ValueError("migration target changed before activation")
     (Path(root) / MIGRATION_TARGET_MARKER).unlink()
+
+
+def adopt_mcc_instance_identity(config: Any, *, root: str, domain: str,
+                                expected_legacy_uid: str, instance_uid: str,
+                                instance_code: str, operation_id: str) -> dict[str, Any]:
+    """Accept MCC registry metadata for one existing legacy inventory row.
+
+    No UUID/code is generated, no installation is added, and no Mautic/task
+    data is changed. Existing instance and maintenance profiles keep their
+    meanings. Conflicting authoritative identities are never overwritten.
+    """
+    import os
+    import tempfile
+    from mcd_agent.inventory import InstanceInventory
+    from mcd_agent.maintenance_mode import instance_dispatch_fence, _instance_maintenance_paths, _read_instance_maintenance
+    from mcd_agent.migration_target_operation import atomic_marker_write
+    result = {'schema': 'mcd-instance-identity-adoption-v1', 'status': 'error',
+              'operation_id': operation_id, 'root': root, 'domain': domain,
+              'previous_instance_uid': '', 'instance_uid': instance_uid,
+              'instance_code': instance_code, 'changed': False, 'mutation_started': False,
+              'neighbors_affected': False, 'profile_preserved': True, 'reason': ''}
+    inventory = None
+    snapshots = {}
+    def reject(condition, code):
+        if condition:
+            raise ValueError(code)
+    def restore():
+        for path, (raw, mode) in snapshots.items():
+            if raw is None:
+                path.unlink(missing_ok=True)
+                continue
+            fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+            try:
+                os.fchmod(fd, mode)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+    try:
+        uid = validate_mcc_instance_uid(instance_uid)
+        code = validate_instance_code(instance_code)
+        old = validate_mcc_instance_uid(expected_legacy_uid)
+        reject(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', operation_id), 'instance_identity_adoption_operation_invalid')
+        directory = Path(root)
+        reject(not directory.is_absolute() or not directory.is_dir() or directory.is_symlink()
+               or str(directory.resolve()) != root, 'instance_identity_adoption_root_invalid')
+        reject(not domain or domain != domain.lower().rstrip('.'), 'instance_identity_adoption_domain_invalid')
+        inventory = InstanceInventory(config.state_db_path)
+        with instance_dispatch_fence(config, root, exclusive=True) as admitted, inventory._db_lock:
+            reject(admitted is not True, "instance_identity_adoption_lock_unavailable")
+            rows = inventory.list_all_instances()
+            matches = [i for i in rows if i.root == root]
+            reject(len(matches) != 1, 'instance_identity_adoption_inventory_ambiguous')
+            inst = matches[0]
+            result['previous_instance_uid'] = inst.instance_uid
+            reject(inst.primary_domain != domain or inst.instance_uid not in {old, uid}, 'instance_identity_adoption_binding_mismatch')
+            reject(any(i.root != root and i.instance_uid == uid for i in rows), 'instance_identity_adoption_uid_conflict')
+            reject(bool(inst.instance_code) and (inst.instance_code != code or inst.instance_uid != uid), 'instance_identity_adoption_identity_conflict')
+            marker_path = _marker_path(directory)
+            reject(marker_path.is_symlink(), 'instance_identity_adoption_identity_conflict')
+            marker = read_instance_identity(directory)
+            reject(marker_path.exists() and marker is None, 'instance_identity_adoption_identity_conflict')
+            reject(marker is not None and (marker['instance_uid'] != uid or marker['instance_code'] != code
+                                          or marker['primary_domain'] != domain), 'instance_identity_adoption_identity_conflict')
+            state_path = instance_state_path(directory)
+            reject(state_path.is_symlink(), 'instance_identity_adoption_state_conflict')
+            state = read_instance_state(directory)
+            reject(state_path.exists() and state is None, 'instance_identity_adoption_state_conflict')
+            if state:
+                reject(state['instance_uid'] not in {'', old, uid}
+                       or state['instance_code'] not in {'', code}
+                       or state['primary_domain'] not in {'', domain}, 'instance_identity_adoption_state_conflict')
+            gate_path, _ = _instance_maintenance_paths(config, root)
+            gate = _read_instance_maintenance(config, root)
+            reject(bool(gate) and (gate['instance_uid'] not in {old, uid} or gate['domain'] != domain), 'instance_identity_adoption_maintenance_conflict')
+            changed = inst.instance_uid != uid or inst.instance_code != code or marker is None
+            changed |= bool(state and (state['instance_uid'] != uid or state['instance_code'] != code))
+            changed |= bool(gate and gate['instance_uid'] != uid)
+            if not changed:
+                result.update(status='ok')
+                return result
+            for path in (marker_path, state_path, gate_path):
+                snapshots[path] = (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else (None, 0o600)
+            inventory.conn.execute('SAVEPOINT mcd_identity_adoption')
+            try:
+                result['mutation_started'] = True
+                write_instance_identity(directory, instance_uid=uid, instance_code=code, primary_domain=domain)
+                if state:
+                    write_instance_state(directory, profile=state['profile'], instance_uid=uid,
+                                         instance_code=code, primary_domain=domain,
+                                         ownership_confirmed=state['ownership_confirmed'], cluster_id=state.get('cluster_id'))
+                if gate:
+                    atomic_marker_write(gate_path, {**gate, 'instance_uid': uid})
+                cursor = inventory.conn.execute('UPDATE instances SET instance_uid=?, instance_code=? WHERE root=? AND instance_uid=?',
+                                                (uid, code, root, inst.instance_uid))
+                reject(cursor.rowcount != 1, 'instance_identity_adoption_inventory_changed')
+                inventory.conn.execute('RELEASE SAVEPOINT mcd_identity_adoption')
+            except Exception:
+                try:
+                    inventory.conn.execute('ROLLBACK TO SAVEPOINT mcd_identity_adoption')
+                    inventory.conn.execute('RELEASE SAVEPOINT mcd_identity_adoption')
+                    restore()
+                    result['mutation_started'] = False
+                except Exception:
+                    result['mutation_started'] = None
+                raise
+            result.update(status='ok', changed=True)
+            return result
+    except Exception as exc:
+        reason = str(exc)
+        result['reason'] = reason if reason.startswith('instance_identity_adoption_') else 'instance_identity_adoption_failed'
+        return result
+    finally:
+        if inventory is not None:
+            inventory.close()

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mcd-instance-identity-adoption-v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "status",
+    "operation_id",
+    "root",
+    "domain",
+    "previous_instance_uid",
+    "instance_uid",
+    "instance_code",
+    "changed",
+    "mutation_started",
+    "neighbors_affected",
+    "profile_preserved",
+    "reason"
+  ],
+  "properties": {
+    "operation_id": {
+      "type": "string"
+    },
+    "root": {
+      "type": "string"
+    },
+    "domain": {
+      "type": "string"
+    },
+    "previous_instance_uid": {
+      "type": "string"
+    },
+    "instance_uid": {
+      "type": "string"
+    },
+    "instance_code": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "mcd-instance-identity-adoption-v1"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "changed": {
+      "type": "boolean"
+    },
+    "mutation_started": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "neighbors_affected": {
+      "const": false
+    },
+    "profile_preserved": {
+      "const": true
+    }
+  }
+}

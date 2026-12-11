@@ -3340,3 +3340,32 @@ Target activation использует существующий `.mcd-instance-m
 с durable identity, коммитит inventory и затем удаляет тот же staging marker.
 Ошибка commit или несовпадение identity сохраняет fence; соседние roots работают.
 Новые state profiles/markers для этого не вводятся, argv Certbot не меняется.
+
+
+### Привязка legacy identity и cleanup незавершённой попытки
+
+`instances bind-identity` принимает выделенные MCC UID/code и existing operation ID,
+проверяет exact root/domain/current legacy UID в локальном inventory и принимает
+метаданные под тем же instance dispatch fence. UID/code не генерируются, root и
+данные Mautic не меняются. Existing profile, focused maintenance, очереди и соседи
+сохраняются. Конфликтующий identity marker/UID не перезаписывается. Повтор exact
+binding идемпотентен; обычный state push сообщает фактически принятую identity.
+Receipt: `mcd-instance-identity-adoption-v1`.
+
+Receiver принимает operation ID/DB/user вместе с exact UID/code/root/domains и
+атомарно привязывает их к существующему migration target marker. Перенесённый
+source marker не заменяет claim текущей попытки. Сам receiver не объявляет БД
+созданной: actual importer записывает подтверждённые CREATE-факты в тот же marker.
+
+Cleanup разрешён только для доказанной незавершённой попытки receiving/importing,
+до target_prepared/target_tls_verified/registration. Привязка operation/UID/code/
+root/ordered domains/DB/user обязательна; действующие inventory/vhost/process и
+чужая/shared DB блокируют мутацию. Предсуществующий/shared user сохраняется.
+Один `mcd-instance-migration-target-cleanup-v1` receipt содержит before/after,
+mutation_started, partial_cleanup и конкретные решения по root/DB/user. Повтор
+успешной очистки требует совпадающий terminal receipt и rechecked absence.
+
+MCD 1.6 выполняет `instance-migrate target-cleanup` нативным кодом. В MCD 1.7
+эта OS/DB recipe принадлежит внешнему wrapper; ядро добавляет только generic
+operation metadata. Скопированные identity/profile-файлы staged root не являются
+доказательством active registration. Target-preflight остаётся read-only.

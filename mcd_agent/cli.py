@@ -2626,7 +2626,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     inv = sub.add_parser("instances", help="Manage Mautic instance inventory")
     inv.add_argument("--config", default=default_cfg)
-    inv.add_argument("op", choices=["list", "rescan", "add", "remove"], nargs="?", default="list")
+    inv.add_argument("op", choices=["list", "rescan", "add", "remove", "bind-identity"], nargs="?", default="list")
     inv.add_argument("--name")
     inv.add_argument("--root")
     inv.add_argument("--console-path")
@@ -2638,6 +2638,13 @@ def _build_parser() -> argparse.ArgumentParser:
     inv.add_argument("--db-user")
     inv.add_argument("--db-password")
     inv.add_argument("--db-table-prefix")
+
+    inv.add_argument("--instance-uid", default="")
+    inv.add_argument("--instance-code", default="")
+    inv.add_argument("--operation-id", default="")
+    inv.add_argument("--expected-legacy-uid", default="")
+    inv.add_argument("--expected-domain", default="")
+    inv.add_argument("--json", action="store_true")
 
     reload_cfg = sub.add_parser("reload-config", help="Rescan instances from config/discovery")
     reload_cfg.add_argument("--config", default=default_cfg)
@@ -2850,6 +2857,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "source-stream-files",
             "source-stream-db",
             "target-preflight",
+            "target-cleanup",
             "target-receive-files",
             "target-import-db",
             "target-finalize",
@@ -2878,6 +2886,7 @@ def _build_parser() -> argparse.ArgumentParser:
     inst_migrate.add_argument("--image-ref")
     inst_migrate.add_argument("--wipe-target", action="store_true")
     inst_migrate.add_argument("--wipe-target-db", action="store_true")
+    inst_migrate.add_argument("--operation-id", default="", help="Bind a new migration target to the existing MCC job")
     inst_migrate.add_argument("--json", action="store_true")
 
     inst_runtime = sub.add_parser("instance-runtime", help="Normalize instance PHP runtime")
@@ -4219,10 +4228,25 @@ def main() -> int:
         note = maybe_notify_update(cfg)
         if note:
             print(f"NOTICE: {note}")
+        if args.op == "bind-identity":
+            from mcd_agent.instance_identity import adopt_mcc_instance_identity
+            payload = adopt_mcc_instance_identity(
+                cfg, root=str(args.root or ""), domain=str(args.expected_domain or ""),
+                expected_legacy_uid=str(args.expected_legacy_uid or ""),
+                instance_uid=str(args.instance_uid or ""), instance_code=str(args.instance_code or ""),
+                operation_id=str(args.operation_id or ""),
+            )
+            print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
+            if payload["status"] == "ok":
+                _push_state_after_change(cfg, "instance-identity-adoption")
+            return 0 if payload["status"] == "ok" else 2
         inv = InstanceInventory(cfg.state_db_path)
         ensure_seeded(inv, cfg)
         if args.op == "list":
             rows = inv.list_instances()
+            if args.json:
+                print(json.dumps([i.safe_dict() for i in rows], ensure_ascii=True, indent=2))
+                return 0
             host_name = _mcc_host_name(cfg)
             if not rows:
                 print("No instances")
@@ -5237,6 +5261,17 @@ def main() -> int:
             return stream_source_files(cfg, selector=args.root, output=sys.stdout.buffer)
         if args.op == "source-stream-db":
             return stream_source_db(cfg, selector=args.root, output=sys.stdout.buffer)
+        if args.op == "target-cleanup":
+            from mcd_agent.migration_target_cleanup import cleanup_migration_target
+            with source_operation_lease(cfg):
+                payload = cleanup_migration_target(
+                    cfg, operation_id=str(args.operation_id or ""),
+                    instance_uid=str(args.instance_uid or ""), instance_code=str(args.instance_code or ""),
+                    target_root=str(args.target_root or ""), domains_json=str(args.domains_json or "[]"),
+                    target_db_name=str(args.target_db_name or ""), target_db_user=str(args.target_db_user or ""),
+                )
+            print(json.dumps(payload, ensure_ascii=True, indent=2))
+            return 0 if payload["ok"] else 2
         if args.op == "target-preflight":
             missing = [
                 name
@@ -5284,6 +5319,7 @@ def main() -> int:
                     target_root=str(args.target_root or "").strip(),
                     input_stream=sys.stdin.buffer,
                     wipe_target=bool(args.wipe_target),
+                    **({"operation_id": args.operation_id, "target_db_name": str(args.target_db_name or ""), "target_db_user": str(args.target_db_user or "")} if args.operation_id else {}),
                     domains_json=str(args.domains_json or "[]"),
                     instance_uid=str(args.instance_uid or "").strip() or None,
                     instance_code=str(args.instance_code or "").strip() or None,
