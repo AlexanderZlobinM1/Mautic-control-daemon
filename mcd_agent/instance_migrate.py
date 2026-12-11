@@ -988,6 +988,10 @@ def receive_target_files(
     if proc.returncode != 0:
         out = ((out_b or b"") + (err_b or b"")).decode("utf-8", errors="replace").strip()
         raise RuntimeError("target file extraction failed: " + out)
+    if operation_binding is not None:
+        from mcd_agent.instance_identity import rebind_received_instance_state
+        rebind_received_instance_state(target, instance_uid=instance_uid, instance_code=instance_code,
+                                      primary_domain=domains[0])
     if instance_uid:
         write_instance_identity(target, instance_uid=instance_uid, instance_code=instance_code,
                                 primary_domain=domains[0] if domains else None)

@@ -389,3 +389,41 @@ def adopt_mcc_instance_identity(config: Any, *, root: str, domain: str,
     finally:
         if inventory is not None:
             inventory.close()
+
+
+def rebind_received_instance_state(root: str | Path, *, instance_uid: str,
+                                   instance_code: str, primary_domain: str) -> dict[str, Any] | None:
+    """Rebind copied existing metadata without activating a staged target.
+
+    Source and target have the same MCC identity. Only its local root changes;
+    profile, ownership and cluster meanings remain unchanged. The migration
+    staging marker continues to prevent discovery until verified activation.
+    """
+    root = Path(root)
+    path = instance_state_path(root)
+    if any(parent.is_symlink() for parent in (root / ".mcd", path.parent)):
+        raise ValueError("migration_target_profile_invalid")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not S_ISREG(info.st_mode) or info.st_size > 65536:
+        raise ValueError("migration_target_profile_invalid")
+    try:
+        with path.open("rb") as stream:
+            encoded = stream.read(65537)
+        if len(encoded) > 65536:
+            raise ValueError("oversized profile")
+        raw = json.loads(encoded)
+        if not isinstance(raw, dict) or not isinstance(raw.get("root"), str) or not Path(raw["root"]).is_absolute():
+            raise ValueError("source profile root missing")
+        state = _validate_state_payload({**raw, "root": str(root)}, root)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError("migration_target_profile_invalid") from exc
+    if (state["instance_uid"] != validate_mcc_instance_uid(instance_uid)
+            or state["instance_code"] != validate_instance_code(instance_code)
+            or state["primary_domain"] != _normalize_state_domain(primary_domain)):
+        raise ValueError("migration_target_profile_binding_mismatch")
+    return write_instance_state(root, profile=state["profile"], instance_uid=state["instance_uid"],
+                                instance_code=state["instance_code"], primary_domain=state["primary_domain"],
+                                ownership_confirmed=state["ownership_confirmed"], cluster_id=state["cluster_id"])
