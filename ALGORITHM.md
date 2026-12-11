@@ -3369,3 +3369,13 @@ MCD 1.6 выполняет `instance-migrate target-cleanup` нативным к
 эта OS/DB recipe принадлежит внешнему wrapper; ядро добавляет только generic
 operation metadata. Скопированные identity/profile-файлы staged root не являются
 доказательством active registration. Target-preflight остаётся read-only.
+
+
+При job-bound file receive существующий перенесённый local instance-state
+перепривязывается к target root только при совпадении UID/code/domain и валидном
+state schema. Profile active/artifact, ownership_confirmed и cluster_id сохраняются;
+при отсутствии state новый profile не создаётся. Чужой/повреждённый state даёт
+конкретный отказ; существующий staging marker остаётся для проверки/cleanup.
+Это generic identity metadata в обеих линиях, не OS recipe. До TLS + явного
+финального rescan target по-прежнему не регистрируется. Ранее скопированный
+source root в state ошибочно делал target unknown и исключал его из activation.

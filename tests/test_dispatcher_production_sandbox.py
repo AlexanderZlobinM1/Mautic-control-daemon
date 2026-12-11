@@ -791,6 +791,7 @@ class ProductionDispatcherSandboxTests(unittest.TestCase):
             seed.close()
 
             spawned: list[dict[str, object]] = []
+            first_wave_ready = Path(td) / "first-wave-ready"
             stop = threading.Event()
             stop_after = 1.4
             real_thread = threading.Thread
@@ -833,7 +834,10 @@ class ProductionDispatcherSandboxTests(unittest.TestCase):
             def spawn_fixture(**kwargs: object) -> subprocess.Popen[bytes]:
                 args = list(kwargs.get("args") or [])
                 proc = subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(0.08)"],
+                    [sys.executable, "-c",
+                     "import pathlib,sys,time; ready=pathlib.Path(sys.argv[1]); "
+                     "exec('while not ready.exists(): time.sleep(0.001)'); time.sleep(0.08)",
+                     str(first_wave_ready)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -846,6 +850,12 @@ class ProductionDispatcherSandboxTests(unittest.TestCase):
                         "proc": proc,
                     }
                 )
+                # This checks scheduler capacity, not whether the OS can fork
+                # eleven children inside the old 80-ms process lifetime.
+                # A broken cap/refill still fails: workers never reach the
+                # barrier and the unchanged bounded assertions reject it.
+                if len(spawned) == 11:
+                    first_wave_ready.touch()
                 return proc
 
             def monitor_native(**kwargs: object) -> None:
