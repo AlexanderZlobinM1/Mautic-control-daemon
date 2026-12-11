@@ -341,27 +341,32 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertEqual(paths, [live, archive, renewal])
 
 
-    def test_target_finalize_blocks_dns_cutover_without_current_certificate(self) -> None:
-        db = DBConfig(
-            host="localhost",
-            port=3306,
-            name="baza_target",
-            user="target_user",
-            password="target_password",
-            table_prefix="",
-        )
-        with patch.object(instance_migrate, "_target_db_from_direct_values", return_value=db), patch.object(
-            instance_migrate, "_matching_live_certificate", return_value=None
-        ):
-            with self.assertRaisesRegex(RuntimeError, "DNS cutover blocked"):
-                instance_migrate.finalize_target_relay(
-                    type("Cfg", (), {"state_db_path": "/tmp/mcd-state.sqlite"})(),
-                    target_root="/var/www/example/public_html",
-                    target_db_name="baza_target",
-                    target_db_user="target_user",
-                    target_db_password="target_password",
-                    domains_json='["example.sales-snap.com"]',
+    def test_target_finalize_defers_tls_and_registration_until_final_rescan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "target"
+            root.mkdir()
+            instance_migrate._write_migration_target_marker(root, domains=["example.test"], instance_uid="allocated-uid", instance_code="7k4m2")
+            with (
+                patch.object(instance_migrate, "_patch_local_php_db"),
+                patch.object(instance_migrate, "_patch_local_php_instance_paths"),
+                patch.object(instance_migrate, "_external_write_nginx_vhost", return_value="external-owned-vhost"),
+                patch.object(instance_migrate, "_run_checked"),
+                patch.object(instance_migrate, "_target_healthcheck", return_value=["ok"]),
+                patch.object(instance_migrate, "_matching_live_certificate", side_effect=AssertionError("TLS is post-DNS")),
+                patch.object(instance_migrate, "InstanceInventory", side_effect=AssertionError("no early rescan")),
+            ):
+                result = instance_migrate.finalize_target_relay(
+                    type("Cfg", (), {"state_db_path": str(root.parent / "state.db")})(),
+                    target_root=str(root), target_db_name="allocated_db", target_db_user="allocated_user",
+                    target_db_password="fixture", domains_json='["example.test"]', instance_uid="allocated-uid", instance_code="7k4m2",
                 )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["phase"], "target_prepared")
+            self.assertFalse(result["migration_complete"])
+            self.assertTrue(result["tls_pending"])
+            self.assertFalse(result["source_certificate_used"])
+            self.assertEqual(result["instances"], [])
+            self.assertTrue(instance_migrate._migration_target_marker(root).exists())
 
     def test_safe_tar_member_target_rejects_traversal(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "unsafe tar member path"):

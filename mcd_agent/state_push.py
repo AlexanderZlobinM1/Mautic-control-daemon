@@ -68,7 +68,7 @@ from mcd_agent.apt_jobs import recent_statuses as recent_apt_job_statuses
 from mcd_agent.runtime_matrix import build_runtime_profile
 from mcd_agent.inventory import InstanceInventory, MauticInstall, ensure_seeded
 from mcd_agent.instance_uid import canonical_instance_uid
-from mcd_agent.instance_identity import INSTANCE_STATE_SCHEMA, INSTANCE_STATE_VERSION, instance_state_path, read_instance_state
+from mcd_agent.instance_identity import pending_migration_target, INSTANCE_STATE_SCHEMA, INSTANCE_STATE_VERSION, instance_state_path, read_instance_state
 from mcd_agent.logical_issues import read_logical_issues_snapshot
 from mcd_agent.maintenance_mode import collect_maintenance_state, collect_instance_maintenance
 from mcd_agent.mautic_version_cache import collect_mautic_version
@@ -2833,6 +2833,8 @@ class MCCStatePusher:
         plugin_inventory_observations: list[dict[str, Any]] = []
         patch_inventory_observations: list[dict[str, Any]] = []
         for i in installs:
+            if pending_migration_target(i.root):
+                continue
             identity_wire = _wire_instance_identity(i, str(identity.get("effective_mcc_host_name") or ""))
             instance_state_wire = _wire_instance_state(i, identity_wire)
             if instance_state_wire["profile"] in {"artifact", "unknown"}:

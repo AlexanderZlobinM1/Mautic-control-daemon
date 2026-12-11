@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mcd_agent.config import AgentConfig
 from mcd_agent.discovery import discover_mautic
-from mcd_agent.instance_identity import read_instance_state, validate_instance_code
+from mcd_agent.instance_identity import pending_migration_target, discoverable_migration_target, verified_migration_target, activate_verified_migration_target, read_instance_state, validate_instance_code
 from mcd_agent.instance_uid import build_domain_uid
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.secret_store import SecretStore
@@ -393,7 +393,7 @@ class InstanceInventory:
         return [
             inst
             for inst in self.list_all_instances()
-            if self._local_state_profile(inst.root) not in {"artifact", "unknown"}
+            if self._local_state_profile(inst.root) not in {"artifact", "unknown"} and not pending_migration_target(inst.root)
         ]
 
     def list_artifact_instances(self) -> list[MauticInstall]:
@@ -436,7 +436,7 @@ class InstanceInventory:
             and str(getattr(inst, "runtime_user", "") or "").strip()
         )
 
-    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False) -> int:
+    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False, activate_verified_migrations: bool = False) -> int:
         previous_rows = self.list_all_instances()
         retired = self.list_retired_instances()
         registered_manual = [
@@ -444,6 +444,7 @@ class InstanceInventory:
             for inst in previous_rows
             if str(getattr(inst, "source", "") or "").strip().lower() == "manual"
             and self._local_state_profile(inst.root) not in {"artifact", "unknown"}
+            and not pending_migration_target(inst.root)
             and self._manual_install_is_pre_vhost_registration(inst)
         ]
         preserved_manual = [
@@ -453,6 +454,7 @@ class InstanceInventory:
             and str(getattr(inst, "source", "") or "").strip().lower() == "manual"
             and self._local_state_profile(inst.root) not in {"artifact", "unknown"}
             and not self._manual_install_is_pre_vhost_registration(inst)
+            and not pending_migration_target(inst.root)
             and self._manual_install_is_present(inst)
         ]
         installs = discover_mautic(
@@ -460,7 +462,11 @@ class InstanceInventory:
             config.exclude_path_contains,
             config.supported_mautic_majors,
             config.custom_instances,
+            **({"include_verified_migrations": True} if activate_verified_migrations else {}),
         )
+        installs = [inst for inst in installs if discoverable_migration_target(inst.root, include_verified=activate_verified_migrations)]
+        activation_markers = {inst.root: verified_migration_target(inst.root) for inst in installs if pending_migration_target(inst.root)}
+
         installs = [inst for inst in installs if self._local_state_profile(inst.root) not in {"artifact", "unknown"}]
         tokens = {str(row["root"]): row["registering_operation_id"] for row in self.conn.execute("SELECT root, registering_operation_id FROM instances")}
         previous = {inst.root: inst for inst in previous_rows}
@@ -510,6 +516,8 @@ class InstanceInventory:
         with self._db_lock:
             with_lock_retry(persist, rollback=self.conn.rollback)
             passive_checkpoint(self.conn)
+        for root, marker in activation_markers.items():
+            activate_verified_migration_target(root, marker)
         return len(installs)
 
     def add_or_update_manual(self, *, registration_receipt: bool = False, registering_operation_id: str | None = None, **kwargs):

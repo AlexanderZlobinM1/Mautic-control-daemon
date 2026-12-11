@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+from stat import S_ISREG
 from typing import Any
 
 
@@ -223,3 +224,52 @@ def identity_readback(
         "root": str(Path(root).resolve()),
     }
 
+
+
+# Existing migration marker is the staging fence, not a second registry.
+MIGRATION_TARGET_MARKER = ".mcd-instance-migration-target.json"
+
+
+def pending_migration_target(root: str | Path) -> bool:
+    path = Path(root) / MIGRATION_TARGET_MARKER
+    return path.exists() or path.is_symlink()
+
+
+def verified_migration_target(root: str | Path) -> dict[str, Any]:
+    """Bind the existing verified staging marker to the durable MCC identity."""
+    path = Path(root) / MIGRATION_TARGET_MARKER
+    info = path.stat()
+    if path.is_symlink() or not S_ISREG(info.st_mode) or info.st_size > 65536:
+        raise ValueError("migration target marker is invalid")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("migration target marker is unreadable") from exc
+    identity = read_instance_identity(root)
+    if (not isinstance(raw, dict) or raw.get("schema") != "mcd-instance-migration-target-v1"
+            or raw.get("state") != "in_progress" or raw.get("phase") != "target_tls_verified"
+            or identity is None or raw.get("instance_uid") != identity["instance_uid"]
+            or raw.get("instance_code") != identity["instance_code"]
+            or not isinstance(raw.get("domains"), list) or not raw["domains"]
+            or raw["domains"][0] != identity["primary_domain"]):
+        raise ValueError("migration target is not verified for activation")
+    return raw
+
+
+def discoverable_migration_target(root: str | Path, *, include_verified: bool = False) -> bool:
+    if not pending_migration_target(root):
+        return True
+    if include_verified:
+        try:
+            verified_migration_target(root)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def activate_verified_migration_target(root: str | Path, expected: dict[str, Any]) -> None:
+    """Retire the existing staging fence only after the inventory commit."""
+    if verified_migration_target(root) != expected:
+        raise ValueError("migration target changed before activation")
+    (Path(root) / MIGRATION_TARGET_MARKER).unlink()

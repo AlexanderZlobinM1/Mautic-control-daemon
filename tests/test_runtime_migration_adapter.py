@@ -51,6 +51,9 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
         "_write_target_migration_fallback",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("fallback must wait for completion")),
     )
+    target = tmp_path / "instances/newlook"
+    target.mkdir(parents=True)
+    instance_migrate._write_migration_target_marker(target, domains=["newlook.example.com"], instance_uid="allocated-uid", instance_code="7k4m2")
     result = instance_migrate.finalize_target_relay(
         type("Config", (), {"state_db_path": str(tmp_path / "state.db")})(),
         target_root=str(tmp_path / "instances/newlook"),
@@ -58,6 +61,7 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
         target_db_user="korisnik_newlook",
         target_db_password="secret",
         domains_json='["newlook.example.com"]',
+        instance_uid="allocated-uid", instance_code="7k4m2",
         runtime_adapter="mauticrfp-docker-v1",
         runtime="docker",
         image_ref="playground7",
@@ -68,8 +72,10 @@ def test_runtime_adapter_finalizer_receives_database_and_layout(tmp_path: Path, 
     assert captured["target_db_password"] == "secret"
     assert captured["runtime"] == "docker"
     assert captured["install_type"] == "composer"
-    assert result["fallback_completion"]["schema"] == "mcd-instance-fallback-completion-v1"
-    assert result["fallback_completion"]["status"] == "ready"
+    assert "fallback_completion" not in result
+    assert result["phase"] == "target_prepared"
+    assert result["migration_complete"] is False
+    assert result["tls_pending"] is True
 
 
 def test_runtime_adapter_failure_never_wipes_target(tmp_path: Path, monkeypatch) -> None:

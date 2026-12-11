@@ -2823,6 +2823,8 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
         nargs="?",
         default="source-probe",
     )
+    inst_migrate.add_argument("--instance-uid")
+    inst_migrate.add_argument("--instance-code")
     inst_migrate.add_argument("--root", help="Instance root/name/domain selector")
     inst_migrate.add_argument("--source-address")
     inst_migrate.add_argument("--source-ssh-user", default="root")
@@ -4210,7 +4212,7 @@ def main() -> int:
                 )
             return 0
         if args.op == "rescan":
-            count = inv.rescan(cfg)
+            count = inv.rescan(cfg, activate_verified_migrations=True)
             print(f"Rescan complete: {count} instances")
             _push_state_after_change(cfg, "instances-rescan")
             return 0
@@ -5293,6 +5295,8 @@ def main() -> int:
                     install_type=str(args.install_type or "").strip() or None,
                     image_ref=str(args.image_ref or "").strip() or None,
                     domains_json=str(args.domains_json or "[]"),
+                    instance_uid=str(args.instance_uid or "").strip() or None,
+                    instance_code=str(args.instance_code or "").strip() or None,
                 )
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if bool(payload.get("ok", False)) else 1
@@ -5305,6 +5309,8 @@ def main() -> int:
                     input_stream=sys.stdin.buffer,
                     wipe_target=bool(args.wipe_target),
                     domains_json=str(args.domains_json or "[]"),
+                    instance_uid=str(args.instance_uid or "").strip() or None,
+                    instance_code=str(args.instance_code or "").strip() or None,
                 )
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if bool(payload.get("ok", False)) else 1
@@ -5357,6 +5363,8 @@ def main() -> int:
                     target_db_user=str(args.target_db_user or "").strip(),
                     target_db_password=target_db_password,
                     domains_json=str(args.domains_json or "[]"),
+                    instance_uid=str(args.instance_uid or "").strip() or None,
+                    instance_code=str(args.instance_code or "").strip() or None,
                     php_version=str(args.php_version or "").strip() or None,
                     runtime_adapter=str(args.runtime_adapter or "").strip() or None,
                     runtime=str(args.runtime or "").strip() or None,
