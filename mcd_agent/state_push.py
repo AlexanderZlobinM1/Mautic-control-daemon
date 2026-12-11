@@ -68,6 +68,7 @@ from mcd_agent.apt_jobs import recent_statuses as recent_apt_job_statuses
 from mcd_agent.runtime_matrix import build_runtime_profile
 from mcd_agent.inventory import InstanceInventory, MauticInstall, ensure_seeded
 from mcd_agent.instance_uid import canonical_instance_uid
+from mcd_agent.instance_identity import INSTANCE_STATE_SCHEMA, INSTANCE_STATE_VERSION, instance_state_path, read_instance_state
 from mcd_agent.logical_issues import read_logical_issues_snapshot
 from mcd_agent.maintenance_mode import collect_maintenance_state, collect_instance_maintenance
 from mcd_agent.mautic_version_cache import collect_mautic_version
@@ -97,6 +98,112 @@ _MYSQL_WARN_THROTTLE_SEC = 300
 _DEFAULT_STATE_PUSH_TIMEOUT_SEC = 20
 _CAMPAIGN_NATIVE_FALLBACK_RETENTION_SEC = 30 * 86400
 _CAMPAIGN_NATIVE_FALLBACK_MAX_EVENTS = 5000
+
+
+def _wire_instance_identity(inst: MauticInstall, host_name: str) -> dict[str, str | None]:
+    """Publish MCC identity as bare UID plus its complete identity tuple.
+
+    Legacy installations retain the host-qualified compatibility wire UID.
+    Once MCC has assigned an instance code, the identity is global and the
+    snapshot must carry the bare UID together with the database projections so
+    MCC can validate one complete identity instead of receiving ``uid@host``
+    or a partial tuple.
+    """
+
+    local_state: dict[str, Any] | None = None
+    try:
+        local_state = read_instance_state(inst.root)
+    except ValueError:
+        # The state projection below reports invalid evidence explicitly.  Do
+        # not let one malformed local file suppress the rest of the host
+        # snapshot or turn it into an invented identity.
+        local_state = None
+    code = str(getattr(inst, "instance_code", None) or local_state and local_state.get("instance_code") or "").strip() or None
+    if code is None:
+        return {"instance_uid": canonical_instance_uid(inst.instance_uid)}
+    state_uid = str((local_state or {}).get("instance_uid") or "").strip()
+    inventory_uid = str(inst.instance_uid or "").strip()
+    effective_uid = state_uid if str((local_state or {}).get("profile") or "").strip().lower() == "artifact" and state_uid else inventory_uid
+    return {
+        "instance_uid": effective_uid,
+        "instance_code": code,
+        "database_name": str(inst.db.name if inst.db else "").strip(),
+        "database_user": str(inst.db.user if inst.db else "").strip(),
+    }
+
+
+def _wire_instance_state(inst: MauticInstall, identity: Mapping[str, Any]) -> dict[str, Any]:
+    """Publish the local instance-state profile without hiding invalid evidence."""
+    path = instance_state_path(inst.root)
+    fallback_uid = str(identity.get("instance_uid") or "").strip()
+    fallback_code = str(identity.get("instance_code") or "").strip()
+    domains = list(getattr(inst, "domains", None) or [])
+    fallback_domain = str(getattr(inst, "primary_domain", None) or (domains[0] if domains else "") or "").strip().lower().rstrip(".")
+    try:
+        local = read_instance_state(inst.root)
+    except ValueError as exc:
+        return {
+            "schema": INSTANCE_STATE_SCHEMA,
+            "version": INSTANCE_STATE_VERSION,
+            "profile": "unknown",
+            "source": "local",
+            "status": "invalid",
+            "path": str(path),
+            "root": str(inst.root),
+            "instance_uid": fallback_uid,
+            "instance_code": fallback_code,
+            "primary_domain": fallback_domain,
+            "ownership_confirmed": False,
+            "cluster_id": "",
+            "error": str(exc),
+        }
+    if local is None:
+        return {
+            "schema": INSTANCE_STATE_SCHEMA,
+            "version": INSTANCE_STATE_VERSION,
+            "profile": "active",
+            "source": "inventory",
+            "status": "derived",
+            "path": str(path),
+            "root": str(inst.root),
+            "instance_uid": fallback_uid,
+            "instance_code": fallback_code,
+            "primary_domain": fallback_domain,
+            "ownership_confirmed": False,
+            "cluster_id": "",
+        }
+    return {
+        "schema": local["schema"],
+        "version": local["version"],
+        "profile": local["profile"],
+        "source": "local",
+        "status": "confirmed",
+        "path": str(path),
+        "root": str(inst.root),
+        "instance_uid": str(local.get("instance_uid") or fallback_uid),
+        "instance_code": str(local.get("instance_code") or fallback_code),
+        "primary_domain": str(local.get("primary_domain") or fallback_domain),
+        "ownership_confirmed": bool(local.get("ownership_confirmed")),
+        "cluster_id": str(local.get("cluster_id") or ""),
+    }
+
+
+def _artifact_state_row(
+    inst: MauticInstall,
+    identity_wire: Mapping[str, Any],
+    instance_state_wire: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the complete top-level artifact projection for one retired root."""
+    return {
+        **identity_wire,
+        "instance_state": dict(instance_state_wire),
+        "name": inst.name,
+        "root": inst.root,
+        "source": inst.source,
+        "domains": list(inst.domains or ([] if not inst.primary_domain else [inst.primary_domain])),
+        "mautic_major": inst.mautic_major,
+        "cleanup_operations": ["delete"] if instance_state_wire["profile"] == "artifact" else [],
+    }
 
 
 def _advertise_external_component_capabilities(
@@ -2721,9 +2828,17 @@ class MCCStatePusher:
         )
         from mcd_agent.mautic_release_authorization import runtime_capabilities as release_capabilities
         instances = []
+        artifacts = []
+        active_installs = []
         plugin_inventory_observations: list[dict[str, Any]] = []
         patch_inventory_observations: list[dict[str, Any]] = []
         for i in installs:
+            identity_wire = _wire_instance_identity(i, str(identity.get("effective_mcc_host_name") or ""))
+            instance_state_wire = _wire_instance_state(i, identity_wire)
+            if instance_state_wire["profile"] in {"artifact", "unknown"}:
+                artifacts.append(_artifact_state_row(i, identity_wire, instance_state_wire))
+                continue
+            active_installs.append(i)
             plugin_observation = _plugin_inventory_observation(i, self.runtime_store)
             plugins = canonical_inventory(plugin_observation.get("inventory"))
             plugin_inventory_observations.append(plugin_observation)
@@ -2751,7 +2866,8 @@ class MCCStatePusher:
                 capabilities=i.runtime_capabilities,
             )
             instance_payload = {
-                    "instance_uid": canonical_instance_uid(i.instance_uid),
+                    **identity_wire,
+                    "instance_state": instance_state_wire,
                     "name": i.name,
                     "root": i.root,
                     "source": i.source,
@@ -2788,6 +2904,7 @@ class MCCStatePusher:
                 instance_payload["patch_inventory"] = patch_observation
             instances.append(instance_payload)
         instances.sort(key=lambda x: str(x["instance_uid"]))
+        artifacts.sort(key=lambda x: str(x["instance_uid"]))
 
         component_projection = external_component_capability_projection(self.cfg, refresh=True)
         payload: dict[str, Any] = {
@@ -2847,10 +2964,11 @@ class MCCStatePusher:
             "mautic_install_readiness": collect_mautic_install_readiness(self.cfg),
             "cluster_db": self._cluster_db_state(now_ts),
             "state_backend": self._state_backend_payload(now_ts),
-            "cluster_assets": self._cluster_assets_payload(now_ts, installs),
+            "cluster_assets": self._cluster_assets_payload(now_ts, active_installs),
             "instances": instances,
+            "artifacts": artifacts,
             "instances_snapshot_complete": bool(instances_snapshot_complete),
-            "instance_sizes": self._instance_size_cache.collect(installs, now_ts=now_ts),
+            "instance_sizes": self._instance_size_cache.collect(active_installs, now_ts=now_ts),
             "sent_at_utc": datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         _advertise_external_component_capabilities(
@@ -3010,7 +3128,7 @@ def push_state_now(
 
         inv = InstanceInventory(cfg.state_db_path)
         ensure_seeded(inv, cfg)
-        installs = inv.list_instances()
+        installs = inv.list_all_instances()
         now_ts = datetime.now(timezone.utc).timestamp()
         profile_event = read_pending_profile_event(cfg)
         payload = pusher.build_payload(

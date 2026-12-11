@@ -21181,7 +21181,7 @@ def _inventory_snapshot_for_push(
     current: list[MauticInstall],
 ) -> tuple[list[MauticInstall], bool]:
     try:
-        return inventory.list_instances(), True
+        return inventory.list_all_instances(), True
     except Exception as exc:
         logging.warning("inventory refresh before MCC state push failed: %s", exc)
         return current, False

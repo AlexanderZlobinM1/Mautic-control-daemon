@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from mcd_agent.config import ManualInstanceConfig
 from mcd_agent.instance_uid import build_domain_uid
 from mcd_agent.localphp import parse_local_php
+from mcd_agent.instance_identity import read_instance_identity, read_instance_state
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.runtime_descriptor import discover_runtime_instances
 
@@ -269,7 +270,16 @@ def _detect_mautic_local_php(root: str) -> str | None:
 
 def _is_retired_instance_root(root: str) -> bool:
     try:
-        return (Path(root) / RETIRED_INSTANCE_MARKER).exists()
+        if (Path(root) / RETIRED_INSTANCE_MARKER).exists():
+            return True
+        state_path = Path(root) / ".mcd" / "state" / "instance-state.json"
+        if not state_path.exists():
+            return False
+        try:
+            state = read_instance_state(root)
+        except ValueError:
+            return True
+        return str((state or {}).get("profile") or "").strip().lower() in {"artifact", "unknown"}
     except OSError:
         return False
 
@@ -359,9 +369,11 @@ def discover_mautic(
         if domain and domain in domains and domains[0] != domain:
             domains = [domain] + [x for x in domains if x != domain]
         name = domain or (Path(resolved_root).name or "mautic")
+        identity = read_instance_identity(resolved_root) or {}
         installs.append(
             MauticInstall(
-                instance_uid=build_domain_uid(domain=domain, root=resolved_root, name=name),
+                instance_uid=str(identity.get("instance_uid") or build_domain_uid(domain=domain, root=resolved_root, name=name)),
+                instance_code=identity.get("instance_code"),
                 name=name,
                 root=resolved_root,
                 primary_domain=domain,
@@ -377,6 +389,8 @@ def discover_mautic(
         )
 
     for item in custom_instances or []:
+        if _is_retired_instance_root(item.root):
+            continue
         console_path = _find_console_path(item.root, item.console_path)
         if not console_path:
             continue
@@ -389,7 +403,8 @@ def discover_mautic(
                 local_php_path = None
         installs.append(
             MauticInstall(
-                instance_uid=build_domain_uid(domain=None, root=item.root, name=item.name),
+                instance_uid=str((read_instance_identity(item.root) or {}).get("instance_uid") or build_domain_uid(domain=None, root=item.root, name=item.name)),
+                instance_code=(read_instance_identity(item.root) or {}).get("instance_code"),
                 name=item.name,
                 root=item.root,
                 primary_domain=None,

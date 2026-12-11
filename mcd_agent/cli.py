@@ -5208,6 +5208,11 @@ def main() -> int:
         return 0
 
     if args.cmd == "instance-migrate":
+        if args.op == "target-pull":
+            print(json.dumps({"schema": "mcd-instance-migration-result-v2", "ok": False,
+                              "phase": "preflight_failed", "mutation_started": False,
+                              "error_code": "migration_legacy_route_disabled"}, ensure_ascii=True))
+            return 2
         cfg = load_config(args.config)
         if args.op == "source-write-fallback":
             missing = [
@@ -5361,41 +5366,6 @@ def main() -> int:
                 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
                     _push_state_after_change(cfg, "instance-migration-target-finalize", root=args.target_root)
             print(json.dumps(payload, ensure_ascii=True, indent=None if args.json else 2), flush=True)
-            return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
-        if args.op == "target-pull":
-            target_db_password = str(args.target_db_password or os.environ.get("MCD_MIGRATION_TARGET_DB_PASSWORD", ""))
-            missing = [
-                name
-                for name, value in {
-                    "source-address": args.source_address,
-                    "source-ssh-key-file": args.source_ssh_key_file,
-                    "source-root": args.source_root,
-                    "target-root": args.target_root,
-                }.items()
-                if not str(value or "").strip()
-            ]
-            if missing:
-                raise RuntimeError("missing required target-pull arguments: " + ", ".join(missing))
-            payload = run_target_pull_migration(
-                cfg,
-                source_address=str(args.source_address or "").strip(),
-                source_ssh_user=str(args.source_ssh_user or "root").strip() or "root",
-                source_ssh_port=int(args.source_ssh_port or 22),
-                source_ssh_key_file=str(args.source_ssh_key_file or "").strip(),
-                source_root=str(args.source_root or "").strip(),
-                target_root=str(args.target_root or "").strip(),
-                domains_json=str(args.domains_json or "[]"),
-                target_db_name=str(args.target_db_name or "").strip() or None,
-                target_db_user=str(args.target_db_user or "").strip() or None,
-                target_db_password=target_db_password.strip() or None,
-                php_version=str(args.php_version or "").strip() or None,
-            )
-            if args.json:
-                print(json.dumps(payload, ensure_ascii=True, indent=2))
-            else:
-                print(json.dumps(payload, ensure_ascii=True, indent=2))
-            if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)):
-                _push_state_after_change(cfg, "instance-migration-target-pull", root=args.target_root)
             return 0 if bool(payload.get("ok", False)) and bool(payload.get("catchup_ok", False)) else 1
         payload = collect_source_probe(cfg, selector=args.root)
         if args.json:

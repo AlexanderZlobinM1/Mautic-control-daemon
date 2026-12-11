@@ -297,7 +297,7 @@ def _path_is_below(path: Path, parent: Path) -> bool:
 def _canonical_migration_target(domains: list[str]) -> Path | None:
     if not domains:
         return None
-    return MIGRATION_ROOT / domains[0] / "public_html"
+    return (MIGRATION_ROOT / domains[0] / "public_html").resolve(strict=False)
 
 
 def _migration_target_marker(target: Path) -> Path:
@@ -397,6 +397,12 @@ def _prepare_migration_target(
     if target.exists():
         if target.is_symlink() or not target.is_dir():
             raise RuntimeError(f"target root is occupied by a non-directory: {target}")
+        if not claim:
+            if any(target.iterdir()):
+                raise RuntimeError(f"target root already exists and is not empty: {target}")
+            if managed and canonical is not None and target != canonical:
+                raise RuntimeError(f"new migration target must use canonical path {canonical}, got {target}")
+            return None
         if _migration_target_owned(target):
             archived = _archive_migration_target(target)
         elif any(target.iterdir()):
@@ -734,9 +740,9 @@ def preflight_target_relay(
     image_ref: str | None = None,
     domains_json: str = "[]",
 ) -> dict[str, Any]:
-    target = Path(target_root).resolve()
-    if not str(target).startswith("/"):
+    if not Path(target_root).is_absolute():
         raise RuntimeError("target root must be absolute")
+    target = Path(target_root).resolve()
     domains = _json_domains(domains_json)
     problems: list[str] = []
     cleanup: list[str] = []
@@ -766,12 +772,12 @@ def preflight_target_relay(
         except Exception as exc:
             problems.append(f"runtime adapter preflight failed: {exc}")
 
-    # A missing/untrusted adapter or image must never trigger destructive
-    # cleanup.  Validate the complete runtime route first, then process the
-    # operator's explicit wipe flags.
+    # Preflight is read-only, including when legacy callers supply wipe flags.
+    # Occupied roots/databases require a separate exact cleanup operation.
     if problems:
         return {
             "schema": "mcd-instance-migration-target-preflight-v1",
+            "mutation_started": False,
             "ok": False,
             "target_root": str(target),
             "target_db_name": str(target_db_name or ""),
@@ -784,31 +790,27 @@ def preflight_target_relay(
             "problems": problems,
         }
     try:
+        if Path(target_root).is_symlink():
+            raise RuntimeError("target root is a symlink")
         if _path_is_below(target, MIGRATION_ROOT):
-            archived = _prepare_migration_target(target, domains=domains, claim=False)
-            if archived is not None:
-                cleanup.append(f"target root archived: {target} -> {archived}")
-        elif target.exists() and any(target.iterdir()):
-            if wipe_target_root:
-                _assert_safe_target_wipe_path(target)
-                shutil.rmtree(target)
-                cleanup.append(f"target root removed: {target}")
-            else:
-                problems.append(f"target root already exists and is not empty: {target}")
+            _prepare_migration_target(
+                target,
+                domains=domains,
+                claim=False,
+            )
+        elif target.exists() and (not target.is_dir() or any(target.iterdir())):
+            problems.append(f"target root already exists and is not empty: {target}")
     except Exception as exc:
-        problems.append(f"target root cleanup failed: {exc}")
+        problems.append(f"target root preflight failed: {exc}")
     if _DB_IDENT_RE.match(str(target_db_name or "")):
         try:
             if _target_db_exists(str(target_db_name)):
-                if wipe_target_db:
-                    _mysql_exec(f"DROP DATABASE IF EXISTS {_quote_ident(str(target_db_name))}")
-                    cleanup.append(f"target database dropped: {target_db_name}")
-                else:
-                    problems.append(f"target database already exists: {target_db_name}")
+                problems.append(f"target database already exists: {target_db_name}")
         except Exception as exc:
             problems.append(f"target database preflight failed: {exc}")
     return {
         "schema": "mcd-instance-migration-target-preflight-v1",
+        "mutation_started": False,
         "ok": not problems,
         "target_root": str(target),
         "target_db_name": str(target_db_name or ""),
@@ -1310,7 +1312,6 @@ def _target_healthcheck(root: Path) -> list[str]:
     return lines[-8:]
 
 
-@stable_source_operation
 def run_target_pull_migration(
     config: AgentConfig,
     *,
@@ -1326,190 +1327,8 @@ def run_target_pull_migration(
     target_db_password: str | None = None,
     php_version: str | None = None,
 ) -> dict[str, Any]:
-    if os.geteuid() != 0:
-        raise RuntimeError("target migration runner must run as root")
-    if not shutil.which("rsync"):
-        raise RuntimeError("rsync is required on target host")
-    if not Path(source_ssh_key_file).exists():
-        raise RuntimeError("source SSH key file is missing on target")
-    source_root_clean = str(source_root or "").strip()
-    if not source_root_clean.startswith("/"):
-        raise RuntimeError("source root must be absolute")
-    target = Path(target_root).resolve()
-    if not str(target).startswith("/"):
-        raise RuntimeError("target root must be absolute")
-    domains = _json_domains(domains_json)
-    if not domains:
-        raise RuntimeError("migration requires a canonical domain for fallback state")
-    target_archive = _prepare_migration_target(
-        target,
-        domains=domains,
-        claim=True,
-        source_root=source_root_clean,
-    ) if _path_is_below(target, MIGRATION_ROOT) else None
-    if not _path_is_below(target, MIGRATION_ROOT) and target.exists() and any(target.iterdir()):
-        raise RuntimeError(f"target root already exists and is not empty: {target}")
-
-    started = _utc_now()
-    result: dict[str, Any] = {
-        "schema": "mcd-instance-migration-result-v1",
-        "ok": False,
-        "catchup_ok": False,
-        "started_at_utc": started,
-        "target_root": str(target),
-        "target_archive_root": str(target_archive) if target_archive is not None else "",
-        "domains": domains,
-        "target_db_name": str(target_db_name or ""),
-        "target_db_user": str(target_db_user or ""),
-        "steps": [],
-    }
-
-    exclusions = [
-        "/var/cache/***",
-        "/var/logs/***",
-        "/var/tmp/***",
-        "/app/cache/***",
-        "/app/logs/***",
-        MIGRATION_TARGET_MARKER,
-    ]
-    source_maintenance_on = False
-    tunnel: subprocess.Popen[Any] | None = None
-    try:
-        print("progress: 5 preflight target")
-        _run_checked([*_mysql_admin_base(), "-N", "-B", "-e", "SELECT 1"], timeout_sec=30)
-
-        print("progress: 10 initial file sync")
-        _rsync_from_source(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_path=source_root_clean,
-            target_path=target,
-            delete=True,
-            excludes=exclusions,
-        )
-        copied_source_db = _db_from_local_php(target)
-        target_db = _target_db_from_values(
-            source_db=copied_source_db,
-            name=target_db_name,
-            user=target_db_user,
-            password=target_db_password,
-        )
-        if _target_db_exists(target_db.name):
-            raise RuntimeError(f"target database already exists: {target_db.name}")
-        result["target_db_name"] = target_db.name
-        result["target_db_user"] = target_db.user
-
-        print("progress: 60 source maintenance on")
-        _remote_mcd(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            args=["maintenance", "on", "--stop-cron", "--kill-orphans", "--grace-sec", "30", "--json"],
-            timeout_sec=180,
-        )
-        source_maintenance_on = True
-
-        print("progress: 68 final file sync")
-        _rsync_from_source(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_path=source_root_clean,
-            target_path=target,
-            delete=True,
-            excludes=exclusions,
-        )
-        source_db_port = int(copied_source_db.port or 3306)
-
-        print("progress: 72 source DB tunnel")
-        tunnel, local_port = _open_source_db_tunnel(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_db_port=source_db_port,
-        )
-        source_db = DBConfig(
-            host="127.0.0.1",
-            port=local_port,
-            name=copied_source_db.name,
-            user=copied_source_db.user,
-            password=copied_source_db.password,
-            table_prefix=copied_source_db.table_prefix,
-        )
-
-        print("progress: 76 database import")
-        result["steps"].append(_dump_source_into_target(config, local_source_db=source_db, target_db=target_db, label="single"))
-        _patch_local_php_db(target, target_db)
-        patched_paths = _patch_local_php_instance_paths(target)
-        if patched_paths:
-            result["steps"].append({"label": "local_paths", "keys": patched_paths})
-
-        print("progress: 88 target web config")
-        copied_certs = _copy_letsencrypt(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-        )
-        site = _external_write_nginx_vhost(root=target, domains=domains, php_version=php_version or "", cfg=config)
-        _run_checked(["chown", "-R", "www-data:www-data", str(target)], timeout_sec=1800)
-
-        print("progress: 94 target healthcheck")
-        health = _target_healthcheck(target)
-        inv = InstanceInventory(config.state_db_path)
-        instances = inv.rescan(config)
-
-        print("progress: 98 source maintenance off")
-        _remote_mcd(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            args=["maintenance", "off", "--json"],
-            timeout_sec=120,
-        )
-        source_maintenance_on = False
-
-        result.update(
-            {
-                "ok": True,
-                "catchup_ok": True,
-                "completed_at_utc": _utc_now(),
-                "source_maintenance_active": False,
-                "source_maintenance_restored": True,
-                "nginx_vhost": site,
-                "letsencrypt_copied": copied_certs,
-                "healthcheck_tail": health,
-                "instances": instances,
-            }
-        )
-        result["fallback_completion"] = _fallback_completion(result)
-        _finish_migration_target(target)
-        print("progress: 100 migration complete")
-        return result
-    except Exception as exc:
-        _mark_migration_target_failed(target, str(exc))
-        if source_maintenance_on:
-            try:
-                _remote_mcd(
-                    source_ssh_user=source_ssh_user,
-                    source_address=source_address,
-                    source_ssh_port=source_ssh_port,
-                    source_ssh_key_file=source_ssh_key_file,
-                    args=["maintenance", "off", "--json"],
-                    timeout_sec=120,
-                )
-                result["source_maintenance_restored"] = True
-            except Exception as restore_exc:
-                result["source_maintenance_restore_error"] = str(restore_exc)
-        raise
-    finally:
-        _close_proc(tunnel)
+    """Reject the retired target-pull route before any local or remote action."""
+    raise RuntimeError("migration_legacy_route_disabled: use the MCC instance-scoped-clean route")
 
 
 def _du_bytes(path: Path) -> int:

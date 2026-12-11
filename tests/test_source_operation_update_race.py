@@ -87,7 +87,6 @@ def test_mcd_instance_migration_entrypoints_use_explicit_source_barrier():
         "stream_source_files",
         "stream_source_db",
         "finalize_target_relay",
-        "run_target_pull_migration",
     ):
         function = getattr(instance_migrate, name)
         assert hasattr(function, "__wrapped__"), name

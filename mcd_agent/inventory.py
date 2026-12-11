@@ -10,6 +10,7 @@ from pathlib import Path
 
 from mcd_agent.config import AgentConfig
 from mcd_agent.discovery import discover_mautic
+from mcd_agent.instance_identity import read_instance_state, validate_instance_code
 from mcd_agent.instance_uid import build_domain_uid
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.secret_store import SecretStore
@@ -127,6 +128,7 @@ class InstanceInventory:
         if "domains_json" not in names:
             self.conn.execute("ALTER TABLE instances ADD COLUMN domains_json TEXT")
         for column, sql_type in {
+            "instance_code": "TEXT",
             "runtime": "TEXT NOT NULL DEFAULT 'host'",
             "runtime_id": "TEXT",
             "runtime_root": "TEXT",
@@ -142,6 +144,7 @@ class InstanceInventory:
         # Migration from legacy schema where name was PRIMARY KEY.
         if name_is_pk:
             self._migrate_instances_legacy_pk_name()
+            self.conn.execute("ALTER TABLE instances ADD COLUMN instance_code TEXT")
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_uid ON instances(instance_uid)")
         self._ensure_instance_uids()
         if "registering_operation_id" not in {str(row["name"]) for row in self.conn.execute("PRAGMA table_info(instances)")} :
@@ -247,7 +250,15 @@ class InstanceInventory:
 
     def _upsert_install(self, inst: MauticInstall, source: str | None = None) -> None:
         db = inst.db
-        uid = self._resolve_unique_uid(inst.instance_uid or build_domain_uid(domain=inst.primary_domain, root=inst.root, name=inst.name), inst.root)
+        code = validate_instance_code(inst.instance_code) if inst.instance_code else None
+        previous_identity = self.conn.execute("SELECT instance_uid, instance_code FROM instances WHERE root=?", (inst.root,)).fetchone()
+        selected_uid = inst.instance_uid
+        if previous_identity is not None and previous_identity["instance_code"]:
+            if code and (code != previous_identity["instance_code"] or selected_uid != previous_identity["instance_uid"]):
+                raise ValueError("Discovered MCC identity conflicts with registered root")
+            selected_uid = str(previous_identity["instance_uid"])
+            code = str(previous_identity["instance_code"])
+        uid = self._resolve_unique_uid(selected_uid or build_domain_uid(domain=inst.primary_domain, root=inst.root, name=inst.name), inst.root)
         self.conn.execute(
             """
             INSERT INTO instances(
@@ -314,7 +325,9 @@ class InstanceInventory:
             ),
         )
 
-    def list_instances(self) -> list[MauticInstall]:
+        self.conn.execute("UPDATE instances SET instance_code=? WHERE root=?", (code, inst.root))
+
+    def list_all_instances(self) -> list[MauticInstall]:
         rows = self.conn.execute("SELECT * FROM instances ORDER BY root, name").fetchall()
         out: list[MauticInstall] = []
         for r in rows:
@@ -332,6 +345,7 @@ class InstanceInventory:
             out.append(
                 MauticInstall(
                     instance_uid=str(r["instance_uid"] or build_domain_uid(domain=str(r["primary_domain"] or ""), root=str(r["root"]), name=str(r["name"]))),
+                    instance_code=validate_instance_code(r["instance_code"]) if r["instance_code"] else None,
                     name=str(r["name"]),
                     root=str(r["root"]),
                     primary_domain=str(r["primary_domain"]) if r["primary_domain"] else None,
@@ -366,6 +380,36 @@ class InstanceInventory:
             )
         return out
 
+    @staticmethod
+    def _local_state_profile(root: str) -> str:
+        try:
+            state = read_instance_state(root)
+        except ValueError:
+            return "unknown"
+        return str((state or {}).get("profile") or "active").strip().lower() or "active"
+
+    def list_instances(self) -> list[MauticInstall]:
+        """Return only live/active instances eligible for ordinary operations."""
+        return [
+            inst
+            for inst in self.list_all_instances()
+            if self._local_state_profile(inst.root) not in {"artifact", "unknown"}
+        ]
+
+    def list_artifact_instances(self) -> list[MauticInstall]:
+        """Return persistent retired artifacts eligible only for exact deletion."""
+        return [
+            inst for inst in self.list_all_instances() if self._local_state_profile(inst.root) == "artifact"
+        ]
+
+    def list_retired_instances(self) -> list[MauticInstall]:
+        """Return artifact and invalid-state roots for safe state reconciliation."""
+        return [
+            inst
+            for inst in self.list_all_instances()
+            if self._local_state_profile(inst.root) in {"artifact", "unknown"}
+        ]
+
     def count(self) -> int:
         row = self.conn.execute("SELECT COUNT(*) AS cnt FROM instances").fetchone()
         return int(row["cnt"]) if row else 0
@@ -393,11 +437,13 @@ class InstanceInventory:
         )
 
     def rescan(self, config: AgentConfig, *, preserve_manual: bool = False) -> int:
-        previous_rows = self.list_instances()
+        previous_rows = self.list_all_instances()
+        retired = self.list_retired_instances()
         registered_manual = [
             inst
             for inst in previous_rows
             if str(getattr(inst, "source", "") or "").strip().lower() == "manual"
+            and self._local_state_profile(inst.root) not in {"artifact", "unknown"}
             and self._manual_install_is_pre_vhost_registration(inst)
         ]
         preserved_manual = [
@@ -405,6 +451,7 @@ class InstanceInventory:
             for inst in previous_rows
             if preserve_manual
             and str(getattr(inst, "source", "") or "").strip().lower() == "manual"
+            and self._local_state_profile(inst.root) not in {"artifact", "unknown"}
             and not self._manual_install_is_pre_vhost_registration(inst)
             and self._manual_install_is_present(inst)
         ]
@@ -414,6 +461,7 @@ class InstanceInventory:
             config.supported_mautic_majors,
             config.custom_instances,
         )
+        installs = [inst for inst in installs if self._local_state_profile(inst.root) not in {"artifact", "unknown"}]
         tokens = {str(row["root"]): row["registering_operation_id"] for row in self.conn.execute("SELECT root, registering_operation_id FROM instances")}
         previous = {inst.root: inst for inst in previous_rows}
         seen_roots = set()
@@ -423,7 +471,12 @@ class InstanceInventory:
             seen_roots.add(inst.root)
             old = previous.get(inst.root)
             if old and old.runtime == inst.runtime:
-                inst.instance_uid = old.instance_uid
+                if inst.instance_code:
+                    if old.instance_code and (old.instance_code != inst.instance_code or old.instance_uid != inst.instance_uid):
+                        raise ValueError("Discovered MCC identity conflicts with registered root")
+                else:
+                    inst.instance_uid = old.instance_uid
+                    inst.instance_code = old.instance_code
                 if inst.runtime == "host":
                     inst.runtime_php_bin = inst.runtime_php_bin or old.runtime_php_bin
                     inst.runtime_user = inst.runtime_user or old.runtime_user
@@ -447,6 +500,12 @@ class InstanceInventory:
                     self._upsert_install(inst, source="manual")
                     if tokens.get(inst.root):
                         self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
+
+                for inst in retired:
+                    if Path(inst.root).is_dir():
+                        self._upsert_install(inst, source="artifact")
+                        if tokens.get(inst.root):
+                            self.conn.execute("UPDATE instances SET registering_operation_id=? WHERE root=?", (tokens[inst.root], inst.root))
 
         with self._db_lock:
             with_lock_retry(persist, rollback=self.conn.rollback)

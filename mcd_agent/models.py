@@ -35,9 +35,12 @@ class MauticInstall:
     runtime_capabilities: list[str] = field(default_factory=list)
     runtime_adapter: str | None = None
 
+    instance_code: str | None = None
+
     def safe_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "instance_uid": self.instance_uid,
+            "instance_code": self.instance_code,
             "name": self.name,
             "root": self.root,
             "primary_domain": self.primary_domain,

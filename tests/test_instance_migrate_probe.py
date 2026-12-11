@@ -32,30 +32,28 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertTrue(any("canonical full-FQDN path" in x for x in payload["problems"]))
         self.assertFalse(target.exists())
 
-    def test_failed_migration_target_is_archived_only_when_marked_owned(self) -> None:
+    def test_preflight_preserves_owned_unfinished_target(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "www"
-            target = root / "full.example.com" / "public_html"
+            migration_root = Path(td) / "www"
+            target = migration_root / "full.example.com" / "public_html"
             target.mkdir(parents=True)
-            instance_migrate._write_migration_target_marker(
-                target,
-                domains=["full.example.com"],
-                source_root="/var/www/source/public_html",
-            )
+            instance_migrate._write_migration_target_marker(target, domains=["full.example.com"])
+            marker = instance_migrate._migration_target_marker(target)
+            before = marker.read_bytes()
             with (
-                patch.object(instance_migrate, "MIGRATION_ROOT", root),
+                patch.object(instance_migrate, "MIGRATION_ROOT", migration_root),
                 patch.object(instance_migrate, "_target_db_exists", return_value=False),
                 patch.object(instance_migrate.shutil, "which", return_value="/usr/bin/tool"),
+                patch.object(instance_migrate, "_archive_migration_target") as archive,
             ):
                 payload = instance_migrate.preflight_target_relay(
-                    target_root=str(target),
-                    target_db_name="baza_testmove",
-                    domains_json='["full.example.com"]',
+                    target_root=str(target), target_db_name="db_allocated", domains_json='["full.example.com"]',
                 )
-
-        self.assertTrue(payload["ok"])
-        self.assertFalse(target.exists())
-        self.assertTrue(any("target root archived" in x for x in payload["cleanup"]))
+            self.assertFalse(payload["ok"])
+            self.assertFalse(payload["mutation_started"])
+            self.assertEqual(payload["cleanup"], [])
+            self.assertEqual(marker.read_bytes(), before)
+            archive.assert_not_called()
 
     def test_unmarked_live_target_is_not_archived_or_removed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -257,30 +255,49 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "target database password is required"):
             instance_migrate._target_db_from_direct_values(name="baza_test", user="korisnik_test", password="")
 
-    def test_target_relay_preflight_can_clean_selected_target_artifacts(self) -> None:
+    def test_preflight_wipe_flags_never_mutate_root_or_database(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "target" / "public_html"
             root.mkdir(parents=True)
-            (root / "index.php").write_text("<?php\n", encoding="utf-8")
-            sql: list[str] = []
-
+            sentinel = root / "index.php"
+            sentinel.write_bytes(b"selected artifact")
             with (
                 patch.object(instance_migrate, "_target_db_exists", return_value=True),
-                patch.object(instance_migrate, "_mysql_exec", side_effect=lambda q: sql.append(q) or ""),
+                patch.object(instance_migrate, "_mysql_exec") as sql,
                 patch.object(instance_migrate.shutil, "which", return_value="/usr/bin/tool"),
             ):
                 payload = instance_migrate.preflight_target_relay(
-                    target_root=str(root),
-                    target_db_name="baza_testmove",
-                    wipe_target_root=True,
-                    wipe_target_db=True,
+                    target_root=str(root), target_db_name="db_allocated",
+                    wipe_target_root=True, wipe_target_db=True,
                 )
+            self.assertFalse(payload["ok"])
+            self.assertFalse(payload["mutation_started"])
+            self.assertEqual(payload["cleanup"], [])
+            self.assertEqual(sentinel.read_bytes(), b"selected artifact")
+            self.assertTrue(any("target database already exists" in p for p in payload["problems"]))
+            sql.assert_not_called()
 
-        self.assertTrue(payload["ok"])
-        self.assertFalse(root.exists())
-        self.assertTrue(any("DROP DATABASE IF EXISTS `baza_testmove`" in q for q in sql))
-        self.assertIn("target root removed: " + str(root.resolve()), payload["cleanup"])
-        self.assertIn("target database dropped: baza_testmove", payload["cleanup"])
+    def test_preflight_keeps_empty_target_and_does_not_create_missing_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            migration_root = Path(td) / "www"
+            target = migration_root / "full.example.com" / "public_html"
+            target.mkdir(parents=True)
+            with (
+                patch.object(instance_migrate, "MIGRATION_ROOT", migration_root),
+                patch.object(instance_migrate, "_target_db_exists", return_value=False),
+                patch.object(instance_migrate.shutil, "which", return_value="/usr/bin/tool"),
+            ):
+                for exists in (True, False):
+                    if not exists:
+                        target.rmdir()
+                    payload = instance_migrate.preflight_target_relay(
+                        target_root=str(target), target_db_name="db_allocated", domains_json='["full.example.com"]',
+                        wipe_target_root=True, wipe_target_db=True,
+                    )
+                    self.assertTrue(payload["ok"], payload)
+                    self.assertEqual(target.exists(), exists)
+                    self.assertEqual(payload["cleanup"], [])
+                    self.assertFalse(payload["mutation_started"])
 
     def test_letsencrypt_stream_has_safe_relative_members(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -358,114 +375,25 @@ class InstanceMigrateProbeTests(unittest.TestCase):
 
             self.assertEqual(instance_migrate._nginx_web_root(root), root / "docroot")
 
-    def test_target_pull_migration_imports_database_once_after_final_sync(self) -> None:
-        class FakeInventory:
-            def __init__(self, _path: str) -> None:
-                pass
-
-            def rescan(self, _config):
-                return []
-
-        class FakeProc:
-            def poll(self):
-                return None
-
-            def terminate(self):
-                pass
-
-            def wait(self, timeout=None):
-                return 0
-
-            def kill(self):
-                pass
-
-        events: list[str] = []
-        source_db = DBConfig(
-            host="localhost",
-            port=3306,
-            name="baza_source",
-            user="source_user",
-            password="source_password",
-            table_prefix="ss_",
-        )
-        target_db = DBConfig(
-            host="localhost",
-            port=3306,
-            name="baza_target",
-            user="target_user",
-            password="target_password",
-            table_prefix="ss_",
-        )
-
-        def fake_rsync(**kwargs):
-            events.append("rsync")
-            Path(kwargs["target_path"]).mkdir(parents=True, exist_ok=True)
-
-        def fake_remote_mcd(**kwargs):
-            args = list(kwargs.get("args") or [])
-            if "off" in args:
-                events.append("maintenance_off")
-            else:
-                events.append("maintenance_on")
-            return "{}"
-
-        def fake_tunnel(**_kwargs):
-            events.append("tunnel")
-            return FakeProc(), 3307
-
-        def fake_dump(_config, *, local_source_db, target_db, label: str):
-            events.append(f"db_import:{label}")
-            return {"label": label}
-
-        with tempfile.TemporaryDirectory() as td:
-            key = Path(td) / "source.key"
-            key.write_text("key", encoding="utf-8")
-            target_root = Path(td) / "target" / "public_html"
-            cfg = type("Cfg", (), {"state_db_path": str(Path(td) / "state.sqlite")})()
-
-            with (
-                patch.object(instance_migrate.os, "geteuid", return_value=0),
-                patch.object(instance_migrate.shutil, "which", return_value="/usr/bin/rsync"),
-                patch.object(instance_migrate, "_mysql_admin_base", return_value=["mysql"]),
-                patch.object(instance_migrate, "_run_checked", return_value=""),
-                patch.object(instance_migrate, "_rsync_from_source", side_effect=fake_rsync),
-                patch.object(instance_migrate, "_db_from_local_php", return_value=source_db),
-                patch.object(instance_migrate, "_target_db_from_values", return_value=target_db),
-                patch.object(instance_migrate, "_target_db_exists", return_value=False),
-                patch.object(instance_migrate, "_remote_mcd", side_effect=fake_remote_mcd),
-                patch.object(instance_migrate, "_open_source_db_tunnel", side_effect=fake_tunnel),
-                patch.object(instance_migrate, "_dump_source_into_target", side_effect=fake_dump),
-                patch.object(instance_migrate, "_patch_local_php_db", side_effect=lambda *_args: events.append("patch_db")),
-                patch.object(instance_migrate, "_patch_local_php_instance_paths", side_effect=lambda *_args: events.append("patch_paths") or []),
-                patch.object(instance_migrate, "_copy_letsencrypt", return_value=False),
-                patch.object(instance_migrate, "_external_write_nginx_vhost", return_value="/etc/nginx/sites-available/example.conf"),
-                patch.object(instance_migrate, "_target_healthcheck", return_value=[]),
-                patch.object(instance_migrate, "InstanceInventory", FakeInventory),
-            ):
-                result = instance_migrate.run_target_pull_migration(
-                    cfg,
-                    source_address="192.0.2.10",
-                    source_ssh_user="root",
-                    source_ssh_port=22,
-                    source_ssh_key_file=str(key),
-                    source_root="/var/www/source/public_html",
-                    target_root=str(target_root),
-                    domains_json='["example.com"]',
-                    target_db_name="baza_target",
-                    target_db_user="target_user",
-                    target_db_password="target_password",
-                    php_version="8.4",
-                )
-
-        self.assertTrue(result["ok"])
-        self.assertFalse(result["source_maintenance_active"])
-        self.assertTrue(result["source_maintenance_restored"])
-        self.assertEqual(result["fallback_completion"]["schema"], "mcd-instance-fallback-completion-v1")
-        self.assertEqual(result["fallback_completion"]["status"], "ready")
-        self.assertEqual([x for x in events if x.startswith("db_import:")], ["db_import:single"])
-        self.assertLess(events.index("maintenance_on"), events.index("db_import:single"))
-        self.assertLess(events.index("db_import:single"), events.index("patch_db"))
-        self.assertLess(events.index("patch_db"), events.index("maintenance_off"))
+    def test_legacy_target_pull_is_rejected_before_any_action(self) -> None:
+        with (
+            patch.object(instance_migrate, "_prepare_migration_target") as prepare,
+            patch.object(instance_migrate, "_remote_mcd") as remote,
+            patch.object(instance_migrate, "_run_checked") as run,
+            patch.object(instance_migrate, "InstanceInventory") as inventory,
+            self.assertRaisesRegex(RuntimeError, "migration_legacy_route_disabled"),
+        ):
+            instance_migrate.run_target_pull_migration(
+                object(), source_address="192.0.2.10", source_ssh_user="root",
+                source_ssh_port=22, source_ssh_key_file="/absent/key",
+                source_root="/var/www/source/public_html", target_root="/absent/target",
+                domains_json='["example.com"]', target_db_name="db_allocated",
+                target_db_user="usr_allocated", target_db_password="secret",
+            )
+        prepare.assert_not_called()
+        remote.assert_not_called()
+        run.assert_not_called()
+        inventory.assert_not_called()
 
     def test_source_fallback_is_explicit_and_uses_only_migration_bindings(self) -> None:
         instance = MauticInstall(

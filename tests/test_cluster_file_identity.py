@@ -35,7 +35,7 @@ class ClusterFileIdentityTests(unittest.TestCase):
     def test_state_push_refreshes_inventory_from_shared_state_db(self) -> None:
         current = [SimpleNamespace(root="/var/www/deleted/public_html")]
         fresh = [SimpleNamespace(root="/var/www/active/public_html")]
-        inventory = SimpleNamespace(list_instances=lambda: fresh)
+        inventory = SimpleNamespace(list_all_instances=lambda: fresh)
 
         snapshot, complete = _inventory_snapshot_for_push(inventory, current)
 
@@ -46,7 +46,7 @@ class ClusterFileIdentityTests(unittest.TestCase):
         current = [SimpleNamespace(root="/var/www/active/public_html")]
 
         class BrokenInventory:
-            def list_instances(self):
+            def list_all_instances(self):
                 raise RuntimeError("state db unavailable")
 
         snapshot, complete = _inventory_snapshot_for_push(BrokenInventory(), current)
