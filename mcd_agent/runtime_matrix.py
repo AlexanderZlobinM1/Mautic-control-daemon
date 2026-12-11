@@ -143,6 +143,9 @@ def build_runtime_profile(
         blockers.append(f"unsupported install type: {install_name}")
 
     operations: set[str] = set()
+    if runtime_name in KNOWN_RUNTIMES and install_name in KNOWN_INSTALL_TYPES:
+        effective = effective | {"mcd-instance-maintenance-v1"}
+        operations.add("mcd-instance-maintenance-v1")
     if "console" in effective:
         operations.update({"console-jobs", "cache", "reset-password"})
     if "database" in effective:

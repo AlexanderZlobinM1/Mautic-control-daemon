@@ -96,7 +96,7 @@ from mcd_agent.mautic6_core_patch import ensure_m6_plugin_update_metadata_patch,
 from mcd_agent.mautic713_import_tag_patch import reconcile_import_tag_patch
 from mcd_agent.grapesjs_ckeditor_patch import ensure_grapesjs_ckeditor_gpl_patch
 from mcd_agent.mautic_locks import cleanup_stale_mautic_file_locks
-from mcd_agent.maintenance_mode import scheduler_dispatch_fence
+from mcd_agent.maintenance_mode import scheduler_dispatch_fence, instance_dispatch_fence, instance_maintenance_paused, instance_admission_gate
 from mcd_agent.mautic_version_cache import confirmed_mautic_major, retire_zabbix_mautic_version_userparameter, read_installed_mautic_version_read_only
 from mcd_agent.mautic_core_restore import restore_retired_mcd_core_patches
 from mcd_agent.logical_issues import (
@@ -8442,11 +8442,15 @@ def _maintenance_cleanup_next_due_item(
     idle_items: set[tuple[str, str]] | None = None,
     *,
     now: float,
+    config: AgentConfig | None = None,
 ) -> tuple[tuple[str, str] | None, float]:
     """Advance the durable cursor past deferred items without dropping them."""
     earliest_due: float | None = None
     for _ in range(len(ring)):
         item = ring[0]
+        if config is not None and instance_maintenance_paused(config, item[0]):
+            ring.rotate(-1)
+            continue
         due_at = _maintenance_cleanup_item_next_due(store, empty_state_cache, item)
         if due_at <= float(now):
             return item, 0.0
@@ -8654,6 +8658,7 @@ def _maintenance_cleanup_receipt_save(
         logging.warning("[%s] %s receipt persist failed: %s", root, service, exc)
 
 
+@instance_admission_gate(root_from="inst", blocked=lambda: "deferred")
 def _run_page_hits_cleanup_ring_item(
     config: AgentConfig,
     store: object,
@@ -8866,6 +8871,7 @@ def _maintenance_cleanup_ring_admit(
     _maintenance_cleanup_ring_reconcile(config, ring, list(live_by_root.values()), now=now)
     _maintenance_cleanup_ring_save(store, ring, now_ts=now)
     return live_by_root
+@instance_admission_gate(root_from="inst", blocked=lambda: "deferred")
 def _run_empty_leads_cleanup_ring_item(
     config: AgentConfig,
     store: object,
@@ -10685,6 +10691,7 @@ def _in_daily_quiet_window(now_local: datetime, quiet_hour: int, quiet_window_mi
     return False
 
 
+@instance_admission_gate(blocked=lambda: (False, {"reason": "instance_maintenance_admission_blocked"}))
 def _segment_sql_try_acquire(
     *,
     store: "TaskStore",
@@ -16094,6 +16101,7 @@ class _PriorityTaskExecutor:
         with self._guard:
             return float(self._last_started.get(key, 0.0) or 0.0)
 
+    @instance_admission_gate(blocked=lambda: False)
     def launch(
         self,
         config: AgentConfig,
@@ -17394,12 +17402,14 @@ def _root_has_live_campaign_process(root: str, running: dict[str, RunningTask]) 
     return False
 
 
+@instance_admission_gate(blocked=lambda: 0)
 def _recover_orphaned_imports_if_safe(
     db: MauticDB,
     root: str,
     running: dict[str, RunningTask],
     *,
     grace_sec: int = 60,
+    config: AgentConfig | None = None,
 ) -> int:
     if _root_has_live_import_process(running, root):
         return 0
@@ -18990,8 +19000,8 @@ def _submit_if_slot(
     # process holding the exclusive maintenance fence. A daemon restart or a
     # late scheduler tick therefore skips admission instead of racing the
     # pause flag and launching new work during a drain.
-    with scheduler_dispatch_fence(config, exclusive=False, blocking=False) as admitted:
-        if not admitted:
+    with scheduler_dispatch_fence(config, exclusive=False, blocking=False) as admitted, instance_dispatch_fence(config, root) as instance_admitted:
+        if not admitted or not instance_admitted:
             return False
         try:
             pause_path = str(getattr(config, "scheduler_pause_flag_path", "") or "").strip()
@@ -22180,7 +22190,7 @@ def run_loop(
                 else:
                     sql_ctx["import_pending_cutoff_utc"] = import_pending_cutoff_utc
                     _recover_orphaned_imports_if_safe(
-                        db, root, running, grace_sec=max(60, config.import_poll_interval_sec * 4)
+                        db, root, running, config=config, grace_sec=max(60, config.import_poll_interval_sec * 4)
                     )
                     result["import_pending"] = _fetch_import_pending_count(db, config, root, sql_ctx)
                 result["import_monitor"] = _fetch_import_monitor_snapshot(db, root, sql_ctx)
@@ -25155,6 +25165,7 @@ def run_loop(
                             empty_leads_cleanup_state_cache,
                             idle_round_items,
                             now=time.time(),
+                            config=worker_config,
                         )
                     if queued_item is None:
                         idle_round_items.clear()
@@ -26786,7 +26797,7 @@ def run_loop(
                         import_pending_cache[root] = 0
                     else:
                         try:
-                            _recover_orphaned_imports_if_safe(db, root, running, grace_sec=max(60, config.import_poll_interval_sec * 4))
+                            _recover_orphaned_imports_if_safe(db, root, running, config=config, grace_sec=max(60, config.import_poll_interval_sec * 4))
                             import_pending_cache[root] = _fetch_import_pending_count(db, config, root, sql_ctx)
                         except Exception as e:
                             logging.warning("[%s] import query failed: %s", root, e)

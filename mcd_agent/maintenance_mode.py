@@ -284,7 +284,7 @@ def _kill_pid(pid: int, grace_sec: int) -> str:
     return "killed" if not _is_pid_alive(pid) else "failed"
 
 
-def _tracked_running_tasks(cfg: Any) -> list[dict[str, object]]:
+def _tracked_running_tasks(cfg: Any, *, strict: bool = False) -> list[dict[str, object]]:
     try:
         from mcd_agent.daemon import TaskStore
 
@@ -301,10 +301,12 @@ def _tracked_running_tasks(cfg: Any) -> list[dict[str, object]]:
             for r in store.running_task_summaries()
         ]
     except Exception:
+        if strict:
+            raise
         return []
 
 
-def _managed_instance_roots(cfg: Any) -> list[str]:
+def _managed_instance_roots(cfg: Any, *, strict: bool = False) -> list[str]:
     try:
         from mcd_agent.inventory import InstanceInventory, ensure_seeded
 
@@ -316,13 +318,15 @@ def _managed_instance_roots(cfg: Any) -> list[str]:
             if str(getattr(inst, "root", "") or "").strip()
         ]
     except Exception:
+        if strict:
+            raise
         return []
 
 
-def _external_running_tasks(cfg: Any, tracked: list[dict[str, object]] | None = None) -> list[dict[str, object]]:
+def _external_running_tasks(cfg: Any, tracked: list[dict[str, object]] | None = None, *, strict: bool = False) -> list[dict[str, object]]:
     tracked_rows = tracked if tracked is not None else _tracked_running_tasks(cfg)
     tracked_pids = {int(row.get("pid") or 0) for row in tracked_rows if int(row.get("pid") or 0) > 0}
-    roots = _managed_instance_roots(cfg)
+    roots = _managed_instance_roots(cfg, strict=True) if strict else _managed_instance_roots(cfg)
     if not roots:
         return []
     try:
@@ -330,12 +334,14 @@ def _external_running_tasks(cfg: Any, tracked: list[dict[str, object]] | None = 
 
         return list_external_runtime_task_summaries(roots, tracked_tasks=tracked_rows, tracked_pids=tracked_pids)
     except Exception:
+        if strict:
+            raise
         return []
 
 
-def observed_running_tasks(cfg: Any) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    tracked = _tracked_running_tasks(cfg)
-    external = _external_running_tasks(cfg, tracked)
+def observed_running_tasks(cfg: Any, *, strict: bool = False) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    tracked = _tracked_running_tasks(cfg, strict=True) if strict else _tracked_running_tasks(cfg)
+    external = _external_running_tasks(cfg, tracked, strict=True) if strict else _external_running_tasks(cfg, tracked)
     return tracked, external
 
 
@@ -514,3 +520,226 @@ def stop_running_tasks_for_maintenance(
         "drain_timed_out": bool(time.monotonic() >= deadline and (tracked or external or consoles)),
         "released_stale_tasks": released_stale[:100],
     }
+
+
+# Instance scope extends the same maintenance/admission boundary. It never
+# changes the host pause flag or cron and never resets task/queue state.
+INSTANCE_MAINTENANCE_SCHEMA = "mcd-instance-maintenance-v1"
+INSTANCE_MAINTENANCE_TASK_CLASSES = (
+    "segment", "campaign_update", "campaign_rebuild", "campaign_trigger",
+    "import", "plugin_operation", "ordinary", "service_cleanup",
+)
+
+
+class InstanceMaintenanceError(RuntimeError):
+    pass
+
+
+def _instance_maintenance_paths(cfg: Any, root: str) -> tuple[Path, Path]:
+    import hashlib
+    base = scheduler_dispatch_fence_path(cfg).parent / "maintenance.instances"
+    identity = hashlib.sha256(os.fsencode(str(Path(root).resolve()))).hexdigest()
+    return base / (identity + ".json"), base / (identity + ".lock")
+
+
+def _read_instance_maintenance(cfg: Any, root: str) -> dict[str, Any]:
+    path, _ = _instance_maintenance_paths(cfg, root)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise InstanceMaintenanceError("instance_maintenance_state_unavailable") from exc
+    try:
+        import stat
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+            raise InstanceMaintenanceError("instance_maintenance_state_invalid")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            value = json.load(stream)
+        if (not isinstance(value, dict) or value.get("schema") != INSTANCE_MAINTENANCE_SCHEMA
+                or value.get("root") != str(Path(root).resolve())
+                or type(value.get("active")) is not bool
+                or not isinstance(value.get("instance_uid"), str) or not value["instance_uid"]
+                or not isinstance(value.get("domain"), str) or not value["domain"]):
+            raise InstanceMaintenanceError("instance_maintenance_state_invalid")
+        return value
+    except (ValueError, UnicodeError, OSError) as exc:
+        raise InstanceMaintenanceError("instance_maintenance_state_invalid") from exc
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+@contextmanager
+def instance_dispatch_fence(cfg: Any, root: str, *, exclusive: bool = False):
+    """Serialize one root's admission against its maintenance transition.
+
+    Shared locks cover only admission, never a running process lifetime.
+    Adoption/monitoring of an already running process remains permitted.
+    """
+    if not str(getattr(cfg, "scheduler_pause_flag_path", "") or "").strip():
+        yield not exclusive
+        return
+    if fcntl is None:
+        if exclusive:
+            raise InstanceMaintenanceError("instance_maintenance_lock_unavailable")
+        yield False
+        return
+    _, path = _instance_maintenance_paths(cfg, root)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            if exclusive:
+                raise InstanceMaintenanceError("instance_maintenance_admission_busy")
+            yield False
+            return
+        if exclusive:
+            yield True
+        else:
+            try:
+                state = _read_instance_maintenance(cfg, root)
+                admitted = not state.get("active", False)
+            except InstanceMaintenanceError:
+                admitted = False
+            yield admitted
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def instance_maintenance_paused(cfg: Any, root: str) -> bool:
+    try:
+        return bool(_read_instance_maintenance(cfg, root).get("active", False))
+    except InstanceMaintenanceError:
+        return True
+
+
+def instance_maintenance(
+    cfg: Any, inst: Any, *, action: str = "status", expected_root: str = "", expected_domain: str = "",
+) -> dict[str, Any]:
+    """One focused handler shared by interactive/API and migration callers."""
+    uid = str(getattr(inst, "instance_uid", "") or "").strip()
+    root = str(getattr(inst, "root", "") or "").strip()
+    domain = str(getattr(inst, "primary_domain", "") or "").strip().lower().rstrip(".")
+    if not domain:
+        domains = getattr(inst, "domains", None) or []
+        domain = str(domains[0] if domains else "").strip().lower().rstrip(".")
+    if not uid or not root or not Path(root).is_absolute() or not domain:
+        raise InstanceMaintenanceError("instance_maintenance_binding_unavailable")
+    canonical_root = str(Path(root).resolve(strict=True))
+    if canonical_root != root or not Path(root).is_dir():
+        raise InstanceMaintenanceError("instance_maintenance_root_mismatch")
+    if (expected_root and expected_root != root) or (expected_domain and expected_domain.lower().rstrip(".") != domain):
+        raise InstanceMaintenanceError("instance_maintenance_binding_mismatch")
+    if action not in {"on", "off", "status"}:
+        raise InstanceMaintenanceError("instance_maintenance_action_invalid")
+    def observe() -> dict[str, Any]:
+        state = _read_instance_maintenance(cfg, root)
+        if state and (state["instance_uid"] != uid or state["domain"] != domain):
+            raise InstanceMaintenanceError("instance_maintenance_identity_drift")
+        return state
+    changed = False
+    if action == "status":
+        state = observe()
+    else:
+        with instance_dispatch_fence(cfg, root, exclusive=True):
+            state = observe()
+            active = action == "on"
+            changed = state.get("active", False) != active
+            if changed:
+                import tempfile
+                path, _ = _instance_maintenance_paths(cfg, root)
+                state = {"schema": INSTANCE_MAINTENANCE_SCHEMA, "instance_uid": uid,
+                         "root": root, "domain": domain, "active": active, "changed_at": _utc_now_iso()}
+                fd, temporary = tempfile.mkstemp(prefix=".maintenance-", dir=path.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        json.dump(state, stream, sort_keys=True, separators=(",", ":"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+    active = bool(state.get("active", False))
+    from mcd_agent import __version__
+    return {"schema": INSTANCE_MAINTENANCE_SCHEMA, "agent_version": __version__, "status": "ok", "scope": "instance",
+            "instance_uid": uid, "root": root, "domain": domain, "action": action,
+            "active": active, "paused": active, "changed": changed,
+            "admission": "blocked" if active else "open", "no_new_tasks": active,
+            "affected_task_classes": list(INSTANCE_MAINTENANCE_TASK_CLASSES),
+            "already_running_action": "preserve", "cron_stopped": False,
+            "neighbors_affected": False, "durable_task_state": "preserved",
+            "changed_at": state.get("changed_at"), "reason": "",
+            "running_tasks": {"tracked": None, "external": None, "sql": None},
+            "running_observation_complete": False, "drained": False, "observation_error": "not_requested"}
+
+
+def instance_admission_gate(*, root_from: str = "root", config_from: str = "config", blocked=None):
+    """Apply the same focused fence to an existing admission entry point."""
+    from functools import wraps
+    from inspect import signature
+    def decorate(function):
+        parameters = signature(function)
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            bound = parameters.bind(*args, **kwargs)
+            bound.apply_defaults()
+            config = bound.arguments[config_from]
+            if config is None:
+                return function(*args, **kwargs)
+            selected = bound.arguments[root_from]
+            root = selected if isinstance(selected, (str, Path)) else getattr(selected, "root", "")
+            with instance_dispatch_fence(config, str(root)) as admitted:
+                if not admitted:
+                    if blocked is not None:
+                        return blocked()
+                    raise InstanceMaintenanceError("instance_maintenance_admission_blocked")
+                return function(*args, **kwargs)
+        return guarded
+    return decorate
+
+
+def focused_running_observation(cfg: Any, root: str) -> dict[str, Any]:
+    """Use existing task/process observations; never kill, adopt or reset."""
+    try:
+        tracked, external = observed_running_tasks(cfg, strict=True)
+        from mcd_agent.daemon import TaskStore
+        store = TaskStore(cfg.state_db_path, cfg)
+        try:
+            sql = sum(1 for _, row in store.list_runtime_sync("segment_sql_state:")
+                      if row.get("root") == root and row.get("status") == "running")
+        finally:
+            store.close()
+        counts = {"tracked": sum(row.get("root") == root for row in tracked),
+                  "external": sum(row.get("root") == root for row in external), "sql": sql}
+        return {"running_tasks": counts, "running_observation_complete": True,
+                "drained": not any(counts.values()), "observation_error": ""}
+    except Exception:
+        return {"running_tasks": {"tracked": None, "external": None, "sql": None},
+                "running_observation_complete": False, "drained": False,
+                "observation_error": "instance_maintenance_running_observation_unavailable"}
+
+
+def collect_instance_maintenance(cfg: Any, inst: Any) -> dict[str, Any]:
+    """Publish the same focused state without another process or DB scan."""
+    try:
+        return instance_maintenance(cfg, inst, action="status")
+    except (InstanceMaintenanceError, OSError):
+        return {"schema": INSTANCE_MAINTENANCE_SCHEMA, "status": "error", "scope": "instance",
+                "instance_uid": str(getattr(inst, "instance_uid", "") or ""),
+                "root": str(getattr(inst, "root", "") or ""),
+                "reason": "instance_maintenance_observation_unavailable"}

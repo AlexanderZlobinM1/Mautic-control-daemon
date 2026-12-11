@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mcd_agent.maintenance_mode import instance_admission_gate
+
 from mcd_agent.mcc_transport import mcc_request
 
 from contextlib import contextmanager, redirect_stdout
@@ -2454,6 +2456,7 @@ def _apply_plugin_file_changes_impl(
     return files_applied
 
 
+@instance_admission_gate(root_from="install_root")
 def _apply_plugin_file_changes(
     *,
     config: AgentConfig,

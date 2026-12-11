@@ -1,3 +1,6 @@
+## 1.6.198 - 2026-12-11
+- Add UID-scoped maintenance through the existing maintenance CLI and scheduler admission boundary. Preserve running tasks, durable queues and neighbors; expose bounded scoped drain observation and ordinary cached state. Clean migration orchestration remains gated on its separate combined acceptance.
+
 ## 1.6.197 - 2026-12-10
 - Publish bounded contact field metadata for each instance through the ordinary state push. Refresh on its normal cadence, retain durable last-known metadata on failure, and report newly created fields without a UI-triggered job or host RPC.
 

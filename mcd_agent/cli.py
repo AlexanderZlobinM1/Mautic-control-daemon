@@ -158,7 +158,7 @@ from mcd_agent.logical_issues import (
     scan_install_logical_issues,
 )
 from mcd_agent.mail_config import apply_mail_profile, preflight_mail_profile
-from mcd_agent.maintenance_mode import collect_maintenance_state, restore_cron_service_if_needed, stop_cron_service
+from mcd_agent.maintenance_mode import collect_maintenance_state, restore_cron_service_if_needed, stop_cron_service, instance_maintenance, InstanceMaintenanceError, instance_maintenance_paused, instance_admission_gate, focused_running_observation
 from mcd_agent.mode import (
     _resolve_mutable_config_path,
     profile_set,
@@ -781,6 +781,9 @@ def _plugin_operation_cli(cfg, args) -> int:
         return 0 if str(sync.get("status", "ok")).lower() in {"ok", "disabled"} else 1
     if str(operation.get("mode", "")).lower() != "action":
         raise RuntimeError("only action operations can be run")
+    if instance_maintenance_paused(cfg, inst.root):
+        print(json.dumps({"status": "error", "reason": "instance_maintenance_admission_blocked"}))
+        return 2
     argv = operation_command_tokens(item, values)
     executable = shutil.which("mcd-cli") or sys.executable
     command = [executable, *argv] if executable != sys.executable else [executable, "-m", "mcd_agent.cli", *argv]
@@ -1163,6 +1166,7 @@ def _apt_job_cli(cfg, args) -> int:
         store.close()
 
 
+@instance_admission_gate(config_from="cfg", blocked=lambda: (2, "instance_maintenance_admission_blocked"))
 def _run_manual_command_with_scheduler(
     *,
     cfg,
@@ -2789,6 +2793,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also stop cron service while maintenance mode is enabled (restored on maintenance off)",
     )
+    maintenance.add_argument("--instance-uid", default="", help="Focus maintenance on this exact registered UID; preserve running tasks")
+    maintenance.add_argument("--expected-root", default="", help="Assert the focused instance root")
+    maintenance.add_argument("--expected-domain", default="", help="Assert the focused instance domain")
     maintenance.add_argument("--json", action="store_true")
 
     profile = sub.add_parser("profile", help="Switch MCD profile (single source of state)")
@@ -4921,6 +4928,28 @@ def main() -> int:
 
     if args.cmd == "maintenance":
         cfg = load_config(args.config)
+        if args.instance_uid:
+            try:
+                if args.stop_cron or args.kill_orphans:
+                    raise InstanceMaintenanceError("instance_maintenance_host_flags_forbidden")
+                inventory = InstanceInventory(cfg.state_db_path)
+                records = getattr(inventory, "list_all_instances", inventory.list_instances)()
+                matches = [inst for inst in records if str(inst.instance_uid) == args.instance_uid]
+                if len(matches) != 1:
+                    raise InstanceMaintenanceError("instance_maintenance_uid_not_found" if not matches else "instance_maintenance_uid_ambiguous")
+                payload = instance_maintenance(cfg, matches[0], action=args.op,
+                                               expected_root=args.expected_root, expected_domain=args.expected_domain)
+                payload.update(focused_running_observation(cfg, matches[0].root))
+            except (InstanceMaintenanceError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, InstanceMaintenanceError) else "instance_maintenance_binding_unavailable"
+                payload = {"schema": "mcd-instance-maintenance-v1", "status": "error", "scope": "instance",
+                           "instance_uid": args.instance_uid, "action": args.op, "reason": reason,
+                           "mutation_started": False if isinstance(exc, InstanceMaintenanceError) else None}
+            print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
+            return 0 if payload["status"] == "ok" else 2
+        if args.expected_root or args.expected_domain:
+            print(json.dumps({"status": "error", "reason": "instance_maintenance_uid_required"}))
+            return 2
         note = maybe_notify_update(cfg)
         if note:
             print(f"NOTICE: {note}")

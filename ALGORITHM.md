@@ -3279,3 +3279,27 @@ UI, отдельного report job или другого транспорта. 
 пуст, но не authoritative. MCC хранит этот факт в InstanceCache; UI читает
 только MCC cache. Сбор metadata не меняет поля/контакты и не запускает
 очистку; destructive selector по-прежнему проверяет актуальные колонки.
+
+
+### Focused instance maintenance
+
+`maintenance on|off|status --instance-uid UID` использует один focused handler
+для UI/API и migration. UID разрешается только по зарегистрированному inventory;
+`--expected-root` и `--expected-domain` являются assertions, не selectors.
+Пауза закрывает новые admissions выбранного root в обычных, priority/super,
+SQL, plugin и service-cleanup lanes. Существующие task rows/очереди/cursors
+не очищаются, мониторинг и работа уже запущенных процессов продолжаются.
+Host pause/cron/global exclusive lock не включаются; host-wide flags при
+instance UID отвергаются до изменения состояния.
+
+Состояние атомарно хранится в MCD-owned namespace рядом с прежним pause flag,
+а admission и переключение координируются коротким per-root flock. Повторные
+on/off/status идемпотентны; corrupt state закрывает admission этого root.
+Receipt `mcd-instance-maintenance-v1.json` сохраняет UID/root/domain, active,
+paused, changed, affected classes и policy сохранения running/durable state.
+`paused=true` не означает завершение уже запущенной работы. Migration должен
+ждать `running_observation_complete=true` и `drained=true`; неизвестное
+наблюдение не разрешает перенос и не запускает kill. Обычный state push
+передаёт `instances[].instance_maintenance` из того же handler без отдельного
+process/DB scan для UI. Existing artifact/live и active/inactive markers
+этим handler не переопределяются.
