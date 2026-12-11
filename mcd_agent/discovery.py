@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from mcd_agent.config import ManualInstanceConfig
 from mcd_agent.instance_uid import build_domain_uid
-from mcd_agent.instance_identity import read_instance_identity, read_instance_state
+from mcd_agent.instance_identity import discoverable_migration_target, read_instance_identity, read_instance_state
 from mcd_agent.localphp import parse_local_php
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.runtime_descriptor import discover_runtime_instances
@@ -329,6 +329,7 @@ def discover_mautic(
     exclude_path_contains: list[str],
     supported_mautic_majors: list[int] | None = None,
     custom_instances: list[ManualInstanceConfig] | None = None,
+    *, include_verified_migrations: bool = False,
 ) -> list[MauticInstall]:
     installs: list[MauticInstall] = []
     allowed = set(supported_mautic_majors or [4, 5, 6, 7])
@@ -346,6 +347,8 @@ def discover_mautic(
         if not local_php:
             continue
         if not console_path:
+            continue
+        if not discoverable_migration_target(resolved_root, include_verified=include_verified_migrations):
             continue
         if _is_retired_instance_root(resolved_root):
             continue
@@ -389,6 +392,8 @@ def discover_mautic(
         )
 
     for item in custom_instances or []:
+        if not discoverable_migration_target(item.root, include_verified=include_verified_migrations):
+            continue
         console_path = _find_console_path(item.root, item.console_path)
         if not console_path:
             continue

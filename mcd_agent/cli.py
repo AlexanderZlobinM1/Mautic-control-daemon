@@ -4240,7 +4240,7 @@ def main() -> int:
                 )
             return 0
         if args.op == "rescan":
-            count = inv.rescan(cfg)
+            count = inv.rescan(cfg, activate_verified_migrations=True)
             print(f"Rescan complete: {count} instances")
             _push_state_after_change(cfg, "instances-rescan")
             return 0

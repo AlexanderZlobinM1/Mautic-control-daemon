@@ -47,6 +47,7 @@ from mcd_agent.install_readiness import collect_mautic_install_readiness
 from mcd_agent.instance_size import DU_TIMEOUT_SEC, INSTANCE_SIZE_REFRESH_SEC, InstanceSizeCache
 from mcd_agent.install_type import detect_install_type, is_complete_plugin_bundle, plugin_dir_candidates
 from mcd_agent.instance_identity import (
+    pending_migration_target,
     INSTANCE_STATE_SCHEMA,
     INSTANCE_STATE_VERSION,
     instance_state_path,
@@ -3047,6 +3048,8 @@ class MCCStatePusher:
         plugin_inventory_observations: list[dict[str, Any]] = []
         patch_inventory_observations: list[dict[str, Any]] = []
         for i in installs:
+            if pending_migration_target(i.root):
+                continue
             identity_wire = _wire_instance_identity(i, wire_host_name)
             instance_state_wire = _wire_instance_state(i, identity_wire)
             if instance_state_wire["profile"] in {"artifact", "unknown"}:

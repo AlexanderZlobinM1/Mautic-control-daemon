@@ -3325,6 +3325,16 @@ UID/code и уже существующие active/artifact/unknown state marker
 ledger; стадия не останавливает cron, не создаёт host pause и не убивает задачи.
 Её restore/finalize сохраняет focused fence до явного orchestration off.
 
-Это не подтверждение готовности всего migration path. Внешняя 1.7 composition,
-отложенная target activation, полный paired regression, disposable direction
+Это не подтверждение готовности всего migration path. Внешняя общая composition,
+объединённая регрессия с её exact closure, disposable direction
 matrix и immutable publication/readback остаются обязательными gates.
+
+
+Target activation использует существующий `.mcd-instance-migration-target.json`:
+`state=in_progress`, затем `phase=target_prepared` и после штатного Certbot/HTTPS
+`phase=target_tls_verified`. Finalize/certificate не делают inventory rescan и
+не удаляют staging marker. Фоновый discovery/rescan не регистрирует такой root.
+Только явный финальный `instances rescan` проверяет совпадение UID/code/domain
+с durable identity, коммитит inventory и затем удаляет тот же staging marker.
+Ошибка commit или несовпадение identity сохраняет fence; соседние roots работают.
+Новые state profiles/markers для этого не вводятся, argv Certbot не меняется.

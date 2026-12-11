@@ -502,7 +502,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                 pass
 
             def rescan(self, _config):
-                return []
+                raise AssertionError("finalize must not register target")
 
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "public_html"
@@ -581,7 +581,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                 pass
 
             def rescan(self, _config):
-                return 1
+                raise AssertionError("certificate must not register target")
 
         uid = "a1179058-985d-4117-91b8-e951fa734a66"
         code = "00007"
@@ -637,13 +637,15 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                 )
 
             marker_exists = instance_migrate._migration_target_marker(target).exists()
+            marker = instance_migrate._read_migration_target_marker(target)
 
         self.assertTrue(result["ok"])
         self.assertFalse(result["migration_complete"])
         self.assertEqual(result["phase"], "target_tls_verified")
         self.assertEqual(result["next_operation"], "source-finalize")
         self.assertFalse(result["rollback_required"])
-        self.assertFalse(marker_exists)
+        self.assertTrue(marker_exists)
+        self.assertEqual(marker["phase"], "target_tls_verified")
         self.assertEqual(captured["args"].count("-d"), 2)
         self.assertIn("--cert-name", captured["args"])
         self.assertEqual(len(result["instances"]), 1)

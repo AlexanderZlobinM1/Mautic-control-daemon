@@ -1847,9 +1847,9 @@ def receive_target_files(
     instance_uid: str | None = None,
     instance_code: str | None = None,
 ) -> dict[str, Any]:
-    target = Path(target_root).resolve()
-    if not str(target).startswith("/"):
+    if not Path(target_root).is_absolute():
         raise RuntimeError("target root must be absolute")
+    target = Path(target_root).resolve()
     domains = _json_domains(domains_json)
     if bool(instance_uid) != bool(instance_code):
         raise RuntimeError("instance_uid and instance_code must be supplied together by MCC")
@@ -1872,6 +1872,8 @@ def receive_target_files(
         if target.exists() and any(target.iterdir()):
             raise RuntimeError(f"target root already exists and is not empty: {target}")
         target.mkdir(parents=True, exist_ok=True)
+        if instance_uid:
+            _write_migration_target_marker(target, domains=domains, instance_uid=instance_uid, instance_code=instance_code)
     proc = subprocess.Popen(["tar", "-xzf", "-", "-C", str(target)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
     try:
@@ -2474,6 +2476,8 @@ def finalize_target_relay(
     instance_uid: str | None = None,
     instance_code: str | None = None,
 ) -> dict[str, Any]:
+    if not Path(target_root).is_absolute():
+        raise RuntimeError("target root must be absolute")
     target = Path(target_root).resolve()
     domains = _json_domains(domains_json)
     if not instance_uid or not instance_code:
@@ -2555,8 +2559,6 @@ def finalize_target_relay(
             instance_code=instance_code,
             primary_domain=domains[0] if domains else None,
         )
-    inv = InstanceInventory(config.state_db_path)
-    instances = inv.rescan(config)
     _mark_migration_target_prepared(target)
     return {
         "schema": "mcd-instance-migration-result-v2",
@@ -2583,7 +2585,7 @@ def finalize_target_relay(
         ),
         "nginx_vhost": site,
         "healthcheck_tail": health,
-        "instances": instances,
+        "instances": [],
     }
 
 
@@ -2709,7 +2711,6 @@ def issue_target_certificate(
 
         stage = "https_verification"
         verification = _verify_image_https(plan)
-        InstanceInventory(config.state_db_path).rescan(config)
         completed_at_utc = _utc_now()
         instances = [
             {
@@ -2718,7 +2719,10 @@ def issue_target_certificate(
                 "observed_at_utc": completed_at_utc,
             }
         ]
-        _finish_migration_target(target)
+        marker = _read_migration_target_marker(target)
+        marker["phase"] = "target_tls_verified"
+        marker["tls_verified_at_utc"] = completed_at_utc
+        _atomic_write_text(_migration_target_marker(target), json.dumps(marker, ensure_ascii=True) + "\n")
         receipt.update(
             {
                 "ok": True,

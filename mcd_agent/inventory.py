@@ -10,7 +10,7 @@ from pathlib import Path
 from mcd_agent.config import AgentConfig
 from mcd_agent.discovery import discover_mautic
 from mcd_agent.instance_uid import build_domain_uid
-from mcd_agent.instance_identity import read_instance_state, validate_instance_code, validate_mcc_instance_uid
+from mcd_agent.instance_identity import pending_migration_target, discoverable_migration_target, verified_migration_target, activate_verified_migration_target, read_instance_state, validate_instance_code, validate_mcc_instance_uid
 from mcd_agent.models import DBConfig, MauticInstall
 from mcd_agent.secret_store import SecretStore
 from mcd_agent.state_db import connect_state_db, passive_checkpoint, with_lock_retry
@@ -391,7 +391,7 @@ class InstanceInventory:
         return [
             inst
             for inst in self.list_all_instances()
-            if self._local_state_profile(inst.root) not in {"artifact", "unknown"}
+            if self._local_state_profile(inst.root) not in {"artifact", "unknown"} and not pending_migration_target(inst.root)
         ]
 
     def list_artifact_instances(self) -> list[MauticInstall]:
@@ -432,7 +432,7 @@ class InstanceInventory:
         console = Path(str(getattr(inst, "console_path", "") or ""))
         return root.is_dir() and console.is_file()
 
-    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False) -> int:
+    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False, activate_verified_migrations: bool = False) -> int:
         retired = self.list_retired_instances()
         preserved_manual = [
             inst
@@ -440,6 +440,7 @@ class InstanceInventory:
             if preserve_manual
             and str(getattr(inst, "source", "") or "").strip().lower() == "manual"
             and self._local_state_profile(inst.root) not in {"artifact", "unknown"}
+            and not pending_migration_target(inst.root)
             and self._manual_install_is_present(inst)
         ]
         installs = discover_mautic(
@@ -447,7 +448,11 @@ class InstanceInventory:
             config.exclude_path_contains,
             config.supported_mautic_majors,
             config.custom_instances,
+            **({"include_verified_migrations": True} if activate_verified_migrations else {}),
         )
+        installs = [inst for inst in installs if discoverable_migration_target(inst.root, include_verified=activate_verified_migrations)]
+        activation_markers = {inst.root: verified_migration_target(inst.root) for inst in installs if pending_migration_target(inst.root)}
+
         def persist() -> None:
             with self.conn:
                 self.conn.execute(
@@ -466,6 +471,8 @@ class InstanceInventory:
         with self._db_lock:
             with_lock_retry(persist, rollback=self.conn.rollback)
             passive_checkpoint(self.conn)
+        for root, marker in activation_markers.items():
+            activate_verified_migration_target(root, marker)
         return len(installs)
 
     def add_or_update_manual(
