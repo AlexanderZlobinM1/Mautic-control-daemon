@@ -2,6 +2,11 @@
 
 Target architecture: 1.7.0. This is a hard prohibition, not a recommendation.
 
+Version boundary: external scenarios apply only to MCD 1.7 and later.
+MCD 1.6 retains its native in-code implementation; never introduce a scenario
+dependency or port the 1.7 external execution architecture into the 1.6 line.
+Shared fixes preserve equivalent behavior and receipts across both lines.
+
 MCD retains its own agent logic and launches direct Mautic commands/management
 itself. Preserve scheduler, task queue, process supervision, progress, receipts
 and working CLI/MCC/standalone/commercial behavior. Do not remove these under a
