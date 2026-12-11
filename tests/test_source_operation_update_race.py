@@ -91,7 +91,6 @@ def test_mcd_instance_migration_entrypoints_use_explicit_source_barrier():
         "finalize_migration_source",
         "finalize_target_relay",
         "issue_target_certificate",
-        "run_target_pull_migration",
     ):
         function = getattr(instance_migrate, name)
         assert hasattr(function, "__wrapped__"), name

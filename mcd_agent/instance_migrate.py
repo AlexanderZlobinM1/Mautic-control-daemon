@@ -42,6 +42,8 @@ from mcd_agent.models import DBConfig
 from mcd_agent.models import MauticInstall
 from mcd_agent.maintenance_mode import (
     collect_maintenance_state,
+    instance_maintenance,
+    focused_running_observation,
     restore_cron_service_if_needed,
     stop_cron_service,
     stop_running_tasks_for_maintenance,
@@ -185,8 +187,8 @@ def _canonical_migration_target(domains: list[str], instance_code: str | None = 
         return None
     if instance_code:
         code = validate_instance_code(instance_code)
-        return MIGRATION_ROOT / f"{domains[0]}_{code}" / "public_html"
-    return MIGRATION_ROOT / domains[0] / "public_html"
+        return (MIGRATION_ROOT / f"{domains[0]}_{code}" / "public_html").resolve(strict=False)
+    return (MIGRATION_ROOT / domains[0] / "public_html").resolve(strict=False)
 
 
 def _migration_target_marker(target: Path) -> Path:
@@ -376,6 +378,12 @@ def _prepare_migration_target(
     if target.exists():
         if target.is_symlink() or not target.is_dir():
             raise RuntimeError(f"target root is occupied by a non-directory: {target}")
+        if not claim:
+            if any(target.iterdir()):
+                raise RuntimeError(f"target root already exists and is not empty: {target}")
+            if managed and canonical is not None and target != canonical:
+                raise RuntimeError(f"new migration target must use canonical path {canonical}, got {target}")
+            return None
         if _migration_target_owned(target):
             archived = _archive_migration_target(target)
         elif any(target.iterdir()):
@@ -777,6 +785,17 @@ def _source_maintenance_vhost_is_static(state: dict[str, Any]) -> bool:
 
 
 def _restore_source_runtime(config: AgentConfig, state: dict[str, Any]) -> dict[str, Any]:
+    if state.get("maintenance_scope") == "instance":
+        # The orchestrator owns the focused on/off transition. Restoring the
+        # web ledger must never reopen admission early or touch host cron.
+        return {
+            "ok": True,
+            "pause_restored": True,
+            "pause_error": "",
+            "cron_restore": {"ok": True, "requested": False, "message": "unchanged"},
+            "scope": "instance",
+            "focused_admission_preserved": True,
+        }
     pause_path = Path(str(getattr(config, "scheduler_pause_flag_path", "/opt/mcd/var/scheduler.pause") or "/opt/mcd/var/scheduler.pause"))
     pause_restored = True
     pause_error = ""
@@ -826,6 +845,22 @@ def _restore_source_vhost(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _focused_source_drain(config: AgentConfig, inst: MauticInstall) -> dict[str, Any]:
+    """Observe the selected instance; never stop a process or mutate queues."""
+    scoped = instance_maintenance(config, inst, action="status")
+    observation = focused_running_observation(config, inst.root)
+    host_paused = Path(config.scheduler_pause_flag_path).exists()
+    return {
+        "ok": bool(scoped["active"] and not host_paused and observation["running_observation_complete"] and observation["drained"]),
+        **observation,
+        "scope": "instance",
+        "host_maintenance_active": host_paused,
+        "cron_stopped": False,
+        "processes_killed": 0,
+        "kill_orphans": False,
+    }
+
+
 def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
     preservation = _source_original_preserved(state)
     static_503 = _source_maintenance_vhost_is_static(state)
@@ -833,6 +868,7 @@ def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
         "schema": "mcd-instance-migration-source-quiescence-receipt-v1",
         "ok": bool(
             state.get("state") == "quiescent"
+            and state.get("maintenance_scope") == "instance"
             and _source_maintenance_link_active(state)
             and preservation.get("original_config_unchanged")
             and preservation.get("original_symlink_target")
@@ -840,6 +876,11 @@ def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
             and static_503
         ),
         "phase": str(state.get("state") or "unknown"),
+        "scope": "instance",
+        "host_maintenance_active": False,
+        "cron_stopped": False,
+        "processes_killed": 0,
+        "kill_orphans": False,
         "source_quiescent": bool(state.get("source_quiescent", False)),
         "source_authoritative": True,
         "source_root": str(state.get("source_root") or ""),
@@ -871,6 +912,12 @@ def _quiesce_migration_source_impl(
         instance_uid=instance_uid,
         instance_code=instance_code,
     )
+    _inst = replace(_inst, instance_uid=identity["instance_uid"], instance_code=identity["instance_code"])
+    scoped = instance_maintenance(config, _inst, action="status", expected_root=str(root), expected_domain=domains[0])
+    if not scoped["active"]:
+        raise RuntimeError("source focused instance maintenance is not active")
+    if Path(config.scheduler_pause_flag_path).exists():
+        raise RuntimeError("source host maintenance is active; clean migration requires instance scope")
     state_path = _source_migration_state_path(instance_uid)
     if state_path.is_file():
         try:
@@ -903,8 +950,6 @@ def _quiesce_migration_source_impl(
         domains=domains,
         page_root=maintenance_dir,
     )
-    maintenance_state = collect_maintenance_state(config)
-    pause_path = Path(str(getattr(config, "scheduler_pause_flag_path", "/opt/mcd/var/scheduler.pause") or "/opt/mcd/var/scheduler.pause"))
     state: dict[str, Any] = {
         "schema": MIGRATION_SOURCE_STATE_SCHEMA,
         "state": "preparing",
@@ -921,8 +966,9 @@ def _quiesce_migration_source_impl(
         "original_config_sha256": _sha256_file(original_config),
         "maintenance_config": str(maintenance_config),
         "maintenance_page": str(page_path),
-        "pause_preexisting": bool(pause_path.exists()),
-        "cron_marker_preexisting": bool(maintenance_state.get("cron_marker_present", False)),
+        "maintenance_scope": "instance",
+        "pause_preexisting": False,
+        "cron_marker_preexisting": False,
         "source_quiescent": False,
     }
     _write_source_migration_state(state_path, state)
@@ -936,27 +982,10 @@ def _quiesce_migration_source_impl(
         switched = True
         _nginx_reload_checked()
 
-        pause_path.parent.mkdir(parents=True, exist_ok=True)
-        if not pause_path.exists():
-            _atomic_write_text(pause_path, "paused\n", mode=0o600)
-        runtime_changed = True
-        if bool(state["cron_marker_preexisting"]):
-            cron_stop: dict[str, Any] = {
-                "ok": True,
-                "requested": False,
-                "message": "pre-existing cron maintenance state preserved",
-            }
-        else:
-            cron_stop = stop_cron_service(config)
-        if not bool(cron_stop.get("ok", False)):
-            raise RuntimeError("source cron stop failed: " + str(cron_stop.get("message") or "unknown error"))
-        task_drain = stop_running_tasks_for_maintenance(
-            config,
-            grace_sec=30,
-            kill_orphans=True,
-            stable_snapshots=3,
-            drain_timeout_sec=120,
-        )
+        # The common focused fence was established and drained by MCC before
+        # this stage. Recheck after switching HTTP without killing running work.
+        cron_stop = {"ok": True, "requested": False, "message": "unchanged"}
+        task_drain = _focused_source_drain(config, _inst)
         if not bool(task_drain.get("ok", False)):
             raise RuntimeError("source Mautic background tasks did not become quiescent")
         web_drain = _drain_reloaded_nginx_workers(timeout_sec=120, stable_snapshots=3)
@@ -1660,9 +1689,9 @@ def preflight_target_relay(
     instance_uid: str | None = None,
     instance_code: str | None = None,
 ) -> dict[str, Any]:
-    target = Path(target_root).resolve()
-    if not str(target).startswith("/"):
+    if not Path(target_root).is_absolute():
         raise RuntimeError("target root must be absolute")
+    target = Path(target_root).resolve()
     domains = _json_domains(domains_json)
     if bool(instance_uid) != bool(instance_code):
         raise RuntimeError("instance_uid and instance_code must be supplied together by MCC")
@@ -1702,12 +1731,12 @@ def preflight_target_relay(
         except Exception as exc:
             problems.append(f"runtime adapter preflight failed: {exc}")
 
-    # A missing/untrusted adapter or image must never trigger destructive
-    # cleanup.  Validate the complete runtime route first, then process the
-    # operator's explicit wipe flags.
+    # Preflight is read-only, including when legacy callers supply wipe flags.
+    # Occupied roots/databases require a separate exact cleanup operation.
     if problems:
         return {
             "schema": "mcd-instance-migration-target-preflight-v1",
+            "mutation_started": False,
             "ok": False,
             "target_root": str(target),
             "target_db_name": str(target_db_name or ""),
@@ -1722,49 +1751,29 @@ def preflight_target_relay(
             "problems": problems,
         }
     try:
+        if Path(target_root).is_symlink():
+            raise RuntimeError("target root is a symlink")
         if _path_is_below(target, MIGRATION_ROOT):
-            if wipe_target_root:
-                if not instance_uid or not instance_code:
-                    raise RuntimeError("exact managed target cleanup requires instance_uid and instance_code")
-                removed = _remove_exact_migration_target(
-                    target,
-                    domains=domains,
-                    instance_uid=instance_uid,
-                    instance_code=instance_code,
-                )
-                if removed:
-                    cleanup.append(f"target root removed: {target}")
-            else:
-                archived = _prepare_migration_target(
-                    target,
-                    domains=domains,
-                    claim=False,
-                    instance_uid=instance_uid,
-                    instance_code=instance_code,
-                )
-                if archived is not None:
-                    cleanup.append(f"target root archived: {target} -> {archived}")
-        elif target.exists() and any(target.iterdir()):
-            if wipe_target_root:
-                _assert_safe_target_wipe_path(target)
-                shutil.rmtree(target)
-                cleanup.append(f"target root removed: {target}")
-            else:
-                problems.append(f"target root already exists and is not empty: {target}")
+            _prepare_migration_target(
+                target,
+                domains=domains,
+                claim=False,
+                instance_uid=instance_uid,
+                instance_code=instance_code,
+            )
+        elif target.exists() and (not target.is_dir() or any(target.iterdir())):
+            problems.append(f"target root already exists and is not empty: {target}")
     except Exception as exc:
-        problems.append(f"target root cleanup failed: {exc}")
+        problems.append(f"target root preflight failed: {exc}")
     if _DB_IDENT_RE.match(str(target_db_name or "")):
         try:
             if _target_db_exists(str(target_db_name)):
-                if wipe_target_db:
-                    _mysql_exec(f"DROP DATABASE IF EXISTS {_quote_ident(str(target_db_name))}")
-                    cleanup.append(f"target database dropped: {target_db_name}")
-                else:
-                    problems.append(f"target database already exists: {target_db_name}")
+                problems.append(f"target database already exists: {target_db_name}")
         except Exception as exc:
             problems.append(f"target database preflight failed: {exc}")
     return {
         "schema": "mcd-instance-migration-target-preflight-v1",
+        "mutation_started": False,
         "ok": not problems,
         "target_root": str(target),
         "target_db_name": str(target_db_name or ""),
@@ -2862,7 +2871,6 @@ def _target_healthcheck(root: Path) -> list[str]:
     return lines[-8:]
 
 
-@stable_source_operation
 def run_target_pull_migration(
     config: AgentConfig,
     *,
@@ -2880,247 +2888,8 @@ def run_target_pull_migration(
     instance_uid: str | None = None,
     instance_code: str | None = None,
 ) -> dict[str, Any]:
-    if os.geteuid() != 0:
-        raise RuntimeError("target migration runner must run as root")
-    if not shutil.which("rsync"):
-        raise RuntimeError("rsync is required on target host")
-    if not Path(source_ssh_key_file).exists():
-        raise RuntimeError("source SSH key file is missing on target")
-    source_root_clean = str(source_root or "").strip()
-    if not source_root_clean.startswith("/"):
-        raise RuntimeError("source root must be absolute")
-    target = Path(target_root).resolve()
-    if not str(target).startswith("/"):
-        raise RuntimeError("target root must be absolute")
-    domains = _json_domains(domains_json)
-    if not instance_uid or not instance_code:
-        raise RuntimeError("instance_uid and instance_code are required from MCC")
-    validate_mcc_instance_uid(instance_uid)
-    validate_instance_code(instance_code)
-    if instance_code:
-        identity_names = instance_path_names(domains[0], instance_code) if domains else {}
-        target_db_name = str(target_db_name or identity_names.get("db_name") or "") or None
-        target_db_user = str(target_db_user or identity_names.get("db_user") or "") or None
-    target_archive = _prepare_migration_target(
-        target,
-        domains=domains,
-        claim=True,
-        source_root=source_root_clean,
-        instance_uid=instance_uid,
-        instance_code=instance_code,
-    ) if _path_is_below(target, MIGRATION_ROOT) else None
-    if not _path_is_below(target, MIGRATION_ROOT) and target.exists() and any(target.iterdir()):
-        raise RuntimeError(f"target root already exists and is not empty: {target}")
-
-    started = _utc_now()
-    result: dict[str, Any] = {
-        "schema": "mcd-instance-migration-result-v1",
-        "ok": False,
-        "catchup_ok": False,
-        "started_at_utc": started,
-        "target_root": str(target),
-        "target_archive_root": str(target_archive) if target_archive is not None else "",
-        "domains": domains,
-        "target_db_name": str(target_db_name or ""),
-        "target_db_user": str(target_db_user or ""),
-        "instance_uid": str(instance_uid or ""),
-        "instance_code": str(instance_code or ""),
-        "identity": identity_readback(
-            target,
-            instance_uid=instance_uid,
-            instance_code=instance_code,
-            primary_domain=domains[0] if domains else None,
-        ),
-        "steps": [],
-    }
-
-    exclusions = [
-        "/var/cache/***",
-        "/var/logs/***",
-        "/var/tmp/***",
-        "/app/cache/***",
-        "/app/logs/***",
-        MIGRATION_TARGET_MARKER,
-    ]
-    source_quiescent = False
-    source_quiescence_receipt: dict[str, Any] = {}
-    tunnel: subprocess.Popen[Any] | None = None
-    try:
-        print("progress: 5 preflight target")
-        _run_checked([*_mysql_admin_base(), "-N", "-B", "-e", "SELECT 1"], timeout_sec=30)
-
-        print("progress: 10 initial file sync")
-        _rsync_from_source(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_path=source_root_clean,
-            target_path=target,
-            delete=True,
-            excludes=exclusions,
-        )
-        copied_source_db = _db_from_local_php(target)
-        target_db = _target_db_from_values(
-            source_db=copied_source_db,
-            name=target_db_name,
-            user=target_db_user,
-            password=target_db_password,
-        )
-        if _target_db_exists(target_db.name):
-            raise RuntimeError(f"target database already exists: {target_db.name}")
-        result["target_db_name"] = target_db.name
-        result["target_db_user"] = target_db.user
-
-        print("progress: 60 source static maintenance and quiescence")
-        source_quiescence_raw = _remote_mcd(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            args=[
-                "instance-migrate",
-                "source-quiesce",
-                "--root",
-                source_root_clean,
-                "--domains-json",
-                json.dumps(domains, ensure_ascii=True, separators=(",", ":")),
-                "--instance-uid",
-                str(instance_uid),
-                "--instance-code",
-                str(instance_code),
-                "--json",
-            ],
-            timeout_sec=360,
-        )
-        try:
-            source_quiescence_receipt = json.loads(source_quiescence_raw)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise RuntimeError("source quiescence receipt is not valid JSON") from exc
-        if not bool(source_quiescence_receipt.get("ok", False)) or not bool(
-            source_quiescence_receipt.get("source_quiescent", False)
-        ):
-            raise RuntimeError("source quiescence receipt does not prove a quiescent source")
-        source_quiescent = True
-
-        print("progress: 68 final file sync")
-        _rsync_from_source(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_path=source_root_clean,
-            target_path=target,
-            delete=True,
-            excludes=exclusions,
-        )
-        if instance_uid and instance_code:
-            write_instance_identity(
-                target,
-                instance_uid=instance_uid,
-                instance_code=instance_code,
-                primary_domain=domains[0] if domains else None,
-            )
-        source_db_port = int(copied_source_db.port or 3306)
-
-        print("progress: 72 source DB tunnel")
-        tunnel, local_port = _open_source_db_tunnel(
-            source_ssh_user=source_ssh_user,
-            source_address=source_address,
-            source_ssh_port=source_ssh_port,
-            source_ssh_key_file=source_ssh_key_file,
-            source_db_port=source_db_port,
-        )
-        source_db = DBConfig(
-            host="127.0.0.1",
-            port=local_port,
-            name=copied_source_db.name,
-            user=copied_source_db.user,
-            password=copied_source_db.password,
-            table_prefix=copied_source_db.table_prefix,
-        )
-
-        print("progress: 76 database import")
-        result["steps"].append(_dump_source_into_target(config, local_source_db=source_db, target_db=target_db, label="single"))
-        _patch_local_php_db(target, target_db)
-        patched_paths = _patch_local_php_instance_paths(target)
-        if patched_paths:
-            result["steps"].append({"label": "local_paths", "keys": patched_paths})
-
-        print("progress: 88 target web config")
-        site = _write_nginx_vhost(root=target, domains=domains, php_version=php_version or "")
-        _run_checked(["chown", "-R", "www-data:www-data", str(target)], timeout_sec=1800)
-
-        print("progress: 94 target healthcheck")
-        health = _target_healthcheck(target)
-        inv = InstanceInventory(config.state_db_path)
-        instances = inv.rescan(config)
-
-        _mark_migration_target_prepared(target)
-
-        result.update(
-            {
-                "ok": True,
-                "catchup_ok": True,
-                "phase": "target_prepared",
-                "migration_complete": False,
-                "dns_cutover_ready": True,
-                "tls_pending": True,
-                "source_certificate_used": False,
-                "source_instance_state_changed": False,
-                "next_operation": "target-issue-certificate",
-                "completed_at_utc": _utc_now(),
-                "source_maintenance_active": True,
-                "source_maintenance_restored": False,
-                "source_quiescent": True,
-                "source_quiescence_receipt": source_quiescence_receipt,
-                "nginx_vhost": site,
-                "healthcheck_tail": health,
-                "instances": instances,
-                "identity": identity_readback(
-                    target,
-                    instance_uid=instance_uid,
-                    instance_code=instance_code,
-                    primary_domain=domains[0] if domains else None,
-                ),
-            }
-        )
-        print("progress: 100 target prepared; DNS cutover and target certificate pending")
-        return result
-    except Exception as exc:
-        _mark_migration_target_failed(target, str(exc))
-        if source_quiescent:
-            try:
-                restore_raw = _remote_mcd(
-                    source_ssh_user=source_ssh_user,
-                    source_address=source_address,
-                    source_ssh_port=source_ssh_port,
-                    source_ssh_key_file=source_ssh_key_file,
-                    args=[
-                        "instance-migrate",
-                        "source-restore",
-                        "--root",
-                        source_root_clean,
-                        "--domains-json",
-                        json.dumps(domains, ensure_ascii=True, separators=(",", ":")),
-                        "--instance-uid",
-                        str(instance_uid),
-                        "--instance-code",
-                        str(instance_code),
-                        "--json",
-                    ],
-                    timeout_sec=180,
-                )
-                restore_receipt = json.loads(restore_raw)
-                if not bool(restore_receipt.get("ok", False)):
-                    raise RuntimeError("source restore receipt is not successful")
-                result["source_maintenance_restored"] = True
-                result["source_restore_receipt"] = restore_receipt
-            except Exception as restore_exc:
-                result["source_maintenance_restore_error"] = str(restore_exc)
-        raise
-    finally:
-        _close_proc(tunnel)
+    """Reject the retired target-pull route before any local or remote action."""
+    raise RuntimeError("migration_legacy_route_disabled: use the MCC instance-scoped-clean route")
 
 
 def _du_bytes(path: Path) -> int:

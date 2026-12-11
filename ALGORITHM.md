@@ -3303,3 +3303,28 @@ paused, changed, affected classes и policy сохранения running/durable
 передаёт `instances[].instance_maintenance` из того же handler без отдельного
 process/DB scan для UI. Existing artifact/live и active/inactive markers
 этим handler не переопределяются.
+
+### Clean migration: проверенные границы кандидата
+
+`instance-migrate target-pull` сохранён только как совместимый синтаксис: CLI
+возвращает rc=2, `error_code=migration_legacy_route_disabled`,
+`mutation_started=false` до bootstrap выбранной операции. Библиотечная функция
+также немедленно отклоняет старый маршрут; двойной transfer, host-wide pause и
+legacy dump/import из него недостижимы.
+
+`target-preflight` строго read-only. Старые wipe flags принимаются как
+совместимые входы, но не удаляют/архивируют root и не удаляют БД. Занятые root/DB
+дают `ok=false`, `cleanup=[]`, `mutation_started=false`. Очистка конкретного
+неудачного артефакта остаётся отдельной операцией с точной ownership-привязкой.
+
+UID/code и уже существующие active/artifact/unknown state markers сохраняются
+при discovery, inventory/rescan и обычном state push. Artifact не становится
+новой активной задачей и передаётся в существующей отдельной `artifacts` проекции.
+
+В stable source-quiesce focused fence проверяется отдельно от HTTP/static-503
+ledger; стадия не останавливает cron, не создаёт host pause и не убивает задачи.
+Её restore/finalize сохраняет focused fence до явного orchestration off.
+
+Это не подтверждение готовности всего migration path. Внешняя 1.7 composition,
+отложенная target activation, полный paired regression, disposable direction
+matrix и immutable publication/readback остаются обязательными gates.
