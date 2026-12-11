@@ -3325,9 +3325,11 @@ UID/code и уже существующие active/artifact/unknown state marker
 ledger; стадия не останавливает cron, не создаёт host pause и не убивает задачи.
 Её restore/finalize сохраняет focused fence до явного orchestration off.
 
-Это не подтверждение готовности всего migration path. Внешняя общая composition,
-объединённая регрессия с её exact closure, disposable direction
-matrix и immutable publication/readback остаются обязательными gates.
+Это не подтверждение готовности всего migration path. MCD 1.6 сохраняет
+нативную реализацию в коде; сценарии применимы только к MCD 1.7 и выше.
+Последовательность и receipts одинаковы, execution boundary разный. Внешняя
+composition и её exact closure нужны только для 1.7+. Disposable direction
+matrix и immutable publication/readback остаются обязательными общими gates.
 
 
 Target activation использует существующий `.mcd-instance-migration-target.json`:
