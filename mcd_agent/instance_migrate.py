@@ -919,6 +919,9 @@ def receive_target_files(
     domains_json: str = "[]",
     instance_uid: str | None = None,
     instance_code: str | None = None,
+    operation_id: str = "",
+    target_db_name: str = "",
+    target_db_user: str = "",
 ) -> dict[str, Any]:
     if not Path(target_root).is_absolute():
         raise RuntimeError("target root must be absolute")
@@ -929,6 +932,20 @@ def receive_target_files(
     if instance_uid:
         validate_mcc_instance_uid(instance_uid)
         validate_instance_code(instance_code)
+
+    operation_binding = None
+    if operation_id:
+        from mcd_agent.migration_target_operation import target_operation_binding
+        operation_binding = target_operation_binding(
+            operation_id=operation_id, target=target, domains=domains,
+            instance_uid=instance_uid, instance_code=instance_code,
+            target_db_name=target_db_name, target_db_user=target_db_user,
+        )
+        canonical = _canonical_migration_target(domains, instance_code)
+        if str(target) != str(Path(target_root)) or (canonical is not None and canonical != target) or Path(target_root).is_symlink() or not _path_is_below(target, MIGRATION_ROOT) or target == MIGRATION_ROOT:
+            raise ValueError("target_cleanup_binding_invalid")
+        if target.exists() and any(target.iterdir()):
+            raise ValueError("target_cleanup_ownership_mismatch")
 
     archived: Path | None = None
     if _path_is_below(target, MIGRATION_ROOT):
@@ -941,6 +958,10 @@ def receive_target_files(
         target.mkdir(parents=True, exist_ok=True)
         if instance_uid:
             _write_migration_target_marker(target, domains=domains, instance_uid=instance_uid, instance_code=instance_code)
+    operation_marker = None
+    if operation_binding is not None:
+        from mcd_agent.migration_target_operation import bind_received_target
+        operation_marker = bind_received_target(_migration_target_marker(target), operation_binding)
     proc = subprocess.Popen(["tar", "-xzf", "-", "-C", str(target)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
     try:
@@ -957,7 +978,13 @@ def receive_target_files(
             proc.stdin = None
         proc.kill()
         out_b, err_b = proc.communicate()
+        if operation_marker is not None:
+            from mcd_agent.migration_target_operation import atomic_marker_write
+            atomic_marker_write(_migration_target_marker(target), operation_marker)
         raise
+    if operation_marker is not None:
+        from mcd_agent.migration_target_operation import atomic_marker_write
+        atomic_marker_write(_migration_target_marker(target), operation_marker)
     if proc.returncode != 0:
         out = ((out_b or b"") + (err_b or b"")).decode("utf-8", errors="replace").strip()
         raise RuntimeError("target file extraction failed: " + out)
@@ -965,6 +992,7 @@ def receive_target_files(
         write_instance_identity(target, instance_uid=instance_uid, instance_code=instance_code,
                                 primary_domain=domains[0] if domains else None)
     return {
+        **({"operation_id": operation_id, "target_db_name": target_db_name, "target_db_user": target_db_user} if operation_id else {}),
         "schema": "mcd-instance-migration-target-files-v1",
         "ok": True,
         "target_root": str(target),

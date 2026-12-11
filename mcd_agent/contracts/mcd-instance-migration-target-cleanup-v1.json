@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mcd-instance-migration-target-cleanup-v1.json",
+  "title": "Cleanup receipt for one proven unfinished migration attempt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "instance_uid",
+    "instance_code",
+    "target_root",
+    "target_db_name",
+    "target_db_user",
+    "error_code",
+    "reason",
+    "schema",
+    "ok",
+    "phase",
+    "domains",
+    "scope",
+    "neighbors_affected",
+    "mutation_started",
+    "partial_cleanup",
+    "idempotent_replay",
+    "before",
+    "after",
+    "cleanup"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string"
+    },
+    "instance_uid": {
+      "type": "string"
+    },
+    "instance_code": {
+      "type": "string"
+    },
+    "target_root": {
+      "type": "string"
+    },
+    "target_db_name": {
+      "type": "string"
+    },
+    "target_db_user": {
+      "type": "string"
+    },
+    "error_code": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "mcd-instance-migration-target-cleanup-v1"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "phase": {
+      "enum": [
+        "target_cleaned",
+        "target_cleanup_failed"
+      ]
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope": {
+      "const": "instance"
+    },
+    "neighbors_affected": {
+      "const": false
+    },
+    "mutation_started": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "partial_cleanup": {
+      "type": "boolean"
+    },
+    "idempotent_replay": {
+      "type": "boolean"
+    },
+    "before": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root_exists",
+        "database_exists",
+        "database_user_hosts"
+      ],
+      "properties": {
+        "root_exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "database_exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "database_user_hosts": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "after": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root_exists",
+        "database_exists",
+        "database_user_hosts"
+      ],
+      "properties": {
+        "root_exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "database_exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "database_user_hosts": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "database",
+        "user"
+      ],
+      "properties": {
+        "root": {
+          "enum": [
+            "removed",
+            "already_absent",
+            "not_attempted"
+          ]
+        },
+        "database": {
+          "enum": [
+            "removed",
+            "already_absent",
+            "not_attempted"
+          ]
+        },
+        "user": {
+          "enum": [
+            "removed",
+            "already_absent",
+            "preserved_preexisting",
+            "preserved_shared",
+            "not_attempted"
+          ]
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "phase": {
+            "const": "target_cleaned"
+          },
+          "partial_cleanup": {
+            "const": false
+          },
+          "error_code": {
+            "const": ""
+          },
+          "reason": {
+            "const": ""
+          },
+          "after": {
+            "properties": {
+              "root_exists": {
+                "const": false
+              },
+              "database_exists": {
+                "const": false
+              }
+            }
+          },
+          "domains": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "x-version-boundary": {
+    "1.6": "native code",
+    "1.7": "external OS scenario; core carries identity metadata only"
+  },
+  "x-existing-marker": {
+    "schema": "mcd-instance-migration-target-v1",
+    "required_binding_fields": [
+      "operation_id",
+      "instance_uid",
+      "instance_code",
+      "target_root",
+      "domains",
+      "target_db_name",
+      "target_db_user",
+      "target_root_created"
+    ],
+    "creation_evidence": "Actual importer records database_created, database_user_created_hosts and database_user_preexisting_hosts in the same marker; these facts are never accepted as CLI arguments."
+  }
+}

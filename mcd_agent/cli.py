@@ -2601,7 +2601,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
 
     inv = sub.add_parser("instances", help="Manage Mautic instance inventory")
     inv.add_argument("--config", default=default_cfg)
-    inv.add_argument("op", choices=["list", "rescan", "add", "remove"], nargs="?", default="list")
+    inv.add_argument("op", choices=["list", "rescan", "add", "remove", "bind-identity"], nargs="?", default="list")
     inv.add_argument("--name")
     inv.add_argument("--root")
     inv.add_argument("--console-path")
@@ -2619,6 +2619,10 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     inv.add_argument("--runtime-user")
     inv.add_argument("--operation-id")
     inv.add_argument("--json", action="store_true")
+
+    inv.add_argument("--instance-code", default="")
+    inv.add_argument("--expected-legacy-uid", default="")
+    inv.add_argument("--expected-domain", default="")
 
     reload_cfg = sub.add_parser("reload-config", help="Rescan instances from config/discovery")
     reload_cfg.add_argument("--config", default=default_cfg)
@@ -2848,6 +2852,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     inst_migrate.add_argument("--migration-receipt-digest")
     inst_migrate.add_argument("--wipe-target", action="store_true")
     inst_migrate.add_argument("--wipe-target-db", action="store_true")
+    inst_migrate.add_argument("--operation-id", default="", help="Bind a new migration target to the existing MCC job")
     inst_migrate.add_argument("--json", action="store_true")
 
     inst_runtime = sub.add_parser("instance-runtime", help="Normalize instance PHP runtime")
@@ -4170,6 +4175,18 @@ def main() -> int:
         note = maybe_notify_update(cfg)
         if note:
             print(f"NOTICE: {note}", file=sys.stderr if args.json else sys.stdout)
+        if args.op == "bind-identity":
+            from mcd_agent.instance_identity import adopt_mcc_instance_identity
+            payload = adopt_mcc_instance_identity(
+                cfg, root=str(args.root or ""), domain=str(args.expected_domain or ""),
+                expected_legacy_uid=str(args.expected_legacy_uid or ""),
+                instance_uid=str(args.instance_uid or ""), instance_code=str(args.instance_code or ""),
+                operation_id=str(args.operation_id or ""),
+            )
+            print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
+            if payload["status"] == "ok":
+                _push_state_after_change(cfg, "instance-identity-adoption")
+            return 0 if payload["status"] == "ok" else 2
         inv = InstanceInventory(cfg.state_db_path)
         # A receipt-bearing registration must own the first row it creates.
         # Seeding here would autodiscover the just-installed root before add,
@@ -5308,6 +5325,7 @@ def main() -> int:
                     target_root=str(args.target_root or "").strip(),
                     input_stream=sys.stdin.buffer,
                     wipe_target=bool(args.wipe_target),
+                    **({"operation_id": args.operation_id, "target_db_name": str(args.target_db_name or ""), "target_db_user": str(args.target_db_user or "")} if args.operation_id else {}),
                     domains_json=str(args.domains_json or "[]"),
                     instance_uid=str(args.instance_uid or "").strip() or None,
                     instance_code=str(args.instance_code or "").strip() or None,

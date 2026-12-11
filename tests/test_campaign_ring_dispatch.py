@@ -116,6 +116,10 @@ from mcd_agent.ring_utils import advance_ring_after_launch
 
 
 class CampaignRingDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._maintenance_runtime = tempfile.TemporaryDirectory(prefix="mcd-campaign-ring-")
+        self.addCleanup(self._maintenance_runtime.cleanup)
+
     def test_persisted_cycle_roots_stay_in_shared_fairness_set(self) -> None:
         persisted_root = "/var/www/persisted/public_html"
         ring_root = "/var/www/ring/public_html"
@@ -3141,6 +3145,7 @@ class CampaignRingDispatchTests(unittest.TestCase):
         }
         cfg = SimpleNamespace(
             enable_import_polling=True,
+                    scheduler_pause_flag_path=str(Path(self._maintenance_runtime.name) / "scheduler.pause"),
             php_bin="php",
             mautic_run_as_user="www-data",
             cmd_import_template="bin/console mautic:import --limit={import_limit}",
@@ -3567,6 +3572,7 @@ class CampaignRingDispatchTests(unittest.TestCase):
             launched = daemon_mod._submit_import_if_segment_slot(
                 config=SimpleNamespace(
                     enable_import_polling=True,
+                    scheduler_pause_flag_path=str(Path(self._maintenance_runtime.name) / "scheduler.pause"),
                     php_bin="php",
                     mautic_run_as_user="www-data",
                     cmd_import_template="bin/console mautic:import --limit={import_limit}",
