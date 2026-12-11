@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mcd-instance-maintenance-v1.json",
+  "title": "Instance-scoped MCD maintenance receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "mcd-instance-maintenance-v1"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "scope": {
+      "const": "instance"
+    },
+    "agent_version": {
+      "type": "string"
+    },
+    "instance_uid": {
+      "type": "string"
+    },
+    "root": {
+      "type": "string"
+    },
+    "domain": {
+      "type": "string"
+    },
+    "action": {
+      "enum": [
+        "on",
+        "off",
+        "status"
+      ]
+    },
+    "active": {
+      "type": "boolean"
+    },
+    "paused": {
+      "type": "boolean"
+    },
+    "changed": {
+      "type": "boolean"
+    },
+    "admission": {
+      "enum": [
+        "blocked",
+        "open"
+      ]
+    },
+    "no_new_tasks": {
+      "type": "boolean"
+    },
+    "affected_task_classes": {
+      "const": [
+        "segment",
+        "campaign_update",
+        "campaign_rebuild",
+        "campaign_trigger",
+        "import",
+        "plugin_operation",
+        "ordinary",
+        "service_cleanup"
+      ]
+    },
+    "already_running_action": {
+      "const": "preserve"
+    },
+    "cron_stopped": {
+      "const": false
+    },
+    "neighbors_affected": {
+      "const": false
+    },
+    "durable_task_state": {
+      "const": "preserved"
+    },
+    "changed_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "running_tasks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tracked",
+        "external",
+        "sql"
+      ],
+      "properties": {
+        "tracked": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "external": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "sql": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "running_observation_complete": {
+      "type": "boolean"
+    },
+    "drained": {
+      "type": "boolean"
+    },
+    "observation_error": {
+      "type": "string"
+    },
+    "mutation_started": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "status",
+    "scope",
+    "instance_uid",
+    "reason"
+  ],
+  "x-minimum-agent-versions": {
+    "1.6": "1.6.198",
+    "1.7": "1.7.101"
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "schema",
+          "status",
+          "scope",
+          "agent_version",
+          "instance_uid",
+          "root",
+          "domain",
+          "action",
+          "active",
+          "paused",
+          "changed",
+          "admission",
+          "no_new_tasks",
+          "affected_task_classes",
+          "already_running_action",
+          "cron_stopped",
+          "neighbors_affected",
+          "durable_task_state",
+          "changed_at",
+          "reason",
+          "running_tasks",
+          "running_observation_complete",
+          "drained",
+          "observation_error"
+        ],
+        "properties": {
+          "reason": {
+            "const": ""
+          },
+          "instance_uid": {
+            "minLength": 1
+          },
+          "root": {
+            "minLength": 1
+          },
+          "domain": {
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "paused": {
+            "const": true
+          },
+          "admission": {
+            "const": "blocked"
+          },
+          "no_new_tasks": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "paused": {
+            "const": false
+          },
+          "admission": {
+            "const": "open"
+          },
+          "no_new_tasks": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "drained"
+        ],
+        "properties": {
+          "drained": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "running_observation_complete": {
+            "const": true
+          },
+          "running_tasks": {
+            "properties": {
+              "tracked": {
+                "const": 0
+              },
+              "external": {
+                "const": 0
+              },
+              "sql": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

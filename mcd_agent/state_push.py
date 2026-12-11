@@ -69,7 +69,7 @@ from mcd_agent.runtime_matrix import build_runtime_profile
 from mcd_agent.inventory import InstanceInventory, MauticInstall, ensure_seeded
 from mcd_agent.instance_uid import canonical_instance_uid
 from mcd_agent.logical_issues import read_logical_issues_snapshot
-from mcd_agent.maintenance_mode import collect_maintenance_state
+from mcd_agent.maintenance_mode import collect_maintenance_state, collect_instance_maintenance
 from mcd_agent.mautic_version_cache import collect_mautic_version
 from mcd_agent.message_queue import collect_message_queue_snapshot
 from mcd_agent.runtime_overrides import local_runtime_overrides
@@ -2767,6 +2767,7 @@ class MCCStatePusher:
                     "runtime_profile": runtime_profile.safe_dict(),
                     "plugins": plugins,
                     "plugin_inventory": plugin_observation,
+                    "instance_maintenance": collect_instance_maintenance(self.cfg, i),
                     "contact_field_metadata": contact_field_metadata_observation(
                         i, self.runtime_store, now_ts=now_ts,
                         interval_sec=max(1, int(self.cfg.mcc_push_interval_sec)),
