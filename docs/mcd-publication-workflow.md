@@ -63,9 +63,10 @@ approved flags, immutable artifact bytes, runtime_only evidence and rollback pin
 
 ## Release validation
 
-Start from a clean immutable owner handoff. Canonical builds require the actual
-origin/main gate; isolated QA assembly is separately identified and is not a
-canonical release. Publish immutable artifacts once, verify actual HTTPS bytes
+Start from a clean immutable owner handoff. A stable candidate must descend from
+the exact current approved source on origin/main; it does not move main before
+packaging. An already approved build is verified against origin/main. A candidate
+build is not an approved release. Publish immutable artifacts once, verify actual HTTPS bytes
 and SHA-256, and atomically compare-and-swap catalog metadata with rollback copies.
 Promote only after the explicitly required source/native/channel gates pass.
 Describe baseline failures and proof limits honestly. Keep host rollout separate.
@@ -75,9 +76,18 @@ or untracked modules never enter the wheel; old local build trees are preserved.
 
 ### Canonical lane selection
 
-The runtime archive builder defaults to the stable lane. Stable builds must have
-`HEAD == origin/main`, the requested source SHA must match that ref, and a fresh
-`git ls-remote origin refs/heads/main` readback must match before packaging.
+The default stable lane verifies an existing approved source with
+`HEAD == origin/main` and fresh remote readback. For a new native 1.6 candidate,
+use explicit `--lane stable-candidate --approved-source-commit EXACT_SHA`.
+The candidate HEAD and requested SHA must match the maintained native branch and
+its fresh remote readback. Local and remote main must still equal the exact
+observed approved source, the candidate must descend from it, and its 1.6 version
+must advance that approved version. The receipt explicitly says
+`candidate_descendant_not_approved`. This only prepares local ready artifacts;
+it does not publish, promote channels or install anything. Main stays at approved
+through preparation and is synchronized to the exact new approved source only
+AFTER an authorized approved publication. There is no arbitrary-ref or unlisted
+release endpoint and no waiver of source-to-payload verification.
 
 The Dev lane is explicit and separate. It may be selected only with
 `--lane dev`; that mode accepts only

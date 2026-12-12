@@ -32,6 +32,8 @@ DEV_CANONICAL_REF = "origin/codex/mcd-1.7.17-plugin-config"
 DEV_REMOTE_REF = "refs/heads/codex/mcd-1.7.17-plugin-config"
 LANE_SPECS = {
     "stable": {"local_ref": "origin/main", "remote_ref": "refs/heads/main"},
+    "stable-candidate": {"local_ref": "origin/codex/mcd-1.6.147-external-watchdog",
+                         "remote_ref": "refs/heads/codex/mcd-1.6.147-external-watchdog"},
     "dev": {"local_ref": DEV_CANONICAL_REF, "remote_ref": DEV_REMOTE_REF},
 }
 REQUIRED_RUNTIME_FILES = {
@@ -117,7 +119,8 @@ def _remote_branch_commit(source: Path, remote_ref: str) -> str:
     return commit
 
 
-def _canonical_source_commit(source: Path, requested: str, lane: str = "stable") -> tuple[str, dict[str, str]]:
+def _canonical_source_commit(source: Path, requested: str, lane: str = "stable",
+                             approved_source_commit: str = "") -> tuple[str, dict[str, str]]:
     if lane not in LANE_SPECS:
         raise RuntimeError(f"unsupported release lane: {lane}")
     spec = LANE_SPECS[lane]
@@ -127,7 +130,7 @@ def _canonical_source_commit(source: Path, requested: str, lane: str = "stable")
         if lane == "stable":
             raise RuntimeError(f"source checkout is not canonical origin/main: HEAD={head} origin/main={canonical}")
         raise RuntimeError(
-            f"source checkout is not canonical Dev ref: HEAD={head} {spec['local_ref']}={canonical}"
+            f"source checkout is not canonical {lane} ref: HEAD={head} {spec['local_ref']}={canonical}"
         )
     remote = _remote_branch_commit(source, spec["remote_ref"])
     if remote != canonical:
@@ -142,7 +145,27 @@ def _canonical_source_commit(source: Path, requested: str, lane: str = "stable")
     version = _source_version(source)
     if lane == "dev" and not re.fullmatch(r"1\.7\.\d+", version):
         raise RuntimeError(f"Dev canonical lane requires a 1.7.x source version, got {version}")
-    return canonical, {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}
+    metadata = {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}
+    if lane == "stable-candidate":
+        approved = str(approved_source_commit or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", approved) or not requested:
+            raise RuntimeError("stable candidate requires exact source and approved source commits")
+        if (_git_commit(source, "origin/main") != approved
+                or _remote_branch_commit(source, "refs/heads/main") != approved):
+            raise RuntimeError("stable candidate approved source does not match current main readback")
+        ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", approved, canonical],
+                                  cwd=source, capture_output=True, check=False)
+        if ancestry.returncode != 0:
+            raise RuntimeError("stable candidate does not descend from current approved source")
+        base = subprocess.run(["git", "show", approved + ":mcd_agent/__init__.py"],
+                              cwd=source, capture_output=True, text=True, check=False)
+        base_version = re.search(r'__version__\s*=\s*"(1\.6\.\d+)"', base.stdout or "")
+        if (not re.fullmatch(r"1\.6\.\d+", version) or base.returncode != 0 or base_version is None
+                or tuple(map(int, version.split("."))) <= tuple(map(int, base_version[1].split(".")))):
+            raise RuntimeError("stable candidate must advance the approved 1.6 source version")
+        metadata.update(approved_source_commit=approved, approved_source_version=base_version[1],
+                        source_status="candidate_descendant_not_approved", main_synchronized="unchanged_approved_base")
+    return canonical, metadata
 
 
 def _copy_runtime_resources(source: Path, stage: Path) -> None:
@@ -256,9 +279,10 @@ def build(
     source_commit: str = "",
     source_archive_sha256: str = "",
     lane: str = "stable",
+    approved_source_commit: str = "",
 ) -> Path:
     source = source.resolve()
-    source_commit, lane_metadata = _canonical_source_commit(source, source_commit, lane)
+    source_commit, lane_metadata = _canonical_source_commit(source, source_commit, lane, approved_source_commit)
     version = _source_version(source)
     manifest_sha256 = ""
     with tempfile.TemporaryDirectory(prefix="mcd-runtime-build-") as tmp:
@@ -309,6 +333,10 @@ def build(
         "canonical_ref": lane_metadata["local_ref"],
         "remote_ref": lane_metadata["remote_ref"],
         "remote_readback": "PASS",
+        "source_status": lane_metadata.get("source_status", "canonical_ref_verified"),
+        "approved_source_commit": lane_metadata.get("approved_source_commit"),
+        "approved_source_version": lane_metadata.get("approved_source_version"),
+        "main_synchronized": lane_metadata.get("main_synchronized"),
         "version": version,
         "archive": destination.name,
         "archive_sha256": _sha256(destination),
@@ -331,11 +359,12 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-commit", default="")
     parser.add_argument("--source-archive-sha256", default="")
+    parser.add_argument("--approved-source-commit", default="", help="Exact observed approved source base; required by stable-candidate")
     parser.add_argument(
         "--lane",
         choices=tuple(LANE_SPECS),
         default="stable",
-        help="Canonical release lane; stable defaults to origin/main, dev is an explicit 1.7.x lane.",
+        help="stable verifies existing main; stable-candidate verifies its descendant without moving main; dev is explicit 1.7.x",
     )
     args = parser.parse_args()
     receipt = build(
@@ -344,6 +373,7 @@ def main() -> int:
         source_commit=args.source_commit,
         source_archive_sha256=args.source_archive_sha256,
         lane=args.lane,
+        approved_source_commit=args.approved_source_commit,
     )
     print(receipt)
     return 0

@@ -83,6 +83,56 @@ class RuntimePackageTests(unittest.TestCase):
             self.assertTrue(stale.exists())
             self.assertTrue(untracked.exists())
 
+    @staticmethod
+    def _stable_candidate_fixture(parent: Path, *, unrelated: bool = False):
+        source, _ = _canonical_source_fixture(parent)
+        def version(value):
+            (source / "mcd_agent/__init__.py").write_text('__version__ = "' + value + '"\n')
+            pyproject = source / "pyproject.toml"
+            import re
+            pyproject.write_text(re.sub(r'^version = "[^"\n]+"', 'version = "' + value + '"', pyproject.read_text(), count=1, flags=re.M))
+        version("1.6.203")
+        subprocess.run(["git", "add", "."], cwd=source, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "Approved source fixture"], cwd=source, check=True, capture_output=True)
+        approved = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        subprocess.run(["git", "push", "-q", "origin", "main"], cwd=source, check=True, capture_output=True)
+        branch = "codex/mcd-1.6.147-external-watchdog"
+        subprocess.run(["git", "checkout", "-q", "--orphan" if unrelated else "-b", branch], cwd=source, check=True, capture_output=True)
+        version("1.6.204")
+        subprocess.run(["git", "add", "."], cwd=source, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "Candidate source fixture"], cwd=source, check=True, capture_output=True)
+        candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        subprocess.run(["git", "push", "-q", "origin", branch], cwd=source, check=True, capture_output=True)
+        return source, approved, candidate
+
+    def test_descendant_candidate_build_keeps_main_at_approved_source(self) -> None:
+        builder = self._builder_module()
+        with tempfile.TemporaryDirectory(prefix="mcd-descendant-candidate-") as temporary:
+            root = Path(temporary)
+            source, approved, candidate = self._stable_candidate_fixture(root)
+            output = root / "runtime.tar.gz"
+            receipt_path = builder.build(source, output, source_commit=candidate,
+                                         lane="stable-candidate", approved_source_commit=approved)
+            receipt = json.loads(receipt_path.read_text())
+            self.assertEqual(receipt["source_commit"], candidate)
+            self.assertEqual(receipt["approved_source_commit"], approved)
+            self.assertEqual(receipt["source_status"], "candidate_descendant_not_approved")
+            self.assertEqual(subprocess.check_output(["git", "rev-parse", "origin/main"], cwd=source, text=True).strip(), approved)
+            remote = subprocess.check_output(["git", "ls-remote", "origin", "refs/heads/main"], cwd=source, text=True)
+            self.assertEqual(remote.split()[0], approved)
+            self.assertTrue(output.is_file())
+
+    def test_unrelated_candidate_source_is_rejected_without_build_or_main_change(self) -> None:
+        builder = self._builder_module()
+        with tempfile.TemporaryDirectory(prefix="mcd-unrelated-candidate-") as temporary:
+            root = Path(temporary)
+            source, approved, candidate = self._stable_candidate_fixture(root, unrelated=True)
+            with self.assertRaisesRegex(RuntimeError, "does not descend"):
+                builder.build(source, root / "must-not-build.tar.gz", source_commit=candidate,
+                              lane="stable-candidate", approved_source_commit=approved)
+            self.assertFalse((root / "must-not-build.tar.gz").exists())
+            self.assertEqual(subprocess.check_output(["git", "ls-remote", "origin", "refs/heads/main"], cwd=source, text=True).split()[0], approved)
+
     def test_explicit_dev_lane_uses_only_the_maintained_remote_ref(self) -> None:
         builder = self._builder_module()
         commit = "1" * 40
