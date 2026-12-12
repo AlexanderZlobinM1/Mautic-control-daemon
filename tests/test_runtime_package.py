@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from mcd_agent import self_update
 
@@ -28,12 +30,65 @@ def _canonical_source_fixture(parent: Path) -> tuple[Path, str]:
     (source / "docs" / "excluded.md").write_text("development only\n")
     for args in (["init", "-q"], ["config", "user.name", "Runtime QA"], ["config", "user.email", "runtime-qa@example.invalid"], ["add", "."], ["commit", "-qm", "Canonical runtime fixture"]):
         subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=source, check=True, capture_output=True)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    remote = parent / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=source, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=source, check=True, capture_output=True)
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", commit], cwd=source, check=True)
     return source, commit
 
 
 class RuntimePackageTests(unittest.TestCase):
+    @staticmethod
+    def _builder_module():
+        path = Path(__file__).parents[1] / "tools" / "build-runtime-archive.py"
+        spec = importlib.util.spec_from_file_location("mcd_build_runtime_archive", path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_explicit_dev_lane_uses_only_the_maintained_remote_ref(self) -> None:
+        builder = self._builder_module()
+        commit = "1" * 40
+        with (
+            patch.object(builder, "_git_commit", side_effect=[commit, commit]),
+            patch.object(builder, "_remote_branch_commit", return_value=commit) as remote,
+            patch.object(builder, "_source_version", return_value="1.7.104"),
+        ):
+            resolved, metadata = builder._canonical_source_commit(Path("/tmp/source"), commit, "dev")
+        self.assertEqual(resolved, commit)
+        self.assertEqual(metadata["local_ref"], "origin/codex/mcd-1.7.17-plugin-config")
+        self.assertEqual(metadata["remote_ref"], "refs/heads/codex/mcd-1.7.17-plugin-config")
+        remote.assert_called_once_with(Path("/tmp/source"), "refs/heads/codex/mcd-1.7.17-plugin-config")
+
+    def test_dev_lane_rejects_non_17_version(self) -> None:
+        builder = self._builder_module()
+        commit = "2" * 40
+        with (
+            patch.object(builder, "_git_commit", side_effect=[commit, commit]),
+            patch.object(builder, "_remote_branch_commit", return_value=commit),
+            patch.object(builder, "_source_version", return_value="1.6.203"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "1.7.x"):
+                builder._canonical_source_commit(Path("/tmp/source"), commit, "dev")
+
+    def test_stable_lane_keeps_origin_main_as_default(self) -> None:
+        builder = self._builder_module()
+        commit = "3" * 40
+        with (
+            patch.object(builder, "_git_commit", side_effect=[commit, commit]),
+            patch.object(builder, "_remote_branch_commit", return_value=commit) as remote,
+            patch.object(builder, "_source_version", return_value="1.6.204"),
+        ):
+            resolved, metadata = builder._canonical_source_commit(Path("/tmp/source"), commit)
+        self.assertEqual(resolved, commit)
+        self.assertEqual(metadata["local_ref"], "origin/main")
+        self.assertEqual(metadata["remote_ref"], "refs/heads/main")
+        remote.assert_called_once_with(Path("/tmp/source"), "refs/heads/main")
+
     def test_runtime_manifest_is_hash_bound_and_rejects_checkout_material(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mcd-runtime-manifest-") as tmp:
             root = Path(tmp)
