@@ -154,7 +154,7 @@ def test_missing_folder_cached_legacy_identity_db_facts_need_no_password(tmp_pat
             ('artifact',domain,'localhost',3306,'actual_source_db','actual_source_user',domain));inv.conn.commit()
     monkeypatch.setattr(delete,'_safe_root',lambda value:Path(value))
     monkeypatch.setattr(delete,'_nginx_candidates',lambda *a:[])
-    plan=delete.build_delete_plan(cfg=cfg,root=str(root),domains=[domain],instance_uid=uid,delete_files=True,delete_db=True)
+    plan=delete.build_delete_plan(cfg=cfg,root=str(root),domains=[domain],instance_uid=uid,instance_state='artifact',delete_files=True,delete_db=True)
     assert plan.db_name=='actual_source_db' and plan.db_user=='actual_source_user'
     assert plan.db_password=='' and plan.instance_code==''
     assert plan.identity_evidence['status']=='matched'

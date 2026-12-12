@@ -533,7 +533,15 @@ def _instance_state_evidence(
     if not effective_uid:
         raise RuntimeError("artifact state requires a persisted instance_uid")
     if not effective_code and (local_state is None or str(local_state.get("instance_code") or "").strip()):
-        raise RuntimeError("artifact state requires instance_code unless persisted state is legacy UID-only")
+        records = [row for row in _inventory_identity_records(cfg) if row['root'] == str(root)]
+        wanted_domains = {_clean_domain(value) for value in requested_domains if value}
+        cached_legacy = (len(records) == 1 and not records[0]['instance_code']
+                         and records[0]['primary_domain'] in wanted_domains
+                         and _bare_identity_uid(records[0]['instance_uid']) in
+                             {effective_uid, records[0]['primary_domain']})
+        if not cached_legacy:
+            raise RuntimeError("artifact state requires instance_code unless persisted state is legacy UID-only")
+        selected['legacy_code_source'] = 'cached_inventory'
 
     return {
         **selected,
