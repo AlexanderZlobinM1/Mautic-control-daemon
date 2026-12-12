@@ -25,6 +25,7 @@ class NativeOperation:
     runtime_operation: str | None = None
     instance_bindings: Mapping[str, str] | None = None
     instance_profiles: tuple[str, ...] = ("active", "backup", "quarantine", "cluster")
+    include_retired: bool = False
 
 
 def local_runtime_context(config_path: str) -> Any:
@@ -97,8 +98,12 @@ def _native_row(declaration: NativeOperation, instance: Mapping[str, Any] | None
         raise ValueError("operation_support_scope_invalid")
     if (instance is None) != (declaration.scope == "host"):
         return None
-    if instance is not None and (instance.get("_instance_profile") not in declaration.instance_profiles or instance.get("_pending_target")):
-        return None
+    if instance is not None:
+        if instance.get('_retired_context') and not declaration.include_retired:
+            return None
+        retired_missing = declaration.include_retired and instance.get('_retired_context') and not instance.get('_root_present')
+        if (not retired_missing and instance.get('_instance_profile') not in declaration.instance_profiles) or instance.get('_pending_target'):
+            return None
     if declaration.runtime_operation:
         from mcd_agent.runtime_matrix import build_runtime_profile
         profile = build_runtime_profile(runtime=instance["runtime"], install_type=instance["install_type"],
@@ -108,7 +113,12 @@ def _native_row(declaration: NativeOperation, instance: Mapping[str, Any] | None
     for name, field in (declaration.instance_bindings or {}).items():
         matches = [item for group in command["inputs"].values() for item in group if item["name"] == name]
         value = instance.get(field) if instance is not None else None
-        if len(matches) != 1 or not isinstance(value, str) or not value:
+        if len(matches) != 1:
+            raise ValueError('operation_support_instance_binding_invalid')
+        if not isinstance(value, str) or not value:
+            if matches[0] in command['inputs']['optional']:
+                command['inputs']['optional'].remove(matches[0])
+                continue
             raise ValueError("operation_support_instance_binding_invalid")
         command["fixed_arguments"].extend([matches[0]["flag"], value])
         for group in command["inputs"]:
@@ -131,14 +141,20 @@ def collect_operation_support(config: Any, *, operation: str | None = None,
     public = None
     scope = "instance" if instance_uid is not None else "host"
     try:
+        from mcd_agent.operation_support_providers import native_operations
+        native = tuple(native_operations() if native is None else native)
         if instance_uid is not None:
             from mcd_agent.operation_support_context import selected_instance, public_instance
-            instance = selected_instance(config, instance_uid, expected_root=expected_root, expected_domain=expected_domain)
+            try:
+                instance = selected_instance(config, instance_uid, expected_root=expected_root, expected_domain=expected_domain)
+            except ValueError as exc:
+                permits_retired = any(item.include_retired and (operation is None or item.operation_id == operation) for item in native)
+                if str(exc) != 'operation_support_instance_not_current' or not permits_retired or expected_root is None or expected_domain is None:
+                    raise
+                instance = selected_instance(config, instance_uid, expected_root=expected_root, expected_domain=expected_domain,include_retired=True)
             public = public_instance(instance)
         elif expected_root is not None or expected_domain is not None:
             raise ValueError("operation_support_instance_required")
-        from mcd_agent.operation_support_providers import native_operations
-        native = native_operations() if native is None else native
         rows: list[dict[str, Any]] = []
         for declaration in native:
             try:

@@ -128,6 +128,7 @@ class InstanceDeleteNginxTests(unittest.TestCase):
             calls.append(args)
             if args[1] == "certificates":
                 return 0, "Domains: site.sales-snap.com"
+            (live / "site.sales-snap.com").rmdir()
             return 0, "deleted"
 
         with (

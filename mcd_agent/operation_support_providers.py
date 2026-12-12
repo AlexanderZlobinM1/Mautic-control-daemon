@@ -52,10 +52,10 @@ def _native_system_operations():
         "tokens":["backup","instance-run"], "inputs":{"required":[root],"optional":[]},
         "fixed_arguments":["--json"],"metadata_arguments":[]},scope="instance",runtime_operation="backup",instance_bindings={"root":"application_root"})
     delete = NativeOperation("mautic-delete:delete", delete_instance_artifacts, {
-        "tokens":["instance-delete"], "inputs":{"required":[root,{"name":"instance_uid","flag":"--instance-uid","type":"string"},{"name":"instance_code","flag":"--instance-code","type":"string"}], "optional":[
+        "tokens":["instance-delete"], "inputs":{"required":[root,{"name":"instance_uid","flag":"--instance-uid","type":"string"},{"name":"domain","flag":"--domain","type":"string"}], "optional":[{"name":"instance_code","flag":"--instance-code","type":"string"}]+[
             {"name":name,"flag":"--"+name.replace("_","-"),"type":"boolean"}
             for name in ("delete_files","delete_vhost","delete_db","yes","dry_run")]},
-        "fixed_arguments":["--json","--instance-state","artifact"],"metadata_arguments":[]},scope="instance",runtime_operation="filesystem-operations",instance_bindings={"root":"application_root","instance_uid":"instance_uid","instance_code":"_instance_code"},instance_profiles=("artifact",))
+        "fixed_arguments":["--json","--instance-state","artifact"],"metadata_arguments":[]},scope="instance",runtime_operation="filesystem-operations",instance_bindings={"root":"application_root","instance_uid":"instance_uid","instance_code":"_instance_code","domain":"primary_domain"},instance_profiles=("artifact",),include_retired=True)
     migration=[]
     for capability, handler in (("source_quiesce",quiesce_migration_source),("source_restore",restore_migration_source),("source_finalize",finalize_migration_source)):
         migration.append(NativeOperation("instance-migration:"+capability,handler,{

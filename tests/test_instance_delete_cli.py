@@ -74,6 +74,16 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 sql.append(statement)
                 if statement.startswith("SELECT User, Host"):
                     return "korisnik_shop\tlocalhost\n" if remaining_hosts else ""
+                if statement == 'SHOW GRANTS':
+                    return 'GRANT ALL PRIVILEGES ON *.* TO admin'
+                if statement.startswith('SHOW GRANTS FOR'):
+                    return f'GRANT ALL PRIVILEGES ON `{plan.db_name}`.* TO account'
+                if statement == 'SELECT @@version':
+                    return '8.4.13'
+                if statement == 'SELECT @@GLOBAL.partial_revokes':
+                    return '1'
+                if statement.startswith('SELECT SCHEMA_NAME'):
+                    return plan.db_name if not any(value.startswith('DROP DATABASE') for value in sql) else ''
                 if statement.startswith("DROP USER"):
                     remaining_hosts.clear()
                 return ""
@@ -92,8 +102,10 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 )
 
         self.assertTrue(result["deleted"]["db_user"])
-        self.assertEqual(sql[1], "DROP DATABASE IF EXISTS `baza_shop`")
-        self.assertEqual(sql[2], "DROP USER IF EXISTS 'korisnik_shop'@'localhost'")
+        self.assertIn("DROP DATABASE IF EXISTS `baza_shop`", sql)
+        self.assertIn("DROP USER IF EXISTS 'korisnik_shop'@'localhost'", sql)
+        self.assertLess(next(i for i,v in enumerate(sql) if v.startswith('SHOW GRANTS FOR')),
+                        next(i for i,v in enumerate(sql) if v.startswith('DROP DATABASE')))
 
     def test_delete_drops_exact_mcc_identity_database_user(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,6 +132,16 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 sql.append(statement)
                 if statement.startswith("SELECT User, Host"):
                     return "usr_00006\tlocalhost\n" if remaining_hosts else ""
+                if statement == 'SHOW GRANTS':
+                    return 'GRANT ALL PRIVILEGES ON *.* TO admin'
+                if statement.startswith('SHOW GRANTS FOR'):
+                    return f'GRANT ALL PRIVILEGES ON `{plan.db_name}`.* TO account'
+                if statement == 'SELECT @@version':
+                    return '8.4.13'
+                if statement == 'SELECT @@GLOBAL.partial_revokes':
+                    return '1'
+                if statement.startswith('SELECT SCHEMA_NAME'):
+                    return plan.db_name if not any(value.startswith('DROP DATABASE') for value in sql) else ''
                 if statement.startswith("DROP USER"):
                     remaining_hosts.clear()
                 return ""
@@ -139,12 +161,9 @@ class InstanceDeleteCliTests(unittest.TestCase):
 
         self.assertEqual(result["plan"]["db_identity"]["status"], "matched")
         self.assertTrue(result["deleted"]["db_user"])
-        self.assertEqual(sql, [
-            "SELECT User, Host FROM mysql.user WHERE User = 'usr_00006' ORDER BY Host",
-            "DROP DATABASE IF EXISTS `db_00006`",
-            "DROP USER IF EXISTS 'usr_00006'@'localhost'",
-            "SELECT User, Host FROM mysql.user WHERE User = 'usr_00006' ORDER BY Host",
-        ])
+        self.assertIn("DROP DATABASE IF EXISTS `db_00006`", sql)
+        self.assertIn("DROP USER IF EXISTS 'usr_00006'@'localhost'", sql)
+        self.assertTrue(sql[-1].startswith('SELECT User, Host'))
 
     def test_delete_drops_every_host_entry_and_verifies_empty_account(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,6 +190,16 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 sql.append(statement)
                 if statement.startswith("SELECT User, Host"):
                     return "".join(f"usr_00006\t{host}\n" for host in sorted(remaining_hosts))
+                if statement == 'SHOW GRANTS':
+                    return 'GRANT ALL PRIVILEGES ON *.* TO admin'
+                if statement.startswith('SHOW GRANTS FOR'):
+                    return f'GRANT ALL PRIVILEGES ON `{plan.db_name}`.* TO account'
+                if statement == 'SELECT @@version':
+                    return '8.4.13'
+                if statement == 'SELECT @@GLOBAL.partial_revokes':
+                    return '1'
+                if statement.startswith('SELECT SCHEMA_NAME'):
+                    return plan.db_name if not any(value.startswith('DROP DATABASE') for value in sql) else ''
                 if statement.startswith("DROP USER"):
                     remaining_hosts.discard(statement.rsplit("@", 1)[1].strip("'"))
                 return ""
@@ -231,10 +260,9 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 )
 
         self.assertFalse(result["deleted"]["db_user"])
-        self.assertEqual(result["deleted"]["db_user_remaining_hosts"], ["127.0.0.1"])
-        self.assertTrue(any("accounts remain" in warning for warning in result["warnings"]))
+        self.assertEqual(result['resources']['database_user']['decision'], 'preserved_unknown')
 
-    def test_unrelated_account_in_managed_user_inventory_fails_before_database_drop(self) -> None:
+    def test_unrelated_account_inventory_preserves_user_without_global_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "public_html"
             root.mkdir()
@@ -263,18 +291,13 @@ class InstanceDeleteCliTests(unittest.TestCase):
                     or "usr_00006\tlocalhost\nshared_user\t127.0.0.1\n",
                 ),
             ):
-                with self.assertRaisesRegex(RuntimeError, "unrelated account"):
-                    instance_delete.delete_instance_artifacts(
-                        SimpleNamespace(state_db_path=str(Path(tmp) / "state.db")),
-                        root=str(root),
-                        delete_db=True,
-                        yes=True,
-                    )
+                result = instance_delete.delete_instance_artifacts(
+                    SimpleNamespace(state_db_path=str(Path(tmp) / 'state.db')),
+                    root=str(root), delete_db=True, yes=True)
+        self.assertEqual(result['resources']['database_user']['decision'], 'preserved_unknown')
+        self.assertFalse(any(value.startswith('DROP USER') for value in sql))
 
-        self.assertEqual(len(sql), 1)
-        self.assertTrue(sql[0].startswith("SELECT User, Host"))
-
-    def test_delete_rejects_mismatched_managed_pair_before_database_work(self) -> None:
+    def test_noncanonical_names_do_not_authorize_drop_without_grant_proof(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "public_html"
             root.mkdir()
@@ -297,15 +320,12 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 patch.object(instance_delete.os, "geteuid", return_value=0),
                 patch.object(instance_delete, "_mysql_exec") as mysql_exec,
             ):
-                with self.assertRaisesRegex(RuntimeError, "exact managed pair"):
-                    instance_delete.delete_instance_artifacts(
-                        SimpleNamespace(state_db_path=str(Path(tmp) / "state.db")),
-                        root=str(root),
-                        delete_db=True,
-                        yes=True,
-                    )
-
-        mysql_exec.assert_not_called()
+                mysql_exec.side_effect = RuntimeError('inspection unavailable')
+                result = instance_delete.delete_instance_artifacts(
+                    SimpleNamespace(state_db_path=str(Path(tmp) / 'state.db')),
+                    root=str(root), delete_db=True, yes=True)
+        self.assertEqual(result['resources']['database_user']['decision'], 'preserved_unknown')
+        self.assertFalse(result['deleted']['db_user'])
 
     def test_dry_run_public_plan_exposes_mcc_identity_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -576,7 +596,8 @@ class InstanceDeleteCliTests(unittest.TestCase):
                 )
 
         disable_mail.assert_not_called()
-        self.assertEqual(order, ["db", "db", "db", "files"])
+        self.assertEqual(order[-1], 'files')
+        self.assertEqual(result['resources']['database_user']['decision'], 'preserved_unknown')
         self.assertEqual(result["plan"]["artifact_scope"], True)
 
     def test_exact_artifact_identity_rejects_root_without_local_evidence(self) -> None:
@@ -711,7 +732,8 @@ class InstanceDeleteCliTests(unittest.TestCase):
                     yes=True,
                 )
 
-        self.assertEqual(order, ["db", "mail", "db", "db", "files"])
+        self.assertEqual(order[0], 'mail')
+        self.assertEqual(order[-1], 'files')
         self.assertEqual(result["deleted"]["local_mail"], ["shop.example.com"])
 
     def test_delete_can_use_absolute_root_after_inventory_row_is_gone(self) -> None:

@@ -63,6 +63,8 @@ class InstanceDeletePlan:
     artifact_scope: bool = False
     identity_evidence: dict[str, Any] = field(default_factory=dict)
     state_evidence: dict[str, Any] = field(default_factory=dict)
+    database_evidence: dict[str, Any] = field(default_factory=dict)
+    root_present_at_plan: bool | None = None
 
 
 def _run(
@@ -101,15 +103,15 @@ def _mysql_exec(
     user: str = "",
     password: str = "",
 ) -> str:
-    args = [_mysql_bin(), "-N", "-B"]
+    args = [_mysql_bin(), "-N", "-B", "--raw"]
     clean_host = str(host or "").strip()
     clean_port = str(port or "").strip()
     clean_user = str(user or "").strip()
     if clean_user:
         args.extend(["-u", clean_user])
-    if clean_host and clean_host != "localhost":
-        args.extend(["-h", clean_host])
-    if clean_port and clean_host and clean_host != "localhost":
+    if clean_host:
+        args.extend(["--protocol=TCP", "-h", clean_host])
+    if clean_port and clean_host:
         args.extend(["-P", clean_port])
     args.extend(["-e", sql])
     env = None
@@ -155,6 +157,8 @@ def _safe_root(raw: str) -> Path:
     root = Path(text)
     if not root.is_absolute():
         raise RuntimeError("root must be an absolute path")
+    if root.is_symlink() or '..' in root.parts:
+        raise RuntimeError('refusing symlink or traversing root')
     resolved = root.resolve(strict=False)
     var_www = Path("/var/www").resolve(strict=False)
     if resolved == Path("/") or resolved == var_www or var_www not in resolved.parents:
@@ -162,7 +166,7 @@ def _safe_root(raw: str) -> Path:
     rel_parts = resolved.relative_to(var_www).parts
     if not rel_parts:
         raise RuntimeError(f"unsafe root is too broad: {resolved}")
-    if len(rel_parts) == 1 and not ((resolved / "config" / "local.php").exists() or (resolved / "app" / "config" / "local.php").exists()):
+    if len(rel_parts) == 1 and resolved.exists() and not ((resolved / "config" / "local.php").exists() or (resolved / "app" / "config" / "local.php").exists()):
         raise RuntimeError(f"unsafe one-level root without local.php: {resolved}")
     return resolved
 
@@ -382,13 +386,19 @@ def _inventory_db_for_root(cfg: AgentConfig | None, root: Path) -> DBConfig | No
         return None
     try:
         from mcd_agent.inventory import InstanceInventory
-
-        inventory = InstanceInventory(state_db_path)
-        for inst in inventory.list_all_instances():
-            if Path(inst.root).resolve(strict=False) == root and inst.db is not None:
-                return inst.db
+        with InstanceInventory(state_db_path) as inventory:
+            for inst in inventory.list_all_instances():
+                if Path(inst.root).resolve(strict=False) == root and inst.db is not None:
+                    return inst.db
+            rows = [row for row in inventory.conn.execute('SELECT root,db_host,db_port,db_name,db_user FROM instances')
+                    if Path(row['root']).resolve(strict=False) == root]
+            if len(rows) == 1:
+                row = rows[0]
+                return DBConfig(host=str(row['db_host'] or ''), port=int(row['db_port'] or 0),
+                                name=str(row['db_name'] or ''), user=str(row['db_user'] or ''),
+                                password='', table_prefix='')
     except Exception:
-        return None
+        pass
     return None
 
 
@@ -413,6 +423,7 @@ def _inventory_identity_records(cfg: AgentConfig | None) -> list[dict[str, Any]]
             records.append(
                 {
                     "source": "inventory",
+                    "inventory_source": str(getattr(inst, "source", "") or ""),
                     "root": str(Path(getattr(inst, "root", "")).resolve(strict=False)),
                     "instance_uid": str(local_state.get("instance_uid") or getattr(inst, "instance_uid", "") or "").strip(),
                     "instance_code": str(local_state.get("instance_code") or getattr(inst, "instance_code", "") or "").strip(),
@@ -420,6 +431,7 @@ def _inventory_identity_records(cfg: AgentConfig | None) -> list[dict[str, Any]]
                     "domains": domains,
                 }
             )
+        inventory.close()
         return records
     except Exception:
         return []
@@ -436,6 +448,7 @@ def _instance_state_evidence(
     instance_uid: str | None,
     instance_code: str | None,
     requested_domains: list[str],
+    cfg: AgentConfig | None = None,
 ) -> dict[str, Any]:
     """Resolve MCC state first, using the local state file only as fallback evidence."""
     local_path = instance_state_path(root)
@@ -486,7 +499,19 @@ def _instance_state_evidence(
         }
     else:
         if instance_uid or instance_code:
-            raise RuntimeError("instance state evidence is unavailable for exact artifact deletion")
+            wanted_domains = {_clean_domain(value) for value in requested_domains if value}
+            records = [row for row in _inventory_identity_records(cfg) if row['root'] == str(root)]
+            if (len(records) != 1 or not wanted_domains
+                    or records[0]['primary_domain'] not in wanted_domains
+                    or not (_bare_identity_uid(records[0]['instance_uid']) == _bare_identity_uid(instance_uid)
+                            or _bare_identity_uid(records[0]['instance_uid']) == records[0]['primary_domain'])):
+                raise RuntimeError("instance state evidence is unavailable for exact artifact deletion")
+            if root.exists() and records[0]['inventory_source'] != 'artifact':
+                raise RuntimeError("destructive deletion requires instance state profile artifact")
+            return {'status': 'matched', 'source': 'cached_inventory', 'profile': 'artifact',
+                    'ownership_confirmed': True, 'local_evidence': False, 'instance_uid': effective_uid,
+                    'instance_code': effective_code, 'legacy_uid_only': not bool(effective_code),
+                    'path': str(local_path)}
         return {
             "schema": INSTANCE_STATE_SCHEMA,
             "version": INSTANCE_STATE_VERSION,
@@ -545,6 +570,9 @@ def _artifact_identity_evidence(
         and str(local_state.get("profile") or "").strip().lower() == "artifact"
         and bool(str(local_state.get("instance_uid") or "").strip())
     )
+    cached_records = [row for row in _inventory_identity_records(cfg) if row['root'] == str(root)]
+    legacy_uid_only = legacy_uid_only or (not effective_code and len(cached_records) == 1
+                                         and not cached_records[0]['instance_code'])
     if not effective_uid or (not effective_code and not legacy_uid_only):
         raise RuntimeError("exact artifact deletion requires a persisted UID and code, except for legacy UID-only artifact state")
     try:
@@ -610,9 +638,11 @@ def _artifact_identity_evidence(
             for value in (candidate.get("domains") or [])
             if str(value).strip()
         }
-        if candidate_uid != expected_uid:
+        legacy_alias = (candidate.get('source') == 'inventory' and candidate_uid == expected_domain
+                        and candidate_domain == expected_domain)
+        if candidate_uid != expected_uid and not legacy_alias:
             raise RuntimeError("exact artifact identity evidence does not match requested UID")
-        if expected_code and candidate_code != expected_code:
+        if expected_code and candidate_code != expected_code and not (legacy_alias and not candidate_code):
             raise RuntimeError("exact artifact identity evidence does not match requested UID/code")
         if not expected_code and candidate_code:
             raise RuntimeError("legacy UID-only artifact has coded identity evidence")
@@ -670,6 +700,7 @@ def build_delete_plan(
         instance_uid=instance_uid,
         instance_code=instance_code,
         requested_domains=list(domains or []),
+        cfg=cfg,
     )
     identity_evidence = _artifact_identity_evidence(
         cfg=cfg,
@@ -689,14 +720,14 @@ def build_delete_plan(
     db_user = str(local_cfg.get("db_user", "") or (inventory_db.user if inventory_db else "") or "").strip()
     db_password = str(local_cfg.get("db_password", "") or (inventory_db.password if inventory_db else "") or "")
     if delete_db:
-        if not final_db_name:
-            raise RuntimeError("database name is unavailable; local.php is missing or incomplete")
-        if not _DB_NAME_RE.match(final_db_name):
+        observed_name = str(local_cfg.get('db_name') or (inventory_db.name if inventory_db else '') or '')
+        if explicit_db_name and observed_name and explicit_db_name != observed_name:
+            raise RuntimeError('database name conflicts with selected local instance')
+        if final_db_name and not _DB_NAME_RE.match(final_db_name):
             raise RuntimeError(f"unsafe database name: {final_db_name}")
-        if db_host not in _LOCAL_DB_HOSTS:
-            raise RuntimeError(f"refusing to drop non-local database host: {db_host}")
-        if not db_user and not explicit_db_name:
-            raise RuntimeError("database user is unavailable; local.php is missing or incomplete")
+        if db_user and not _DB_NAME_RE.match(db_user):
+            raise RuntimeError('unsafe database user')
+        # Missing or nonlocal endpoint facts preserve only DB resources at apply.
 
     nginx_paths = _nginx_candidates(target_root, cleaned_domains) if delete_vhost else []
     return InstanceDeletePlan(
@@ -717,6 +748,9 @@ def build_delete_plan(
         artifact_scope=identity_evidence.get("scope") == "exact-artifact",
         identity_evidence=identity_evidence,
         state_evidence=state_evidence,
+        database_evidence={'source': 'local_configuration' if local_cfg.get('db_name') else
+                           'inventory' if inventory_db and inventory_db.name else 'unknown'},
+        root_present_at_plan=target_root.exists(),
     )
 
 
@@ -734,14 +768,15 @@ def _plan_public(plan: InstanceDeletePlan) -> dict[str, Any]:
         "domains": list(plan.domains),
         "nginx_paths": [str(p) for p in plan.nginx_paths],
         "db_name": plan.db_name,
-        "db_host": plan.db_host or "localhost",
-        "db_port": plan.db_port or "3306",
+        "db_host": plan.db_host,
+        "db_port": plan.db_port,
         "db_user": plan.db_user,
         "db_identity": {
             "contract": "mcd-managed-instance-db-v1",
             "status": db_identity_status,
             "managed_db_user": managed_db_user,
         },
+        "database_evidence": dict(plan.database_evidence),
         "artifact_identity": dict(plan.identity_evidence),
         "artifact_scope": plan.artifact_scope,
         "instance_state": dict(plan.state_evidence),
@@ -900,7 +935,7 @@ def _managed_image_db_user(db_name: str, db_user: str) -> str:
     return expected
 
 
-def _managed_db_user_hosts(managed_user: str) -> list[str]:
+def _managed_db_user_hosts(managed_user: str, *, host: str = "", port: str = "") -> list[str]:
     """Enumerate every host row for one exact managed account.
 
     The query is deliberately scoped to the canonical managed username. Any
@@ -913,7 +948,7 @@ def _managed_db_user_hosts(managed_user: str) -> list[str]:
     output = _mysql_exec(
         "SELECT User, Host FROM mysql.user "
         f"WHERE User = {_quote_sql(expected_user)} ORDER BY Host",
-        timeout_sec=120,
+        timeout_sec=120, host=host, port=port,
     )
     hosts: set[str] = set()
     for line in str(output or "").splitlines():
@@ -934,7 +969,9 @@ def _managed_db_user_hosts(managed_user: str) -> list[str]:
 def _remove_dedicated_certificate(domain: str) -> tuple[bool, str]:
     cert_dir = _LETSENCRYPT_LIVE / domain
     renewal = _LETSENCRYPT_RENEWAL / f"{domain}.conf"
-    if not cert_dir.exists() and not renewal.exists():
+    archive = _LETSENCRYPT_LIVE.parent / 'archive' / domain
+    disabled = _LETSENCRYPT_RENEWAL.parent / 'renewal-disabled' / f'{domain}.conf'
+    if not any(os.path.lexists(path) for path in (cert_dir,renewal,archive,disabled)):
         return False, f"certificate already absent: {domain}"
     rc, out = _run(["certbot", "certificates", "--cert-name", domain], timeout_sec=60)
     if rc != 0:
@@ -956,6 +993,8 @@ def _remove_dedicated_certificate(domain: str) -> tuple[bool, str]:
             credential.unlink()
     except OSError as exc:
         return True, f"certificate removed for {domain}; credential cleanup failed: {exc}"
+    if any(os.path.lexists(path) for path in (cert_dir,renewal,archive,disabled)):
+        return False, f'certificate preserved; residual lineage ownership unverified: {domain}'
     return True, f"certificate removed for {domain}"
 
 
@@ -1003,6 +1042,8 @@ def delete_instance_artifacts(
             "certificates": [],
         },
         "warnings": [],
+        "resources": {name: {"decision": "not_requested"} for name in
+                      ("folder", "database", "database_user", "vhost", "certificates")},
     }
     if dry_run:
         return result
@@ -1011,22 +1052,10 @@ def delete_instance_artifacts(
     if os.geteuid() != 0:
         raise RuntimeError("must run as root")
 
-    managed_db_user = _managed_image_db_user(plan.db_name, plan.db_user) if plan.delete_db else ""
-    if plan.delete_db and not managed_db_user:
-        raise RuntimeError(
-            "refusing database deletion: db_name/db_user must be an exact managed pair "
-            "(baza_X/korisnik_X or db_<5-char-code>/usr_<same-code>)"
-        )
-    managed_db_user_hosts: list[str] = []
-    if plan.delete_db:
-        try:
-            managed_db_user_hosts = _managed_db_user_hosts(managed_db_user)
-        except Exception as exc:
-            raise RuntimeError(
-                f"refusing database deletion: managed user ownership inventory failed: {exc}"
-            ) from exc
-        result["deleted"]["db_user_hosts"] = list(managed_db_user_hosts)
-
+    if plan.root_present_at_plan is not None and plan.root.exists() != plan.root_present_at_plan:
+        raise RuntimeError('selected root changed after cleanup planning')
+    from mcd_agent.instance_inventory_reconcile import capture_inventory, reconcile_deleted_root
+    before_inventory = capture_inventory(cfg)
     retained_certificates = _remove_nginx_configs_safely(plan, result) if plan.delete_vhost else set()
 
     if plan.delete_vhost and not plan.artifact_scope:
@@ -1041,37 +1070,18 @@ def delete_instance_artifacts(
                 result["deleted"]["local_mail"].append(domain)
 
     if plan.delete_db:
-        print(f"Dropping database {plan.db_name}")
-        _mysql_exec(
-            f"DROP DATABASE IF EXISTS {_quote_ident(plan.db_name)}",
-            timeout_sec=300,
-            host=plan.db_host,
-            port=plan.db_port,
-            user=plan.db_user,
-            password=plan.db_password,
-        )
-        result["deleted"]["db"] = True
-        for host in managed_db_user_hosts:
-            try:
-                _mysql_exec(
-                    f"DROP USER IF EXISTS {_quote_sql(managed_db_user)}@{_quote_sql(host)}",
-                    timeout_sec=120,
-                )
-            except Exception as exc:
-                result["warnings"].append(f"managed database user cleanup failed for {host}: {exc}")
-        try:
-            remaining_hosts = _managed_db_user_hosts(managed_db_user)
-            result["deleted"]["db_user_remaining_hosts"] = list(remaining_hosts)
-            if remaining_hosts:
-                result["warnings"].append(
-                    "managed database user accounts remain: " + ", ".join(remaining_hosts)
-                )
-            else:
-                result["deleted"]["db_user"] = True
-        except Exception as exc:
-            result["warnings"].append(f"managed database user verification failed: {exc}")
+        from mcd_agent.instance_delete_database import cleanup
+        db_result = cleanup(cfg, plan, _mysql_exec, _quote_sql, _quote_ident, _managed_db_user_hosts)
+        for name in ('database', 'database_user'):
+            result['resources'][name] = {'decision': db_result[name]}
+        result['deleted']['db'] = db_result['database'] == 'deleted'
+        result['deleted']['db_user'] = db_result['database_user'] == 'deleted'
+        result['deleted']['db_user_hosts'] = db_result['user_hosts']
+        result['deleted']['db_user_remaining_hosts'] = db_result['remaining_hosts']
 
     if plan.delete_vhost:
+        result['resources']['vhost'] = {'decision': 'deleted' if result['deleted']['vhost'] else 'already_absent'}
+        result['resources']['certificates'] = {'decisions': {}}
         print("Deleting nginx vhost")
         if not plan.nginx_paths:
             result["warnings"].append("no matching nginx vhost files found")
@@ -1084,9 +1094,12 @@ def delete_instance_artifacts(
                     retained_certificates.add(domain)
             if domain in retained_certificates:
                 result["warnings"].append(f"certificate preserved; still referenced by nginx: {domain}")
+                result['resources']['certificates']['decisions'][domain] = 'preserved_shared'
                 continue
             changed, message = _remove_dedicated_certificate(domain)
             result["warnings"].append(message)
+            result['resources']['certificates']['decisions'][domain] = (
+                'deleted' if changed else 'already_absent' if 'already absent' in message else 'preserved_unknown')
             if changed:
                 result["deleted"]["certificates"].append(domain)
 
@@ -1095,21 +1108,30 @@ def delete_instance_artifacts(
         if plan.root.is_symlink():
             raise RuntimeError(f"refusing to delete symlink root: {plan.root}")
         if not plan.root.exists():
+            result['resources']['folder'] = {'decision': 'already_absent'}
             result["warnings"].append(f"root already absent: {plan.root}")
             result["deleted"]["parent"] = _remove_empty_instance_parent(plan.root)
         else:
             _remove_instance_root(plan.root)
             result["deleted"]["files"] = True
+            result['resources']['folder'] = {'decision': 'deleted'}
             result["deleted"]["parent"] = _remove_empty_instance_parent(plan.root)
 
     try:
         from mcd_agent.inventory import InstanceInventory
 
-        count = InstanceInventory(cfg.state_db_path).rescan(cfg)
+        if plan.delete_files and not plan.root.exists() and not plan.root.is_symlink():
+            result['inventory_reconciliation'] = reconcile_deleted_root(
+                cfg, before=before_inventory, root=str(plan.root), instance_uid=plan.instance_uid,
+                domain=plan.domains[0] if plan.domains else '', push=False)
+        with InstanceInventory(cfg.state_db_path) as inventory:
+            count = inventory.rescan(cfg)
         result["instances"] = count
         print(f"Rescan complete: {count} instances")
     except Exception as exc:
         result["warnings"].append(f"inventory rescan failed: {exc}")
-    if result["warnings"]:
+    if any(value.get('decision') == 'error' for value in result['resources'].values()):
+        result['status'] = 'partial_error'
+    elif result["warnings"]:
         result["status"] = "warning"
     return result

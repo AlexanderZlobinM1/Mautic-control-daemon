@@ -3041,14 +3041,20 @@ class MCCStatePusher:
                 result_key = None
         control_store = ControlStore(self.cfg.state_db_path)
         state_identity = state_identity_payload(self.cfg)
+        executed_control = []
         if result_key and key_path:
-            self._execute_pending_control_jobs(
+            executed_control = self._execute_pending_control_jobs(
                 control_store,
                 agent_id=state_identity["agent_id"],
                 host_fingerprint=state_identity["host_fingerprint"],
                 result_key=result_key,
                 key_path=key_path,
             )
+        # A completed native control job may have removed a placement after the
+        # caller captured installs. Keep its existing signed control lifecycle.
+        if isinstance(executed_control, list) and executed_control:
+            with InstanceInventory(self.cfg.state_db_path) as current_inventory:
+                installs = current_inventory.list_all_instances()
         docker_image_inventory = collect_signed_inventory(
             agent_id=state_identity["agent_id"],
             host_fingerprint=state_identity["host_fingerprint"],

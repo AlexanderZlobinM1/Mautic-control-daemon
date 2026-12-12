@@ -115,7 +115,7 @@ def test_validation_failure_precedes_all_irreversible_delete_actions(layout):
     target.delete_db = target.delete_files = True
     with patch.object(delete, 'build_delete_plan', return_value=target), patch.object(delete.os, 'geteuid', return_value=0), patch.object(delete, '_run', return_value=(1, 'bad nginx')), patch.object(delete, '_mysql_exec') as db, patch.object(delete, '_remove_dedicated_certificate') as cert, patch.object(delete, '_remove_instance_root') as files:
         with pytest.raises(RuntimeError):
-            delete.delete_instance_artifacts(SimpleNamespace(), root=str(target.root), delete_files=True, delete_db=True, delete_vhost=True, yes=True)
+            delete.delete_instance_artifacts(SimpleNamespace(state_db_path=str(layout[0].parent / "state.db")), root=str(target.root), delete_files=True, delete_db=True, delete_vhost=True, yes=True)
     db.assert_not_called()
     cert.assert_not_called()
     files.assert_not_called()
