@@ -70,6 +70,9 @@ and SHA-256, and atomically compare-and-swap catalog metadata with rollback copi
 Promote only after the explicitly required source/native/channel gates pass.
 Describe baseline failures and proof limits honestly. Keep host rollout separate.
 
+Wheel assembly uses a fresh exact tracked Git snapshot. Reused local build/lib
+or untracked modules never enter the wheel; old local build trees are preserved.
+
 ### Canonical lane selection
 
 The runtime archive builder defaults to the stable lane. Stable builds must have

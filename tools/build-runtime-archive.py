@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -188,25 +189,32 @@ def _build_wheel(source: Path, wheel_dir: Path) -> Path:
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--disable-pip-version-check",
-            "--no-input",
-            "--no-deps",
-            "--no-build-isolation",
-            "--wheel-dir",
-            str(wheel_dir),
-            str(source),
-        ],
-        cwd=str(source),
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    # Setuptools may otherwise retain deleted modules in source/build/lib.
+    # Build from the exact tracked Git snapshot, never a reused build tree.
+    archived = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=source,
+                              capture_output=True, check=False)
+    if archived.returncode != 0:
+        raise RuntimeError("runtime wheel source snapshot unavailable")
+    with tempfile.TemporaryDirectory(prefix="mcd-wheel-source-") as temporary:
+        snapshot = Path(temporary)
+        with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:") as archive:
+            for member in archive.getmembers():
+                relative = Path(member.name)
+                if relative.is_absolute() or ".." in relative.parts or not (member.isdir() or member.isfile()):
+                    raise RuntimeError("runtime wheel source snapshot contains unsupported paths")
+                target = snapshot / relative
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(archive.extractfile(member).read())
+                    target.chmod(member.mode & 0o777)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "wheel", "--disable-pip-version-check",
+             "--no-input", "--no-deps", "--no-build-isolation", "--wheel-dir",
+             str(wheel_dir.resolve()), str(snapshot)],
+            cwd=snapshot, env=env, capture_output=True, text=True,
+        )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "pip wheel failed").strip()
         raise RuntimeError(f"runtime wheel build failed: {detail}")

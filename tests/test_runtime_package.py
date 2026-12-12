@@ -65,6 +65,24 @@ class RuntimePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "remote readback mismatch"):
                 builder._canonical_source_commit(source, commit)
 
+    def test_wheel_excludes_deleted_modules_in_reused_build_directory(self) -> None:
+        builder = self._builder_module()
+        with tempfile.TemporaryDirectory(prefix="mcd-stale-wheel-") as temporary:
+            root = Path(temporary)
+            source, _commit = _canonical_source_fixture(root)
+            stale = source / "build/lib/mcd_agent/retired_os_recipe.py"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("raise RuntimeError('retired OS recipe')\n")
+            untracked = source / "mcd_agent/untracked_recipe.py"
+            untracked.write_text("# not part of the selected source commit\n")
+            wheel = builder._build_wheel(source, root / "wheel")
+            with zipfile.ZipFile(wheel) as archive:
+                self.assertNotIn("mcd_agent/retired_os_recipe.py", archive.namelist())
+                self.assertNotIn("mcd_agent/untracked_recipe.py", archive.namelist())
+                self.assertEqual(archive.read("mcd_agent/__init__.py"), (source / "mcd_agent/__init__.py").read_bytes())
+            self.assertTrue(stale.exists())
+            self.assertTrue(untracked.exists())
+
     def test_explicit_dev_lane_uses_only_the_maintained_remote_ref(self) -> None:
         builder = self._builder_module()
         commit = "1" * 40
