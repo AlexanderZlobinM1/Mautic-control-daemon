@@ -902,7 +902,7 @@ def _probe_source_503(domain: str, scheme: str, expected_body: bytes, *, port: i
     return result
 
 
-def _source_activation_proof(state: dict[str, Any]) -> dict[str, Any]:
+def _source_activation_proof(state: dict[str, Any], *, readiness_timeout_sec: float = 10.0) -> dict[str, Any]:
     """A symlink on disk is insufficient proof of effective HTTP quiescence."""
     proof: dict[str, Any] = {"ok": False, "nginx_config_included": False,
                              "http_503_verified": False, "https_required": False,
@@ -921,12 +921,21 @@ def _source_activation_proof(state: dict[str, Any]) -> dict[str, Any]:
         domains = list(state.get("domains") or [])
         if not domains:
             return proof
-        for scheme in (["http", "https"] if proof["https_required"] else ["http"]):
-            probes = [_probe_source_503(domain, scheme, _maintenance_page().encode("utf-8")) for domain in domains]
-            proof["probes"].extend(probes)
-            proof[scheme + "_503_verified"] = all(item.get("verified") is True for item in probes)
-        proof["ok"] = (proof["nginx_config_included"] and proof["http_503_verified"] and
-                       (not proof["https_required"] or proof["https_503_verified"]))
+        # A successful nginx reload request precedes worker readiness. Keep the
+        # same strict proof while allowing that bounded transition to finish.
+        deadline = time.monotonic() + max(0.0, readiness_timeout_sec)
+        while True:
+            proof["probes"] = []
+            for scheme in (["http", "https"] if proof["https_required"] else ["http"]):
+                probes = [_probe_source_503(domain, scheme, _maintenance_page().encode("utf-8")) for domain in domains]
+                proof["probes"].extend(probes)
+                proof[scheme + "_503_verified"] = all(item.get("verified") is True for item in probes)
+            proof["ok"] = (proof["nginx_config_included"] and proof["http_503_verified"] and
+                           (not proof["https_required"] or proof["https_503_verified"]))
+            remaining = deadline - time.monotonic()
+            if proof["ok"] or remaining <= 0:
+                break
+            time.sleep(min(0.1, remaining))
     except (OSError, ValueError, TypeError):
         pass
     return proof

@@ -42,7 +42,7 @@ def test_https_or_http_failure_blocks_effective_activation(tmp_path):
     state,config,link=state_fixture(tmp_path)
     for failed in ('http','https'):
         with patch.object(migration,'_run',return_value=(0,f'# configuration file {link}:\n'+config.read_text())),patch.object(migration,'_probe_source_503',side_effect=lambda domain,scheme,body: {'verified':scheme!=failed,'domain':domain,'scheme':scheme,'status':200 if scheme==failed else 503}):
-            assert migration._source_activation_proof(state)['ok'] is False
+            assert migration._source_activation_proof(state, readiness_timeout_sec=0)['ok'] is False
 
 
 def test_plain_http_does_not_invent_https_proof(tmp_path):
@@ -104,3 +104,51 @@ def test_tls_probe_uses_normal_verifying_context_and_exact_domain_sni():
     default_context.assert_called_once_with()
     context.wrap_socket.assert_called_once_with(raw,server_hostname="selected.example.invalid")
     assert result["verified"] is False and result["error"]=="source_503_probe_failed"
+
+
+def test_activation_waits_for_real_http_reload_transition(tmp_path):
+    import http.server, threading
+    from functools import partial
+    state, config, link = state_fixture(tmp_path, tls=False)
+    observed = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            observed.append(self.headers.get("Host"))
+            self.send_response(200 if len(observed) == 1 else 503)
+            self.end_headers()
+            self.wfile.write(b"old worker" if len(observed) == 1 else migration._maintenance_page().encode())
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
+    probe = partial(migration._probe_source_503, port=server.server_port)
+    try:
+        with patch.object(migration, "_run", return_value=(0, f"# configuration file {link}:\n" + config.read_text())), patch.object(migration, "_probe_source_503", side_effect=probe):
+            proof = migration._source_activation_proof(state, readiness_timeout_sec=1)
+    finally:
+        server.shutdown(); worker.join(); server.server_close()
+    assert proof["ok"] and proof["http_503_verified"]
+    assert observed == ["selected.example.invalid"] * 2
+    assert len(proof["probes"]) == 1 and proof["probes"][0]["status"] == 503
+
+
+def test_activation_deadline_rejects_real_503_with_wrong_body(tmp_path):
+    import http.server, threading
+    from functools import partial
+    state, config, link = state_fixture(tmp_path, tls=False)
+    observed = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            observed.append(self.headers.get("Host"))
+            self.send_response(503); self.end_headers(); self.wfile.write(b"unrelated unavailable page")
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
+    probe = partial(migration._probe_source_503, port=server.server_port)
+    try:
+        with patch.object(migration, "_run", return_value=(0, f"# configuration file {link}:\n" + config.read_text())), patch.object(migration, "_probe_source_503", side_effect=probe):
+            proof = migration._source_activation_proof(state, readiness_timeout_sec=0.05)
+    finally:
+        server.shutdown(); worker.join(); server.server_close()
+    assert not proof["ok"] and not proof["http_503_verified"]
+    assert observed and proof["probes"][0]["status"] == 503
+    assert proof["probes"][0]["verified"] is False
