@@ -70,6 +70,32 @@ and SHA-256, and atomically compare-and-swap catalog metadata with rollback copi
 Promote only after the explicitly required source/native/channel gates pass.
 Describe baseline failures and proof limits honestly. Keep host rollout separate.
 
+### Canonical lane selection
+
+The runtime archive builder defaults to the stable lane. Stable builds must have
+`HEAD == origin/main`, the requested source SHA must match that ref, and a fresh
+`git ls-remote origin refs/heads/main` readback must match before packaging.
+
+The Dev lane is explicit and separate. It may be selected only with
+`--lane dev`; that mode accepts only
+`origin/codex/mcd-1.7.17-plugin-config` and its matching remote ref
+`refs/heads/codex/mcd-1.7.17-plugin-config`. The local HEAD, requested SHA and
+remote readback must all be identical, and the source version must be `1.7.x`.
+The package receipt records the lane and exact local/remote refs. There is no
+arbitrary-ref fallback, no reuse of the stable `origin/main` gate for Dev, and
+no Dev-to-Approved promotion or host assignment implied by a Dev build.
+
+## Operational root-cause gate
+
+If acceptance is blocked by an operational condition—such as host resource
+pressure, swap, storage, service state or routing—do not alter MCD behavior,
+weaken a safety guard or add a compatibility workaround to force the test
+through. Operations must diagnose and correct the condition through the
+standard host process and return before/after evidence. Only then may the
+original MCD path be tested. Change MCD only when evidence proves that the
+remaining defect is in MCD itself; operational symptoms never justify changing
+the scheduler model.
+
 ## Temporary two-line HOTFIX policy
 
 For every defect, first record applicability to both maintained 1.6 and developing

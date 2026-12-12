@@ -28,6 +28,12 @@ from datetime import datetime, timezone
 
 MANIFEST_NAME = "mcd-runtime-manifest.json"
 MANIFEST_SCHEMA = "mcd-runtime-package-v1"
+DEV_CANONICAL_REF = "origin/codex/mcd-1.7.17-plugin-config"
+DEV_REMOTE_REF = "refs/heads/codex/mcd-1.7.17-plugin-config"
+LANE_SPECS = {
+    "stable": {"local_ref": "origin/main", "remote_ref": "refs/heads/main"},
+    "dev": {"local_ref": DEV_CANONICAL_REF, "remote_ref": DEV_REMOTE_REF},
+}
 REQUIRED_RUNTIME_FILES = {
     "mcd_agent/__init__.py",
     "mcd_agent/daemon.py",
@@ -90,19 +96,53 @@ def _git_commit(source: Path, ref: str) -> str:
     return commit.lower()
 
 
-def _canonical_source_commit(source: Path, requested: str) -> str:
-    head = _git_commit(source, "HEAD")
-    canonical = _git_commit(source, "origin/main")
-    if head != canonical:
+def _remote_branch_commit(source: Path, remote_ref: str) -> str:
+    proc = subprocess.run(
+        ["git", "ls-remote", "origin", remote_ref],
+        cwd=str(source),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "remote ref lookup failed").strip()
+        raise RuntimeError(f"cannot read canonical remote ref {remote_ref}: {detail}")
+    rows = [line.split() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if len(rows) != 1 or len(rows[0]) != 2 or rows[0][1] != remote_ref:
         raise RuntimeError(
-            f"source checkout is not canonical origin/main: HEAD={head} origin/main={canonical}"
+            f"canonical remote ref readback is missing or ambiguous: {remote_ref}"
+        )
+    commit = rows[0][0].lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeError(f"canonical remote ref returned invalid commit: {commit!r}")
+    return commit
+
+
+def _canonical_source_commit(source: Path, requested: str, lane: str = "stable") -> tuple[str, dict[str, str]]:
+    if lane not in LANE_SPECS:
+        raise RuntimeError(f"unsupported release lane: {lane}")
+    spec = LANE_SPECS[lane]
+    head = _git_commit(source, "HEAD")
+    canonical = _git_commit(source, spec["local_ref"])
+    if head != canonical:
+        if lane == "stable":
+            raise RuntimeError(f"source checkout is not canonical origin/main: HEAD={head} origin/main={canonical}")
+        raise RuntimeError(
+            f"source checkout is not canonical Dev ref: HEAD={head} {spec['local_ref']}={canonical}"
+        )
+    remote = _remote_branch_commit(source, spec["remote_ref"])
+    if remote != canonical:
+        raise RuntimeError(
+            f"canonical {lane} remote readback mismatch: {spec['remote_ref']}={remote} local={canonical}"
         )
     requested = str(requested or "").strip().lower()
     if requested and requested != canonical:
         raise RuntimeError(
-            f"source commit mismatch: requested={requested} canonical_origin_main={canonical}"
+            f"source commit mismatch: requested={requested} canonical_{lane}={canonical}"
         )
-    return canonical
+    version = _source_version(source)
+    if lane == "dev" and not re.fullmatch(r"1\.7\.\d+", version):
+        raise RuntimeError(f"Dev canonical lane requires a 1.7.x source version, got {version}")
+    return canonical, {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}
 
 
 def _copy_runtime_resources(source: Path, stage: Path) -> None:
@@ -237,9 +277,9 @@ def _write_deterministic_archive(stage: Path, destination: Path) -> None:
 
 def build(source: Path, destination: Path, *, source_commit: str = "", source_archive_sha256: str = "",
           universal_workload_ref: Path | None = None, universal_workload_archive: Path | None = None,
-          dependency_wheelhouse: Path | None = None) -> Path:
+          dependency_wheelhouse: Path | None = None, lane: str = "stable") -> Path:
     source = source.resolve()
-    source_commit = _canonical_source_commit(source, source_commit)
+    source_commit, lane_metadata = _canonical_source_commit(source, source_commit, lane)
     version = _source_version(source)
     dependency_inputs = _dependency_wheel_inputs(dependency_wheelhouse)
     if (universal_workload_ref is None) != (universal_workload_archive is None):
@@ -315,6 +355,10 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
     receipt_path = destination.with_suffix(destination.suffix + ".receipt.json")
     receipt = {
         "schema": "mcd-runtime-package-receipt-v1",
+        "lane": lane,
+        "canonical_ref": lane_metadata["local_ref"],
+        "remote_ref": lane_metadata["remote_ref"],
+        "remote_readback": "PASS",
         "version": version,
         "archive": destination.name,
         "archive_sha256": _sha256(destination),
@@ -354,6 +398,12 @@ def main() -> int:
     parser.add_argument("--dependency-wheelhouse", type=Path)
     parser.add_argument("--universal-workload-ref", type=Path)
     parser.add_argument("--universal-workload-archive", type=Path)
+    parser.add_argument(
+        "--lane",
+        choices=tuple(LANE_SPECS),
+        default="stable",
+        help="Canonical release lane; stable defaults to origin/main, dev is an explicit 1.7.x lane.",
+    )
     args = parser.parse_args()
     receipt = build(
         args.source,
@@ -363,6 +413,7 @@ def main() -> int:
         dependency_wheelhouse=args.dependency_wheelhouse,
         universal_workload_ref=args.universal_workload_ref,
         universal_workload_archive=args.universal_workload_archive,
+        lane=args.lane,
     )
     print(receipt)
     return 0
