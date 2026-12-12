@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from mcd_agent.mcc_transport import mcc_request
+from mcd_agent.operation_support import collect_operation_support
 
 from dataclasses import asdict
 from datetime import timezone, datetime
@@ -3168,6 +3169,7 @@ class MCCStatePusher:
                 "scope": "php_fpm_mysql_nginx_redis_os",
             },
             "runtime_overrides": _runtime_overrides_for_state_push(self.cfg),
+            "operation_support": collect_operation_support(self.cfg),
             "maintenance_state": collect_maintenance_state(self.cfg),
             "config_state": {
                 "path": self.cfg.config_file_path,

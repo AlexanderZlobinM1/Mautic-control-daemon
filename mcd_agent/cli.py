@@ -2554,6 +2554,14 @@ def _build_parser() -> argparse.ArgumentParser:
     composer_executor.add_argument("--request-sha256", default="", help="SHA-256 of the exact request file bytes")
     composer_executor.add_argument("--json", action="store_true")
 
+    support = sub.add_parser("operation-support", help="Describe actual ready local operation handlers")
+    support.add_argument("--config", default=default_cfg)
+    support.add_argument("--operation")
+    support.add_argument("--instance-uid")
+    support.add_argument("--expected-root")
+    support.add_argument("--expected-domain")
+    support.add_argument("--json", action="store_true")
+
     img = sub.add_parser("mautic-image", help="Install a Mautic instance from an MCC image")
     img.add_argument("--config", default=default_cfg)
     img.add_argument("op", choices=["install"], nargs="?", default="install")
@@ -3054,6 +3062,19 @@ def main() -> int:
         if note:
             print(f"NOTICE: {note}")
         return _run_interactive_hub(cfg, None, False)
+
+    if args.cmd == "operation-support":
+        from mcd_agent.operation_support import collect_operation_support, local_runtime_context
+        try:
+            cfg = local_runtime_context(args.config)
+            result = collect_operation_support(cfg, operation=args.operation, instance_uid=args.instance_uid,
+                                               expected_root=args.expected_root, expected_domain=args.expected_domain)
+        except (OSError, ValueError, TypeError):
+            result = {"schema": "mcd-operation-support-v1", "contract_version": "1.0", "status": "failed",
+                      "complete": True, "scope": "instance" if args.instance_uid is not None else "host",
+                      "instance": None, "operations": [], "errors": ["operation_support_config_unavailable"]}
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+        return 0 if result["status"] == "ok" and (args.operation is None or result["operations"]) else 1
 
     if args.cmd == "nginx-baseline":
         payload = default_stub_operation(apply=args.op == "apply")

@@ -1,0 +1,420 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mcd-operation-support-v1",
+  "title": "Actual local MCD operation support",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "status",
+    "complete",
+    "operations",
+    "errors",
+    "scope",
+    "instance"
+  ],
+  "properties": {
+    "schema": {
+      "const": "mcd-operation-support-v1"
+    },
+    "contract_version": {
+      "const": "1.0"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "failed"
+      ]
+    },
+    "complete": {
+      "const": true
+    },
+    "operations": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "$ref": "#/$defs/operation"
+      }
+    },
+    "errors": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,127}$"
+      }
+    },
+    "scope": {
+      "enum": [
+        "host",
+        "instance"
+      ]
+    },
+    "instance": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/instance"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "operations": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "scope": {
+            "const": "host"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "instance": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "scope": {
+            "const": "instance"
+          },
+          "status": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "instance": {
+            "$ref": "#/$defs/instance"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "flag",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "flag": {
+          "type": "string",
+          "pattern": "^--[a-z][a-z0-9-]{0,63}$"
+        },
+        "type": {
+          "enum": [
+            "string",
+            "path",
+            "semver",
+            "reference",
+            "url",
+            "boolean"
+          ]
+        }
+      }
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tokens",
+        "inputs",
+        "fixed_arguments",
+        "metadata_arguments"
+      ],
+      "properties": {
+        "tokens": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9:_-]{0,63}$"
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "required",
+            "optional"
+          ],
+          "properties": {
+            "required": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/input"
+              }
+            },
+            "optional": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/input"
+              }
+            }
+          }
+        },
+        "fixed_arguments": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "pattern": "^[^\\u0000]+$"
+          }
+        },
+        "metadata_arguments": {
+          "type": "array",
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "flag",
+              "value"
+            ],
+            "properties": {
+              "flag": {
+                "const": "--scenario-catalog-sha256"
+              },
+              "value": {
+                "$ref": "#/$defs/digest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "native_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "handler"
+      ],
+      "properties": {
+        "handler": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$",
+          "maxLength": 256
+        }
+      }
+    },
+    "scenario_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario_id",
+        "scenario_revision",
+        "catalog_sha256",
+        "rules_sha256",
+        "executable_sha256",
+        "bundle_manifest_sha256"
+      ],
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,127}$"
+        },
+        "scenario_revision": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "catalog_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "rules_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "executable_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "bundle_manifest_sha256": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation_id",
+        "provider",
+        "command",
+        "binding",
+        "context"
+      ],
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.:-]{0,127}$"
+        },
+        "provider": {
+          "enum": [
+            "native",
+            "scenario"
+          ]
+        },
+        "command": {
+          "$ref": "#/$defs/command"
+        },
+        "binding": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/native_binding"
+            },
+            {
+              "$ref": "#/$defs/scenario_binding"
+            }
+          ]
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input_defaults",
+            "receipt"
+          ],
+          "properties": {
+            "input_defaults": {
+              "type": "object",
+              "maxProperties": 128,
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 4096
+              }
+            },
+            "receipt": {
+              "type": "object",
+              "maxProperties": 64
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "native"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/native_binding"
+              },
+              "command": {
+                "properties": {
+                  "metadata_arguments": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "scenario"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/scenario_binding"
+              },
+              "command": {
+                "properties": {
+                  "fixed_arguments": {
+                    "maxItems": 0
+                  },
+                  "metadata_arguments": {
+                    "minItems": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "instance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_uid",
+        "application_root",
+        "primary_domain",
+        "source_version",
+        "install_type"
+      ],
+      "properties": {
+        "instance_uid": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "application_root": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "primary_domain": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "source_version": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "install_type": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    }
+  }
+}

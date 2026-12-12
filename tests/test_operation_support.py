@@ -1,0 +1,111 @@
+import json
+import sys
+from copy import deepcopy
+
+from mcd_agent.operation_support import NativeOperation, collect_operation_support
+
+
+def test_native_support_is_backed_by_the_real_handler_and_accepted_cli():
+    from mcd_agent.cli import _build_parser
+    result = collect_operation_support(None)
+    assert result["status"] == "ok" and result["complete"] is True
+    row = result["operations"][0]
+    assert row["operation_id"] == "mautic-image-install:fresh_install" and row["provider"] == "native"
+    assert row["binding"] == {"handler": "mcd_agent.mautic_image_install:install_from_image"}
+    command = row["command"]
+    argv = command["tokens"] + command["fixed_arguments"]
+    for item in command["inputs"]["required"] + command["inputs"]["optional"]:
+        argv.append(item["flag"])
+        if item["type"] != "boolean":
+            argv.append("fixture")
+    args = _build_parser().parse_args(argv)
+    assert args.instance_uid == "fixture" and args.instance_code == "fixture"
+    assert args.own_mail and args.no_certbot and args.yes
+    assert command["metadata_arguments"] == []
+
+
+def test_native_registry_has_no_scenario_provider_or_loader():
+    from mcd_agent import operation_support_providers as providers
+    assert not hasattr(providers, "scenario_operations")
+    assert collect_operation_support(None)["operations"][0]["provider"] == "native"
+
+
+def test_missing_native_handler_is_not_support():
+    row = NativeOperation("mautic-image-install:fresh_install", None, {})
+    result = collect_operation_support(None, native=[row])
+    assert result["operations"] == []
+    assert result["errors"] == ["operation_support_native_handler_invalid"]
+
+
+def test_duplicate_native_registration_does_not_choose_a_fallback():
+    from mcd_agent.operation_support_providers import native_operations
+    row = native_operations()[0]
+    result = collect_operation_support(None, native=[row, row])
+    assert result["operations"] == [] and result["errors"] == ["operation_support_ambiguous"]
+
+
+def test_native_input_metadata_cannot_override_executor_flags():
+    from mcd_agent.operation_support_providers import native_operations
+    original = native_operations()[0]
+    command = deepcopy(original.command)
+    command["inputs"]["required"][0]["flag"] = "--config"
+    row = NativeOperation(original.operation_id, original.handler, command)
+    assert collect_operation_support(None, native=[row])["operations"] == []
+
+
+def test_unknown_operation_is_explicitly_not_supported():
+    result = collect_operation_support(None, operation="not_installed")
+    assert result["operations"] == [] and result["errors"] == ["operation_not_supported"]
+
+
+def test_native_discovery_cli_does_not_migrate_or_recover_config(tmp_path, monkeypatch, capsys):
+    from mcd_agent import cli
+    config = tmp_path / "operator.toml"
+    raw = b"[legacy]\noperator_value = true\n"
+    config.write_bytes(raw)
+    monkeypatch.setattr(cli, "load_config", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no config mutation")))
+    monkeypatch.setattr(sys, "argv", ["mcd-cli", "operation-support", "--config", str(config), "--json"])
+    assert cli.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["operations"][0]["provider"] == "native"
+    assert config.read_bytes() == raw
+
+
+def _scoped_fixture(tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+    root = tmp_path / "selected"
+    root.mkdir()
+    db = tmp_path / "state.db"
+    connection = sqlite3.connect(db)
+    connection.execute("CREATE TABLE instances (instance_uid TEXT,root TEXT,primary_domain TEXT,install_type TEXT,runtime TEXT,runtime_capabilities_json TEXT)")
+    connection.execute("INSERT INTO instances VALUES (?,?,?,?,?,?)", ("selected",str(root),"selected.example.invalid","composer","host","[]"))
+    connection.commit()
+    connection.close()
+    return SimpleNamespace(state_db_path=str(db)),root
+
+
+def test_scoped_upgrade_uses_actual_native_handler_and_inventory_root(tmp_path, monkeypatch):
+    from mcd_agent import mautic_version_cache
+    from mcd_agent.cli import _build_parser
+    monkeypatch.setattr(mautic_version_cache, "read_mautic_version_evidence_read_only", lambda _: {"version":"7.2.3"})
+    cfg,root = _scoped_fixture(tmp_path)
+    before = __import__("pathlib").Path(cfg.state_db_path).read_bytes()
+    report = collect_operation_support(cfg,instance_uid="selected",expected_root=str(root),expected_domain="selected.example.invalid")
+    assert report["scope"] == "instance"
+    row, = report["operations"]
+    assert row["operation_id"] == "mautic-upgrade:apply"
+    assert row["binding"]["handler"] == "mcd_agent.mautic_upgrade:run_upgrade_apply"
+    assert row["command"]["fixed_arguments"][-2:] == ["--root",str(root)]
+    argv = row["command"]["tokens"] + row["command"]["fixed_arguments"] + ["--target","7.2.4"]
+    parsed = _build_parser().parse_args(argv)
+    assert parsed.root == str(root) and parsed.target == "7.2.4" and parsed.op == "apply"
+    assert __import__("pathlib").Path(cfg.state_db_path).read_bytes() == before
+    assert not list(tmp_path.glob("*secrets*"))
+
+
+def test_scoped_missing_or_mismatch_never_falls_back_to_host_support(tmp_path):
+    cfg,root = _scoped_fixture(tmp_path)
+    for query in ({"instance_uid":"missing"},{"instance_uid":"selected","expected_root":str(tmp_path/"neighbor")},{"instance_uid":"selected","expected_domain":"neighbor.example.invalid"}):
+        report = collect_operation_support(cfg,**query)
+        assert report["status"] == "failed" and report["operations"] == []
