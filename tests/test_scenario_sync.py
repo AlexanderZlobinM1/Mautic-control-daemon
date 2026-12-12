@@ -349,3 +349,88 @@ def test_sync_transaction_can_start_during_runtime_file_walk(tmp_path, monkeypat
     destination.mkdir()
     assert self_update._preserve_runtime_cache(runtime, destination) == []
     assert list(destination.iterdir()) == []
+
+
+def _next_publication(package, version, scenario_id="mautic-upgrade"):
+    payload = _payload(package)
+    row = payload["scenarios"][0]
+    row.update(id=scenario_id, version=version,
+               download_url=f"https://mcc.example/api/v1/agent/scenarios/debian/{scenario_id}/{version}/artifact")
+    row["package"]["file"] = f"{scenario_id}-{version}.sh"
+    projection = scenario_sync._manifest_projection(family="debian", rows=[row])
+    payload["manifest_sha256"] = "sha256:" + hashlib.sha256(scenario_sync._canonical(projection)).hexdigest()
+    return payload
+
+
+def test_auto_updates_only_new_revisions_and_absent_publication_keeps_local_selection(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    objects = {}
+    def download(_cfg, row, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(objects[scenario_sync._raw_sha(row["package"]["sha256"])])
+    monkeypatch.setattr(scenario_sync, "_download", download)
+    for payload in (_next_publication(b"old", "7.2.3"), _next_publication(b"new", "7.2.4"), _next_publication(b"other", "1.0.0", "other")):
+        objects[scenario_sync._raw_sha(payload["scenarios"][0]["package"]["sha256"])] = {"7.2.3": b"old", "7.2.4": b"new", "1.0.0": b"other"}[payload["scenarios"][0]["version"]]
+        receipt = scenario_sync.apply_sync(cfg, payload)
+        assert receipt["status"] == "activated", receipt
+    runtime = scenario_sync.read_runtime(cfg)
+    assert {(row["id"], row["version"]) for row in runtime["scenarios"]} == {("mautic-upgrade", "7.2.4"), ("other", "1.0.0")}
+    # Publishing an older revision is not a request to downgrade the local cache.
+    older = _next_publication(b"old", "7.2.3")
+    assert scenario_sync.apply_sync(cfg, older)["status"] == "activated"
+    assert {row["version"] for row in scenario_sync.read_runtime(cfg)["scenarios"] if row["id"] == "mautic-upgrade"} == {"7.2.4"}
+
+
+def test_host_scenario_hold_keeps_current_bytes_without_fetch_and_unhold_updates(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    old = _next_publication(b"old", "7.2.3")
+    new = _next_publication(b"new", "7.2.4")
+    fetched = []
+    def download(_cfg, row, destination):
+        fetched.append(row["version"])
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"old" if row["version"] == "7.2.3" else b"new")
+    monkeypatch.setattr(scenario_sync, "_download", download)
+    assert scenario_sync.apply_sync(cfg, old)["status"] == "activated"
+    cfg.scenario_update_holds = ["mautic-upgrade"]
+    held = scenario_sync.apply_sync(cfg, new)
+    assert held["status"] == "activated" and fetched == ["7.2.3"]
+    runtime = scenario_sync.read_runtime(cfg)
+    assert runtime["scenarios"][0]["version"] == "7.2.3"
+    assert runtime["publication_manifest_sha256"] == new["manifest_sha256"]
+    assert runtime["update_policy"] == {"default": "auto", "held": ["mautic-upgrade"]}
+    assert scenario_sync.apply_sync(cfg, new)["status"] == "already_current"
+    cfg.scenario_update_holds = []
+    assert "publication_manifest_sha256" not in scenario_sync.read_runtime(cfg)
+    assert scenario_sync.apply_sync(cfg, new)["status"] == "activated"
+    assert scenario_sync.read_runtime(cfg)["scenarios"][0]["version"] == "7.2.4"
+    assert fetched == ["7.2.3", "7.2.4"]
+
+
+def test_hold_without_local_copy_does_not_claim_loaded_support_or_download(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    cfg.scenario_update_holds = ["mautic-upgrade"]
+    monkeypatch.setattr(scenario_sync, "_download", lambda *_: (_ for _ in ()).throw(AssertionError("held scenario must not download")))
+    assert scenario_sync.apply_sync(cfg, _next_publication(b"new", "7.2.4"))["status"] == "activated"
+    runtime = scenario_sync.read_runtime(cfg)
+    assert runtime["scenarios"] == [] and runtime["update_policy"]["held"] == ["mautic-upgrade"]
+
+
+def test_hold_is_an_existing_host_runtime_setting_and_does_not_change_other_values():
+    from dataclasses import dataclass, field
+    import pytest
+    from mcd_agent.config import apply_runtime_overrides, runtime_effective_map, runtime_supported_keys
+    @dataclass(frozen=True)
+    class Settings:
+        scenario_update_holds: list[str] = field(default_factory=list)
+        php_bin: str = "/operator/php"
+    before = Settings()
+    after, applied, unsupported, blocked = apply_runtime_overrides(before, {"scenario_update_holds": ["one", "one", "two"]})
+    assert applied == ["scenario_update_holds"] and unsupported == blocked == []
+    assert before.scenario_update_holds == [] and after.scenario_update_holds == ["one", "two"]
+    assert after.php_bin == before.php_bin
+    assert runtime_effective_map(after)["scenario_update_holds"] == ["one", "two"]
+    assert "scenario_update_holds" in runtime_supported_keys()
+    for invalid in ("one", ["../escape"], [None]):
+        with pytest.raises(ValueError, match="scenario_update_holds_invalid"):
+            apply_runtime_overrides(before, {"scenario_update_holds": invalid})

@@ -916,6 +916,7 @@ class AgentConfig:
     # load time and become one safe effective start at admission.
     segment_retry_count: int = 2
     universal_workload_resource_ref: dict[str, Any] | None = None
+    scenario_update_holds: list[str] = field(default_factory=list)
 
 
 PROFILE_MANAGED_RUNTIME_KEYS = (
@@ -2275,6 +2276,7 @@ def runtime_effective_map(cfg: AgentConfig) -> dict[str, Any]:
 
 
 _RUNTIME_TO_ATTR: dict[str, str] = {
+    "scenario_update_holds": "scenario_update_holds",
     "universal_workload_resource_ref": "universal_workload_resource_ref",
     "php_bin": "php_bin",
     "mautic_run_as_user": "mautic_run_as_user",
@@ -2649,7 +2651,11 @@ def _reapply_manual_runtime_overrides(cfg: AgentConfig, runtime: dict[str, Any])
         if attr in _RUNTIME_NULLABLE_ATTRS and (raw_value is None or raw_value == ""):
             updates[attr] = None
             continue
-        if isinstance(current, bool):
+        if attr == "scenario_update_holds":
+            if not isinstance(raw_value, list) or len(raw_value) > 512 or any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", item) for item in raw_value):
+                raise ValueError("scenario_update_holds_invalid")
+            updates[attr] = sorted(set(raw_value))
+        elif isinstance(current, bool):
             updates[attr] = bool(raw_value)
         elif isinstance(current, int):
             if attr == "instance_size_refresh_interval_sec":

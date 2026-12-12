@@ -2534,6 +2534,14 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     )
     image_compatibility_capability.add_argument("--json", action="store_true")
 
+    support = sub.add_parser("operation-support", help="Describe actual ready local operation handlers")
+    support.add_argument("--config", default=default_cfg)
+    support.add_argument("--operation")
+    support.add_argument("--instance-uid")
+    support.add_argument("--expected-root")
+    support.add_argument("--expected-domain")
+    support.add_argument("--json", action="store_true")
+
     img = sub.add_parser("mautic-image", help="Install a Mautic instance from an MCC image")
     img.add_argument("--config", default=default_cfg)
     img.add_argument("op", choices=["install"], nargs="?", default="install")
@@ -3074,7 +3082,7 @@ def main() -> int:
         # Parser construction must stay side-effect free for ordinary CLI
         # commands.  A dynamic registry is available only when an existing
         # local config explicitly identifies the runtime catalog.
-        if dynamic_config_path.is_file():
+        if dynamic_config_path.is_file() and normalized_argv[:1] != ["operation-support"]:
             dynamic_config = load_config(str(dynamic_config_path), allow_recover_from_mcc=False)
             pin = _dynamic_scenario_pin(normalized_argv)
             dynamic_rules = load_local_command_rules(dynamic_config, expected_catalog_sha256=pin) if pin is not None else load_local_command_rules(dynamic_config)
@@ -3127,6 +3135,19 @@ def main() -> int:
         if note:
             print(f"NOTICE: {note}")
         return _run_interactive_hub(cfg, None, False)
+
+    if args.cmd == "operation-support":
+        from mcd_agent.operation_support import collect_operation_support, local_runtime_context
+        try:
+            cfg = local_runtime_context(args.config)
+            result = collect_operation_support(cfg, operation=args.operation, instance_uid=args.instance_uid,
+                                               expected_root=args.expected_root, expected_domain=args.expected_domain)
+        except (OSError, ValueError, TypeError):
+            result = {"schema": "mcd-operation-support-v1", "contract_version": "1.0", "status": "failed",
+                      "complete": True, "scope": "instance" if args.instance_uid is not None else "host",
+                      "instance": None, "operations": [], "errors": ["operation_support_config_unavailable"]}
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+        return 0 if result["status"] == "ok" and (args.operation is None or result["operations"]) else 1
 
     if args.cmd == "nginx-baseline":
         options = {"cache_dir": args.cache_dir} if args.cache_dir else {}

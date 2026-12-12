@@ -76,6 +76,7 @@ from mcd_agent.message_queue import collect_message_queue_snapshot
 from mcd_agent.runtime_overrides import local_runtime_overrides
 from mcd_agent.scenario_sync import apply_sync as apply_scenario_sync
 from mcd_agent.scenario_sync import read_runtime as read_scenario_runtime
+from mcd_agent.operation_support import collect_operation_support
 from mcd_agent.state_backend import (
     mark_outbound_event_mysql,
     mark_state_snapshot_push_result_mysql,
@@ -2946,6 +2947,7 @@ class MCCStatePusher:
             },
             "runtime_overrides": _runtime_overrides_for_state_push(self.cfg),
             "scenario_runtime": read_scenario_runtime(self.cfg),
+            "operation_support": collect_operation_support(self.cfg),
             "maintenance_state": collect_maintenance_state(self.cfg),
             "config_state": {
                 "path": self.cfg.config_file_path,

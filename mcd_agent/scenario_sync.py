@@ -1,6 +1,6 @@
 """Consume the corporate MCC scenario catalog through the normal state push.
 
-MCC owns publication and applicability.  MCD owns authenticated retrieval,
+MCC owns publication. MCD owns local applicability, authenticated retrieval,
 integrity verification, local activation and execution.  This module only
 handles the durable runtime catalog; it never executes a scenario.
 """
@@ -98,10 +98,10 @@ def runtime_root(config: Any) -> Path:
     return install_dir / "runtime" / RUNTIME_DIRECTORY
 
 
-def _runtime_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _runtime_rows(payload: Mapping[str, Any], *, allow_empty: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     raw_rows = payload.get("scenarios")
-    if not isinstance(raw_rows, list) or not raw_rows:
+    if not isinstance(raw_rows, list) or not raw_rows and not allow_empty:
         raise ScenarioSyncError("scenario_sync_scenarios_invalid")
     seen: set[tuple[str, str]] = set()
     for raw in raw_rows:
@@ -271,7 +271,7 @@ def read_runtime(config: Any, *, verify_objects: bool = True) -> dict[str, Any]:
             "replace": True,
             "manifest_sha256": value.get("manifest_sha256"),
             "scenarios": [dict(row, download_url="https://invalid.invalid") for row in value.get("scenarios", [])],
-        })
+        }, allow_empty=True)
         manifest = _manifest_projection(family=family, rows=rows)
         expected = "sha256:" + _sha256(_canonical(manifest))
         if str(value.get("manifest_sha256") or "").lower() != expected:
@@ -281,7 +281,12 @@ def read_runtime(config: Any, *, verify_objects: bool = True) -> dict[str, Any]:
                 return {}
             if row.get("scenario_catalog_integrity") and not _closure_matches(root, row):
                 return {}
-        return {**manifest, "manifest_sha256": expected}
+        result = {**manifest, "manifest_sha256": expected,
+                  "update_policy": {"default": "auto", "held": _update_holds(config)}}
+        policy = value.get("update_policy")
+        if policy == result["update_policy"] and value.get("publication_manifest_sha256"):
+            result["publication_manifest_sha256"] = "sha256:" + _raw_sha(value["publication_manifest_sha256"])
+        return result
     except (OSError, ValueError, TypeError, KeyError, JSONDecodeError, ScenarioSyncError):
         return {}
 
@@ -470,15 +475,46 @@ def _matching_cached_bytes(root: Path, row: Mapping[str, Any]) -> Path | None:
         return None
 
 
+def _update_holds(config: Any) -> list[str]:
+    values = getattr(config, "scenario_update_holds", [])
+    if not isinstance(values, list) or len(values) > 512 or any(
+        not isinstance(item, str) or not _NAME_RE.fullmatch(item) for item in values
+    ):
+        raise ScenarioSyncError("scenario_update_holds_invalid")
+    return sorted(set(values))
+
+
 def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
     """Validate, fetch and atomically activate one MCC runtime catalog."""
     try:
         family, manifest_sha, rows = _validate_sync(config, value)
+        holds = _update_holds(config)
         current = read_runtime(config)
-        if current.get("manifest_sha256") == manifest_sha:
+        policy = {"default": "auto", "held": holds}
+        if (current.get("publication_manifest_sha256") == manifest_sha or
+            current.get("manifest_sha256") == manifest_sha and not holds):
             receipt = {"schema": "mcd-scenario-sync-receipt-v1", "status": "already_current", "manifest_sha256": manifest_sha, "family": family}
             _write_receipt(config, receipt)
             return receipt
+        previous = current.get("scenarios", [])
+        incoming_ids = {row["id"] for row in rows}
+        # A publication is an update offer, never a cache deletion list.
+        # Held and unpublished local selections keep their verified bytes.
+        previous_by_id = {row["id"]: row for row in previous}
+        kept_ids = {row["id"] for row in previous if row["id"] in holds or row["id"] not in incoming_ids}
+        for row in rows:
+            old = previous_by_id.get(row["id"])
+            if old and row["id"] not in holds and old["version"] == row["version"] and (
+                _manifest_projection(family=family, rows=[old]) != _manifest_projection(family=family, rows=[row])
+            ):
+                raise ScenarioSyncError("scenario_sync_revision_conflict")
+            if old and tuple(map(int, old["version"].split("."))) >= tuple(map(int, row["version"].split("."))):
+                kept_ids.add(row["id"])
+        retained = [row for row in previous if row["id"] in kept_ids]
+        incoming = [row for row in rows if row["id"] not in holds and row["id"] not in kept_ids]
+        effective = retained + incoming
+        effective_manifest = _manifest_projection(family=family, rows=effective)
+        effective_sha = "sha256:" + _sha256(_canonical(effective_manifest))
         root = runtime_root(config)
         parent = root.parent
         parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -492,7 +528,7 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
         downloaded: list[str] = []
         try:
             current_root = root
-            for row in rows:
+            for row in incoming:
                 destination = _package_path(stage, row)
                 current_path = _cached_package(current_root, row)
                 if current_path is not None:
@@ -504,7 +540,8 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
                     downloaded.append(f"{row['id']}@{row['version']}")
                 if row.get("scenario_catalog_integrity"):
                     _sync_closure(config, row, stage)
-            manifest = {**_manifest_projection(family=family, rows=rows), "manifest_sha256": manifest_sha}
+            manifest = {**effective_manifest, "manifest_sha256": effective_sha,
+                        "publication_manifest_sha256": manifest_sha, "update_policy": policy}
             manifest_path = stage / "manifest.json"
             manifest_path.write_bytes(_canonical(manifest) + b"\n")
             os.chmod(manifest_path, 0o600)
@@ -514,7 +551,9 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
             os.replace(stage, root)
             if old.exists():
                 shutil.rmtree(old)
-            receipt = {"schema": "mcd-scenario-sync-receipt-v1", "status": "activated", "manifest_sha256": manifest_sha, "family": family, "cached": cached, "downloaded": downloaded}
+            receipt = {"schema": "mcd-scenario-sync-receipt-v1", "status": "activated", "manifest_sha256": manifest_sha,
+                       "effective_manifest_sha256": effective_sha, "update_policy": policy,
+                       "family": family, "cached": cached, "downloaded": downloaded}
             _write_receipt(config, receipt)
             return receipt
         finally:

@@ -7,6 +7,10 @@ MCD 1.6 retains its native in-code implementation; never introduce a scenario
 dependency or port the 1.7 external execution architecture into the 1.6 line.
 Shared fixes preserve equivalent behavior and receipts across both lines.
 
+Operation availability and dispatch follow the operator rule in
+[PROJECT_TASK_ROUTING_v1.md:1264](/Users/azlobin/Documents/Projects/sales-snap-control-contracts/PROJECT_TASK_ROUTING_v1.md:1264).
+Keep that routing contract authoritative; do not duplicate its matrix here.
+
 MCD retains its own agent logic and launches direct Mautic commands/management
 itself. Preserve scheduler, task queue, process supervision, progress, receipts
 and working CLI/MCC/standalone/commercial behavior. Do not remove these under a
