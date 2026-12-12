@@ -26229,16 +26229,19 @@ def run_loop(
                 for comp in components:
                     if comp not in {"php_fpm", "php-fpm", "mysql", "apt", "wazuh", "mautic_db_indexes", "mautic-db-indexes", "db_indexes", "db-indexes"}:
                         continue
-                    # Automatic service-profile runs are advisory only. Writing
-                    # host configs or changing packages requires an explicit
-                    # operator command through mcd-cli service-profile
-                    # apply/rescan.
-                    res = service_profiles_apply_once(config, component=comp, dry_run=True)
+                    # Legacy policies remain advisory. The native supported
+                    # next_start mode may write validated config, never activate
+                    # a running service. Selection uses the same fetched policy.
+                    res = service_profiles_apply_once(config, component=comp, dry_run=True, automatic_next_start=True)
+                    applied_receipt = res.get("apply")
+                    if (comp == "mysql" and isinstance(applied_receipt, dict)
+                            and applied_receipt.get("schema") == "mcd-mysql-profile-apply-v1"):
+                        store.put_runtime_sync("service_profile:mysql:next_start", applied_receipt)
                     status = str(res.get("status", "")).strip().lower()
                     if status == "ok":
                         applied = res.get("apply")
                         if isinstance(applied, dict):
-                            logging.info("service-profile %s advisory check: %s", comp, applied.get("status", "ok"))
+                            logging.info("service-profile %s check: %s", comp, applied.get("status", "ok"))
                     elif status == "skipped":
                         logging.info("service-profile %s skipped: %s", comp, res.get("reason", "-"))
                     else:

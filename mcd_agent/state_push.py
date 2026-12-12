@@ -286,6 +286,19 @@ def _hash_payload(payload: dict[str, Any]) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def _mysql_profile_next_start_state(runtime_store: Any) -> dict[str, Any]:
+    from mcd_agent.mysql_profile_next_start import CAPABILITY
+    last_apply = None
+    if runtime_store is not None:
+        try:
+            cached = runtime_store.get_runtime_sync("service_profile:mysql:next_start")
+            if isinstance(cached, dict) and cached.get("schema") == "mcd-mysql-profile-apply-v1":
+                last_apply = cached
+        except Exception:
+            pass
+    return {"capabilities": [CAPABILITY], "last_apply": last_apply}
+
+
 def stable_change_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Return payload copy used for change detection, without volatile sample timestamps."""
     out = dict(payload)
@@ -3167,6 +3180,7 @@ class MCCStatePusher:
             "hardware_service_profile": {
                 "name": str(getattr(self.cfg, "hardware_profile_name", "auto") or "auto").strip().lower(),
                 "scope": "php_fpm_mysql_nginx_redis_os",
+                "mysql": _mysql_profile_next_start_state(self.runtime_store),
             },
             "runtime_overrides": _runtime_overrides_for_state_push(self.cfg),
             "operation_support": collect_operation_support(self.cfg),

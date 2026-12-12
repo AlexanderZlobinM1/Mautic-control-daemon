@@ -78,6 +78,15 @@ def fetch_service_profile(cfg: AgentConfig, component: str) -> dict[str, Any]:
         "configured_host_name": str(ident.get("configured_host_name") or ""),
         "agent_version": __version__,
     }
+    if comp == "mysql":
+        from mcd_agent.mysql_profile_next_start import CAPABILITY, collect_runtime_facts
+        payload["service_profile_capabilities"] = []
+        try:
+            payload["mysql_runtime_facts"] = collect_runtime_facts()
+            payload["service_profile_capabilities"] = [CAPABILITY]
+        except Exception:
+            # Missing/ambiguous server facts never become invented defaults.
+            pass
     url = base + f"/api/v1/agent/service-profile/{comp.replace('_', '-')}"
     try:
         out = _post_json(url, payload, cfg.mcc_token, timeout_sec=12)
@@ -109,7 +118,7 @@ def fetch_wazuh_profile(cfg: AgentConfig) -> dict[str, Any]:
 
 def _service_profile_apply_outcome(applied: dict[str, Any]) -> tuple[str, str | None]:
     status = str(applied.get("status") or "").strip().lower()
-    if status in {"applied", "planned", "noop", "disabled", "ok", "already_present"}:
+    if status in {"applied", "planned", "pending", "noop", "disabled", "ok", "already_present"}:
         return "ok", None
     if status in {"skipped", "deferred"}:
         return "skipped", str(applied.get("reason") or status or "skipped")
@@ -912,6 +921,11 @@ def apply_php_fpm_profile(cfg: AgentConfig, profile: dict[str, Any], *, dry_run:
 
 
 def apply_mysql_profile(cfg: AgentConfig, profile: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    if "apply_mode" in profile:
+        if profile.get("apply_mode") != "next_start":
+            return {"status": "error", "reason": "mysql_profile_apply_mode_unsupported"}
+        from mcd_agent.mysql_profile_next_start import apply_next_start
+        return apply_next_start(cfg, profile, dry_run=dry_run)
     if os.geteuid() != 0:
         raise RuntimeError("service-profile apply requires root")
 
@@ -1012,7 +1026,10 @@ def service_profiles_apply_once(
     dry_run: bool = False,
     force_apt_repo_rescan: bool = False,
     allow_cluster_db_maintenance: bool = False,
+    automatic_next_start: bool = False,
 ) -> dict[str, Any]:
+    if automatic_next_start and not dry_run:
+        return {"status": "error", "reason": "service_profile_automatic_mode_invalid"}
     comp = (component or "php_fpm").strip().lower().replace("-", "_")
     if comp not in {"php_fpm", "mysql", "apt", "wazuh", "docker", "mautic_db_indexes", "db_indexes"}:
         return {"status": "skipped", "reason": f"unsupported component: {component}"}
@@ -1048,7 +1065,10 @@ def service_profiles_apply_once(
     if comp == "php_fpm":
         applied = apply_php_fpm_profile(cfg, profile, dry_run=dry_run)
     elif comp == "mysql":
-        applied = apply_mysql_profile(cfg, profile, dry_run=dry_run)
+        # Fetch exactly once: policy cannot change to a legacy live-apply
+        # between a separate advisory fetch and an automatic write.
+        mysql_dry_run = dry_run and not (automatic_next_start and profile.get("apply_mode") == "next_start")
+        applied = apply_mysql_profile(cfg, profile, dry_run=mysql_dry_run)
     elif comp == "wazuh":
         applied = apply_wazuh_profile(profile, cfg, dry_run=dry_run)
     else:

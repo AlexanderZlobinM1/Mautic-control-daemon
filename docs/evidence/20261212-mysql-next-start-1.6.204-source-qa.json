@@ -1,0 +1,26 @@
+{
+  "schema": "mcd-service-profile-next-start-source-qa-v1",
+  "version": "1.6.204",
+  "line": "native",
+  "full_suite": {
+    "passed": 2696,
+    "skipped": 72,
+    "warnings": 8,
+    "subtests_passed": 154,
+    "log_sha256": "13469a1a0339a190bdb5eded3b23bc08284112ab9576d7569eeb9b419e2d5952"
+  },
+  "focused_checks": 53,
+  "release_regression": "PASS",
+  "compileall": "PASS",
+  "diff_check": "PASS",
+  "customer_host_calls": 0,
+  "mysql_runtime_mutations": 0,
+  "service_restarts": 0,
+  "service_reloads": 0,
+  "actual_running_mysql_acceptance": false,
+  "effective_receipt": "unverified; pending next ordinary start",
+  "proof_limit": "local parser/option-file/persisted-data fixtures and generic external process/cache tests; no actual DB operational start or service command-line override attestation",
+  "automatic_path": "one fetched profile; legacy advisory; only next_start conditional validated config write",
+  "architecture": "native implementation only",
+  "datadir_space": "actual parsed absolute datadir statvfs only; unknown omitted"
+}
