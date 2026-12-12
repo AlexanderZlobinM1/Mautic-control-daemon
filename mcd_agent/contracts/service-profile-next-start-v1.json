@@ -1,0 +1,105 @@
+{
+  "schema": "mcd-service-profile-next-start-contract-v1",
+  "native_minimum_agent_version": "1.6.204",
+  "external_observation_minimum_agent_version": "1.7.104",
+  "request": {
+    "service_profile_capabilities": "actual implementation or locally integrity-bound artifact observations only",
+    "mysql_runtime_facts": {
+      "required": [
+        "engine",
+        "engine_version",
+        "storage_kind",
+        "cpu_count",
+        "ram_mb"
+      ],
+      "optional": [
+        "datadir_free_mb"
+      ]
+    },
+    "generic_observation_capability": "service-profile-runtime-observations-v1"
+  },
+  "profile": {
+    "apply_mode": "next_start",
+    "expected_server_fields": [
+      "engine",
+      "engine_version"
+    ],
+    "observation_bootstrap": {
+      "apply_mode": "next_start",
+      "observation_only": true
+    },
+    "semantic_capability": "mysql-profile-next-start-v1"
+  },
+  "observation": {
+    "schema": "mcd-service-profile-runtime-observation-v1",
+    "status": "ok",
+    "component": "mysql",
+    "facts": "flat bounded JSON scalar dictionary; actual observations, unknown values remain unknown",
+    "capabilities": [
+      "mysql-profile-next-start-v1"
+    ]
+  },
+  "local_binding": [
+    "host",
+    "component",
+    "artifact.key",
+    "artifact.sha256",
+    "artifact.entrypoint",
+    "receipt_sha256",
+    "observed_at_utc"
+  ],
+  "cache_key": "service_profile:{component}:runtime_observation",
+  "receipt": {
+    "schema": "mcd-mysql-profile-apply-v1",
+    "status": [
+      "planned",
+      "pending",
+      "error",
+      "skipped"
+    ],
+    "desired": [
+      "profile_sha256",
+      "config_sha256",
+      "file",
+      "values"
+    ],
+    "pending": [
+      "required",
+      "reason"
+    ],
+    "effective": {
+      "status": "unverified",
+      "values": null,
+      "observed_at": null,
+      "proof": null
+    },
+    "validation_scope": "startup option files and persisted-variable precedence; not operational startup or service command-line override attestation",
+    "runtime_changed": false,
+    "sql_runtime_set": false,
+    "reload_requested": false,
+    "restart_requested": false
+  },
+  "supported_native_validators": {
+    "mysql": ">=8.0.16,<9.0.0",
+    "percona": ">=8.0.16,<9.0.0",
+    "mariadb": ">=10.5.0,<12.0.0"
+  },
+  "redo": "MySQL/Percona >=8.0.30 only; MCC withholds size without actual free-space facts",
+  "forbidden_hardware_fields": [
+    "innodb_flush_log_at_trx_commit",
+    "innodb_flush_log_at_timeout",
+    "sync_binlog",
+    "log_bin"
+  ],
+  "automatic": "one fetched profile; legacy advisory; native exact next_start writes; external requires same verified observed artifact and supported_apply_modes next_start; explicit dry-run never writes",
+  "direct_command": [
+    "mcd-cli",
+    "service-profile",
+    "apply",
+    "--component",
+    "mysql",
+    "--config",
+    "/opt/mcd/etc/mcd.toml"
+  ],
+  "transport": "existing profile/custom retrieval and runtime_sync; no central membership or live catalog required for matching cached artifact verification"
+}

@@ -46,7 +46,7 @@ def _api_base(cfg: AgentConfig) -> str | None:
 def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_input: bool = False,
                           operation: str | None = None, operation_input: dict[str, Any] | None = None,
                           profile_present: bool | None = None,
-                          cache_operation: str | None = None) -> dict[str, Any]:
+                          cache_operation: str | None = None, runtime_store: Any = None) -> dict[str, Any]:
     comp = (component or "").strip().lower().replace("-", "_")
     if comp not in {"php_fpm", "mysql", "docker", "apt", "wazuh", "nginx", "mautic_db_indexes", "db_indexes"}:
         return {"status": "error", "reason": f"unsupported component: {component}"}
@@ -106,6 +106,8 @@ def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_i
         payload.update(operation=operation, operation_input=operation_input)
     if comp in {"php_fpm", "mysql", "docker", "wazuh", "nginx", "apt"}:
         payload["external_handler_capabilities"] = sorted(CUSTOM_RUNTIME_CAPABILITIES)
+        from mcd_agent.service_profile_observations import request_context
+        payload.update(request_context(cfg, comp, runtime_store))
     url = base + f"/api/v1/agent/service-profile/{comp.replace('_', '-')}"
     try:
         out = _post_json(url, payload, cfg.mcc_token, timeout_sec=12)
@@ -153,7 +155,7 @@ def fetch_wazuh_profile(cfg: AgentConfig) -> dict[str, Any]:
 
 def _service_profile_apply_outcome(applied: dict[str, Any]) -> tuple[str, str | None]:
     status = str(applied.get("status") or "").strip().lower()
-    if status in {"applied", "planned", "noop", "disabled", "ok", "already_present"}:
+    if status in {"applied", "planned", "pending", "noop", "disabled", "ok", "already_present"}:
         return "ok", None
     if status in {"skipped", "deferred"}:
         return "skipped", str(applied.get("reason") or status or "skipped")
@@ -286,7 +288,10 @@ def service_profiles_apply_once(
     allow_cluster_db_maintenance: bool = False,
     operation: str | None = None, operation_input: dict[str, Any] | None = None,
     profile_present: bool | None = None,
+    automatic_next_start: bool = False, runtime_store: Any = None,
 ) -> dict[str, Any]:
+    if automatic_next_start and not dry_run:
+        return {"status": "error", "reason": "service_profile_automatic_mode_invalid"}
     comp = (component or "php_fpm").strip().lower().replace("-", "_")
     if comp not in {"php_fpm", "mysql", "apt", "wazuh", "docker", "nginx", "mautic_db_indexes", "db_indexes"}:
         return {"status": "skipped", "reason": f"unsupported component: {component}"}
@@ -313,6 +318,7 @@ def service_profiles_apply_once(
     fetched = fetch_service_profile(
         cfg, comp, include_runtime_input=True,
         cache_operation=cache_operation,
+        runtime_store=runtime_store,
         **operation_options,
     )
     public_fetch = public_service_profile_response(fetched)
@@ -327,7 +333,11 @@ def service_profiles_apply_once(
         # Only delivery/admission lives here; the artifact owns the algorithm.
         # No builtin writer or fallback exists after external selection.
         try:
-            applied = apply_external_service_profile(cfg, fetched, component=comp, dry_run=dry_run)
+            from mcd_agent.service_profile_observations import automatic_write_ready
+            effective_dry_run = dry_run
+            if automatic_next_start and automatic_write_ready(cfg, comp, fetched, runtime_store):
+                effective_dry_run = False
+            applied = apply_external_service_profile(cfg, fetched, component=comp, dry_run=effective_dry_run)
         except ExternalProfileOperationError as exc:
             applied = exc.public_result
             external_failed = True
@@ -335,6 +345,8 @@ def service_profiles_apply_once(
             if comp != "nginx":
                 raise
             return {"status": "error", "reason": str(error), "fetch": public_fetch}
+        from mcd_agent.service_profile_observations import cache_result
+        observation_cached = cache_result(cfg, comp, fetched, applied, runtime_store)
     else:
         external_apply = _configured_external_operation(
             "apt",
@@ -366,6 +378,15 @@ def service_profiles_apply_once(
     if external_failed and result_status == "ok":
         result_status, reason = "error", "external_handler_execution_failed"
     out = {"status": result_status, "fetch": public_fetch, "apply": applied}
+    if comp in {"php_fpm", "mysql", "docker", "wazuh", "nginx"}:
+        out["runtime_observation_cached"] = observation_cached
+        handler = fetched.get("external_handler")
+        if (isinstance(profile, dict) and profile.get("apply_mode") == "next_start"
+                and isinstance(handler, dict) and isinstance(handler.get("supported_apply_modes"), list)
+                and "next_start" in handler["supported_apply_modes"]
+                and not observation_cached):
+            out["status"] = "error"
+            reason = reason or "service_profile_observation_cache_failed"
     if reason:
         out["reason"] = reason
     return out

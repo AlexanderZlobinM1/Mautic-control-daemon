@@ -1,0 +1,59 @@
+{
+  "schema": "mcd-service-profile-next-start-source-qa-v1",
+  "version": "1.7.104",
+  "line": "external",
+  "full_suite": {
+    "passed": 3059,
+    "skipped": 72,
+    "warnings": 66,
+    "subtests_passed": 142,
+    "log_sha256": "eae78ee16f7b794363e493c1a4bf62070fc46c0054d36b7921fcc22f7a3b74d8"
+  },
+  "focused_checks": 135,
+  "release_regression": "PASS",
+  "compileall": "PASS",
+  "diff_check": "PASS",
+  "customer_host_calls": 0,
+  "mysql_runtime_mutations": 0,
+  "service_restarts": 0,
+  "service_reloads": 0,
+  "actual_running_mysql_acceptance": false,
+  "effective_receipt": "unverified; pending next ordinary start",
+  "proof_limit": "local parser/option-file/persisted-data fixtures and generic external process/cache tests; no actual DB operational start or service command-line override attestation",
+  "automatic_path": "one fetched profile; legacy advisory; only next_start conditional validated config write",
+  "architecture": "generic observation integrity/cache/forward only; external artifact owns all MySQL OS discovery/render/validation",
+  "datadir_space": "opaque actual external observation field only",
+  "published_artifact_generic_readback": {
+    "status": "PASS_BOUNDED_LOCAL_PREREQUISITE_FAILURE",
+    "artifact_sha256": "07774ac8ae166cb4ad3d51a95110165c03c966670bc589f478c97725057d9089",
+    "artifact_bytes": 10727,
+    "entrypoint": "scenarios/debian-family/skeleton.py",
+    "generic_validation": true,
+    "verified_offline_execution": true,
+    "terminal": {
+      "completed": 0,
+      "contract_version": "1.0",
+      "error_code": "mysql_profile_config_probe_failed",
+      "exit_code": 1,
+      "frame_type": "result",
+      "rollback": "not_attempted",
+      "schema": "mcd-self-hosted-executable-output-v1",
+      "status": "failed",
+      "total": 1
+    },
+    "network_requests": 0,
+    "customer_host_calls": 0,
+    "actual_mysql_acceptance": false,
+    "runtime_observation_cached": false
+  },
+  "published_artifact_normal_fetch": {
+    "status": "PASS",
+    "client": "actual MCD custom _fetch_script_to_cache + mcc_request/urllib",
+    "artifact_sha256": "07774ac8ae166cb4ad3d51a95110165c03c966670bc589f478c97725057d9089",
+    "size_bytes": 10727,
+    "TLS_verified": true,
+    "executed": false,
+    "token_used": false,
+    "customer_host_calls": 0
+  }
+}

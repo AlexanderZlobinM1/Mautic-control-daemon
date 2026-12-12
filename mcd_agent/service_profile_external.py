@@ -14,7 +14,7 @@ from mcd_agent.host_identity import resolve_agent_identity
 from mcd_agent.scenario_launcher import MAX_CONTEXT_BYTES
 
 BASE_RUNTIME_CAPABILITIES = frozenset({'custom-gzip-entrypoint', 'raw-jsonline-terminal-result'})
-CUSTOM_RUNTIME_CAPABILITIES = BASE_RUNTIME_CAPABILITIES | {'framed-runtime-input'}
+CUSTOM_RUNTIME_CAPABILITIES = BASE_RUNTIME_CAPABILITIES | {'framed-runtime-input', 'service-profile-runtime-observations-v1'}
 NGINX_OPERATION_INPUT_KEYS = {
     'default_stub_operation': {'apply'},
     'ensure_nginx_baseline': {'reload_service'},

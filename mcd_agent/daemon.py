@@ -25732,11 +25732,11 @@ def run_loop(
                 for comp in components:
                     if comp not in {"php_fpm", "php-fpm", "mysql", "apt", "wazuh", "mautic_db_indexes", "mautic-db-indexes", "db_indexes", "db-indexes"}:
                         continue
-                    # Automatic service-profile runs are advisory only. Writing
-                    # host configs or changing packages requires an explicit
-                    # operator command through mcd-cli service-profile
-                    # apply/rescan.
-                    res = service_profiles_apply_once(config, component=comp, dry_run=True)
+                    # Legacy policies remain advisory. A pinned provider may
+                    # opt into write-only next_start after its actual cached
+                    # observation; the artifact owns configuration semantics.
+                    res = service_profiles_apply_once(config, component=comp, dry_run=True,
+                                                      automatic_next_start=True, runtime_store=store)
                     status = str(res.get("status", "")).strip().lower()
                     if status == "ok":
                         applied = res.get("apply")
