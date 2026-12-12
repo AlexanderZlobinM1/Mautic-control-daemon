@@ -30,9 +30,11 @@ evaluated by MCD with its existing rule evaluator.
 Each operation supplies its logical ID, command tokens, typed required/optional
 inputs, fixed arguments, metadata arguments and current binding. MCC forwards
 these without a version/provider implementation branch. Native instance arguments
-such as root are bound to observed inventory by MCD. The current native registry
-contains fresh image installation and the instance-scoped core upgrade handler;
-this is not evidence that every other existing CLI operation has a declaration.
+such as root are bound to observed inventory by MCD. The shared native registry declares actual console tasks, cache operations,
+admin password management and plugin inventory/jobs. The 1.6 registry additionally
+declares its built-in fresh install, core upgrade, permissions, backup, artifact
+deletion and migration source stages. This is not evidence that an undeclared
+CLI operation or external custom bundle has a ready command declaration.
 Custom bundles without command declarations do not imply generic operation
 support merely because a central catalog mentions them.
 

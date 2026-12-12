@@ -26,6 +26,11 @@ def _complete_db_stream(sql: bytes, stream_id: str = "a" * 32) -> io.BytesIO:
 
 
 class InstanceMigrateProbeTests(unittest.TestCase):
+    def setUp(self):
+        activation = patch.object(instance_migrate, "_source_activation_proof", return_value={"ok": True, "nginx_config_included": True, "http_503_verified": True, "https_required": False, "https_503_verified": False, "probes": []})
+        activation.start()
+        self.addCleanup(activation.stop)
+
     def _assert_clean_source_receipt(self, receipt):
         # MCC requires this evidence before reopening focused admission or
         # completing source finalization; nested runtime_restore is insufficient.

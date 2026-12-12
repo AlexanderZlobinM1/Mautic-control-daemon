@@ -23,9 +23,11 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
     try:
         # Select only non-secret fields. Opening a compatibility query must not
         # initialize inventory, migrate a schema, or create a secret-store key.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(instances)")}
+        optional = ",".join(name if name in columns else "NULL AS " + name for name in ("runtime_php_bin", "runtime_user"))
         rows = connection.execute(
             "SELECT instance_uid,root,primary_domain,install_type,runtime,"
-            "runtime_capabilities_json FROM instances WHERE instance_uid=?", (requested,)
+            "runtime_capabilities_json," + optional + " FROM instances WHERE instance_uid=?", (requested,)
         ).fetchall()
     finally:
         connection.close()
@@ -54,7 +56,10 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
     return {"instance_uid": requested, "application_root": root, "primary_domain": domain,
             "source_version": str(version), "install_type": str(row["install_type"] or ""),
             "runtime": str(row["runtime"] or "host"), "runtime_capabilities": capabilities,
-            "_instance_profile": profile, "_pending_target": pending_migration_target(root)}
+            "_instance_profile": profile, "_pending_target": pending_migration_target(root),
+            "_instance_code": (identity or state or {}).get("instance_code") or "",
+            "_php_bin": row.get("runtime_php_bin") or getattr(config, "php_bin", "/usr/bin/php"),
+            "_run_as_user": row.get("runtime_user") or getattr(config, "mautic_run_as_user", "www-data")}
 
 
 def public_instance(context: dict[str, Any]) -> dict[str, str]:

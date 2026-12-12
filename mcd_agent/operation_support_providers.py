@@ -35,4 +35,31 @@ def native_operations():
                        ("prepared_target_sha256", "--prepared-target-sha256", "string"))]},
         "fixed_arguments": ["--yes", "--json"], "metadata_arguments": []},
         scope="instance", runtime_operation="core-upgrade", instance_bindings={"root": "application_root"})
-    return fresh, upgrade
+    from mcd_agent.operation_support_native_commands import native_mautic_operations
+    return (fresh, upgrade, *native_mautic_operations(console_selector="root"), *_native_system_operations())
+
+
+def _native_system_operations():
+    from mcd_agent.cli import _run_permissions_fix
+    from mcd_agent.backup import backup_instance_run
+    from mcd_agent.instance_delete import delete_instance_artifacts
+    from mcd_agent.instance_migrate import quiesce_migration_source, restore_migration_source, finalize_migration_source
+    root = {"name":"root", "flag":"--root", "type":"path"}
+    permissions = NativeOperation("mautic-permissions:fix", _run_permissions_fix, {
+        "tokens":["permissions:fix"], "inputs":{"required":[root], "optional":[]},
+        "fixed_arguments":[], "metadata_arguments":[]}, scope="instance",runtime_operation="filesystem-operations",instance_bindings={"root":"application_root"})
+    backup = NativeOperation("mautic-backup:instance_run", backup_instance_run, {
+        "tokens":["backup","instance-run"], "inputs":{"required":[root],"optional":[]},
+        "fixed_arguments":["--json"],"metadata_arguments":[]},scope="instance",runtime_operation="backup",instance_bindings={"root":"application_root"})
+    delete = NativeOperation("mautic-delete:delete", delete_instance_artifacts, {
+        "tokens":["instance-delete"], "inputs":{"required":[root,{"name":"instance_uid","flag":"--instance-uid","type":"string"},{"name":"instance_code","flag":"--instance-code","type":"string"}], "optional":[
+            {"name":name,"flag":"--"+name.replace("_","-"),"type":"boolean"}
+            for name in ("delete_files","delete_vhost","delete_db","yes","dry_run")]},
+        "fixed_arguments":["--json","--instance-state","artifact"],"metadata_arguments":[]},scope="instance",runtime_operation="filesystem-operations",instance_bindings={"root":"application_root","instance_uid":"instance_uid","instance_code":"_instance_code"},instance_profiles=("artifact",))
+    migration=[]
+    for capability, handler in (("source_quiesce",quiesce_migration_source),("source_restore",restore_migration_source),("source_finalize",finalize_migration_source)):
+        migration.append(NativeOperation("instance-migration:"+capability,handler,{
+            "tokens":["instance-migrate",capability.replace("_","-")],
+            "inputs":{"required":[root]+[{"name":name,"flag":"--operation-id" if name=="run_id" else "--"+name.replace("_","-"),"type":"string"} for name in ("instance_uid","instance_code","domains_json","run_id")],"optional":[]},
+            "fixed_arguments":["--json"],"metadata_arguments":[]},scope="instance",runtime_operation="migration-source",instance_bindings={"root":"application_root","instance_uid":"instance_uid"}))
+    return permissions, backup, delete, *migration

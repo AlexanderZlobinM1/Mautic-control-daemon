@@ -875,6 +875,63 @@ def _focused_source_drain(config: AgentConfig, inst: MauticInstall) -> dict[str,
     }
 
 
+def _probe_source_503(domain: str, scheme: str, expected_body: bytes, *, port: int | None = None) -> dict[str, Any]:
+    """Probe only this host; Host/SNI select the admitted virtual host."""
+    import http.client
+    import socket
+    import ssl
+    result: dict[str, Any] = {"domain": domain, "scheme": scheme, "status": None,
+                              "body_sha256": None, "verified": False}
+    try:
+        with socket.create_connection(("127.0.0.1", port or (443 if scheme == "https" else 80)), timeout=5) as raw:
+            stream = ssl.create_default_context().wrap_socket(raw, server_hostname=domain) if scheme == "https" else raw
+            try:
+                request = f"GET / HTTP/1.1\r\nHost: {domain}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                stream.sendall(request.encode("ascii"))
+                response = http.client.HTTPResponse(stream)
+                response.begin()
+                body = response.read(65537)
+                result.update(status=response.status, body_sha256=hashlib.sha256(body).hexdigest(),
+                              verified=response.status == 503 and body == expected_body)
+                response.close()
+            finally:
+                if stream is not raw:
+                    stream.close()
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        result["error"] = "source_503_probe_failed"
+    return result
+
+
+def _source_activation_proof(state: dict[str, Any]) -> dict[str, Any]:
+    """A symlink on disk is insufficient proof of effective HTTP quiescence."""
+    proof: dict[str, Any] = {"ok": False, "nginx_config_included": False,
+                             "http_503_verified": False, "https_required": False,
+                             "https_503_verified": False, "probes": []}
+    path = Path(str(state.get("maintenance_config") or ""))
+    try:
+        content = path.read_text(encoding="utf-8")
+        proof["https_required"] = bool(re.search(r"(?m)^\s*listen\s+[^;]*\b443\b[^;]*;", content))
+        rc, output = _run(["nginx", "-T"], timeout_sec=30)
+        if rc != 0:
+            return proof
+        includes = re.findall(r"(?m)^# configuration file (.+):\s*$", output)
+        proof["nginx_config_included"] = any(Path(name).resolve(strict=False) == path.resolve(strict=False) for name in includes)
+        if not proof["nginx_config_included"] or not _source_maintenance_vhost_is_static(state):
+            return proof
+        domains = list(state.get("domains") or [])
+        if not domains:
+            return proof
+        for scheme in (["http", "https"] if proof["https_required"] else ["http"]):
+            probes = [_probe_source_503(domain, scheme, _maintenance_page().encode("utf-8")) for domain in domains]
+            proof["probes"].extend(probes)
+            proof[scheme + "_503_verified"] = all(item.get("verified") is True for item in probes)
+        proof["ok"] = (proof["nginx_config_included"] and proof["http_503_verified"] and
+                       (not proof["https_required"] or proof["https_503_verified"]))
+    except (OSError, ValueError, TypeError):
+        pass
+    return proof
+
+
 def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
     preservation = _source_original_preserved(state)
     static_503 = _source_maintenance_vhost_is_static(state)
@@ -888,6 +945,7 @@ def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
             and preservation.get("original_symlink_target")
             and state.get("source_quiescent")
             and static_503
+            and state.get("activation_proof", {}).get("ok") is True
         ),
         "phase": str(state.get("state") or "unknown"),
         "scope": "instance",
@@ -902,8 +960,9 @@ def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
         "instance_uid": str(state.get("instance_uid") or ""),
         "instance_code": str(state.get("instance_code") or ""),
         "identity_adoption": dict(state.get("identity_adoption") or {}),
-        "maintenance_vhost_active": _source_maintenance_link_active(state),
+        "maintenance_vhost_active": _source_maintenance_link_active(state) and state.get("activation_proof", {}).get("nginx_config_included") is True,
         "maintenance_vhost_static_503": static_503,
+        "activation_proof": dict(state.get("activation_proof") or {}),
         "task_drain": dict(state.get("task_drain") or {}),
         "web_request_drain": dict(state.get("web_request_drain") or {}),
         "preservation": preservation,
@@ -947,6 +1006,7 @@ def _quiesce_migration_source_impl(
                 instance_code=instance_code,
             )
             if existing.get("state") == "quiescent":
+                existing["activation_proof"] = _source_activation_proof(existing)
                 receipt = _source_quiescent_receipt(existing)
                 if receipt["ok"]:
                     return receipt
@@ -995,6 +1055,9 @@ def _quiesce_migration_source_impl(
         _atomic_symlink_replace(link, str(maintenance_config))
         switched = True
         _nginx_reload_checked()
+        state["activation_proof"] = _source_activation_proof(state)
+        if state["activation_proof"].get("ok") is not True:
+            raise RuntimeError("source_effective_static_503_unverified")
 
         # The common focused fence was established and drained by MCC before
         # this stage. Recheck after switching HTTP without killing running work.
@@ -1054,6 +1117,7 @@ def _quiesce_migration_source_impl(
             "maintenance_vhost_static_503": _source_maintenance_vhost_is_static(state),
             "task_drain": dict(state.get("task_drain") or {}),
             "web_request_drain": dict(state.get("web_request_drain") or {}),
+            "activation_proof": dict(state.get("activation_proof") or {}),
             "error": _safe_runtime_detail(exc),
             "restore_errors": restore_errors,
             "rollback_required": bool(restore_errors),
@@ -1134,6 +1198,9 @@ def _finalize_migration_source_impl(
     preservation = _source_original_preserved(state)
     if not bool(preservation.get("original_config_unchanged")) or not _source_maintenance_link_active(state):
         raise RuntimeError("source preservation or maintenance-vhost evidence is invalid")
+    state["activation_proof"] = _source_activation_proof(state)
+    if state["activation_proof"].get("ok") is not True:
+        raise RuntimeError("source_effective_static_503_unverified")
     root = Path(str(state.get("source_root") or "")).resolve()
     artifact_state = write_instance_state(
         root,
@@ -1166,6 +1233,7 @@ def _finalize_migration_source_impl(
             "source_quiescent": True,
             "recoverable_artifact": True,
             "maintenance_vhost_active": _source_maintenance_link_active(state),
+            "activation_proof": dict(state["activation_proof"]),
             "source_root": str(root),
             "domains": domains,
             "instance_uid": validate_mcc_instance_uid(instance_uid),
@@ -1200,6 +1268,7 @@ def _finalize_migration_source_impl(
         "source_quiescent": True,
         "recoverable_artifact": True,
         "maintenance_vhost_active": True,
+        "activation_proof": dict(state["activation_proof"]),
         "source_root": str(root),
         "domains": domains,
         "instance_uid": validate_mcc_instance_uid(instance_uid),

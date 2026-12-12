@@ -93,7 +93,7 @@ def test_scoped_upgrade_uses_actual_native_handler_and_inventory_root(tmp_path, 
     before = __import__("pathlib").Path(cfg.state_db_path).read_bytes()
     report = collect_operation_support(cfg,instance_uid="selected",expected_root=str(root),expected_domain="selected.example.invalid")
     assert report["scope"] == "instance"
-    row, = report["operations"]
+    row, = [item for item in report["operations"] if item["operation_id"] == "mautic-upgrade:apply"]
     assert row["operation_id"] == "mautic-upgrade:apply"
     assert row["binding"]["handler"] == "mcd_agent.mautic_upgrade:run_upgrade_apply"
     assert row["command"]["fixed_arguments"][-2:] == ["--root",str(root)]
@@ -109,3 +109,39 @@ def test_scoped_missing_or_mismatch_never_falls_back_to_host_support(tmp_path):
     for query in ({"instance_uid":"missing"},{"instance_uid":"selected","expected_root":str(tmp_path/"neighbor")},{"instance_uid":"selected","expected_domain":"neighbor.example.invalid"}):
         report = collect_operation_support(cfg,**query)
         assert report["status"] == "failed" and report["operations"] == []
+
+
+def test_native_instance_declarations_all_match_real_cli_without_execution(tmp_path, monkeypatch):
+    from mcd_agent import mautic_version_cache
+    from mcd_agent.cli import _build_parser
+    monkeypatch.setattr(mautic_version_cache,"read_mautic_version_evidence_read_only",lambda _: {"version":"7.2.3"})
+    cfg,root = _scoped_fixture(tmp_path)
+    report=collect_operation_support(cfg,instance_uid="selected")
+    ids={row["operation_id"] for row in report["operations"]}
+    assert {"mautic-console:segment_update","mautic-console:campaign_rebuild","mautic-console:campaign_trigger","mautic-console:import_run","mautic-console:cache_clear","mautic-console:cache_warmup","mautic-cache:hard","mautic-admin:reset_password","mautic-plugins:inventory","mautic-plugins:enqueue","mautic-permissions:fix","mautic-backup:instance_run","instance-migration:source_quiesce","instance-migration:source_restore","instance-migration:source_finalize","mautic-upgrade:apply"} <= ids
+    assert "mautic-delete:delete" not in ids
+    assert report["errors"] == []
+    for row in report["operations"]:
+        command=row["command"]
+        argv=command["tokens"]+command["fixed_arguments"]
+        for item in command["inputs"]["required"]+command["inputs"]["optional"]:
+            argv.append(item["flag"])
+            if item["type"] != "boolean":
+                argv.append("123" if item["name"]=="instance_id" else "install" if item["name"]=="action" else "7.2.4" if item["name"]=="target" else "fixture")
+        args=_build_parser().parse_args(argv)
+        assert getattr(args,"root",None)==str(root) or getattr(args,"instance_uid",None)=="selected"
+
+
+def test_artifact_delete_descriptor_preserves_exact_native_identity_flags(tmp_path,monkeypatch):
+    from mcd_agent import mautic_version_cache
+    from mcd_agent.instance_identity import write_instance_identity,write_instance_state
+    from mcd_agent.cli import _build_parser
+    monkeypatch.setattr(mautic_version_cache,"read_mautic_version_evidence_read_only",lambda _: {"version":"7.2.3"})
+    cfg,root = _scoped_fixture(tmp_path)
+    write_instance_identity(root,instance_uid="selected",instance_code="0000m",primary_domain="selected.example.invalid")
+    write_instance_state(root,profile="artifact",instance_uid="selected",instance_code="0000m",primary_domain="selected.example.invalid",ownership_confirmed=True)
+    report=collect_operation_support(cfg,instance_uid="selected")
+    row, = report["operations"]
+    assert row["operation_id"]=="mautic-delete:delete"
+    args=_build_parser().parse_args(row["command"]["tokens"]+row["command"]["fixed_arguments"]+["--delete-files","--dry-run"])
+    assert args.root==str(root) and args.instance_uid=="selected" and args.instance_code=="0000m" and args.instance_state=="artifact" and args.dry_run
