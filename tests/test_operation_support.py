@@ -233,3 +233,25 @@ def test_scoped_cli_returns_bounded_failure_for_invalid_config(tmp_path, monkeyp
     report = json.loads(output)
     assert report["scope"] == "instance" and report["instance"] is None
     assert report["operations"] == [] and report["errors"] == ["operation_support_config_unavailable"]
+
+
+def test_shared_native_operations_are_real_handlers_with_uid_bound_parseable_argv(tmp_path, monkeypatch):
+    from mcd_agent import mautic_version_cache
+    from mcd_agent.cli import _build_parser
+    monkeypatch.setattr(mautic_version_cache, "read_mautic_version_evidence_read_only", lambda _: {"version": "7.2.3"})
+    cfg, root = instance_fixture(tmp_path)
+    report = collect_operation_support(cfg, instance_uid="selected")
+    identifiers = {row["operation_id"] for row in report["operations"]}
+    assert identifiers == {"mautic-console:" + key for key in ("segment_update", "campaign_update", "campaign_rebuild", "campaign_trigger", "import_run", "cache_clear", "cache_warmup")} | {"mautic-cache:hard", "mautic-admin:reset_password", "mautic-plugins:inventory", "mautic-plugins:enqueue"}
+    assert report["errors"] == []
+    for row in report["operations"]:
+        if row["operation_id"] == "mautic-plugins:inventory":
+            assert row["binding"]["handler"] == "mcd_agent.plugins:run_plugins_interactive"
+        command = row["command"]
+        argv = command["tokens"] + command["fixed_arguments"]
+        for item in command["inputs"]["required"] + command["inputs"]["optional"]:
+            value = "123" if item["name"] == "instance_id" else "install" if item["name"] == "action" else "fixture"
+            argv += [item["flag"], value]
+        args = _build_parser().parse_args(argv)
+        assert getattr(args, "instance_uid", None) == "selected" or getattr(args, "root", None) == str(root)
+    assert not list(tmp_path.glob("*secrets*"))

@@ -7,7 +7,8 @@ from typing import Any
 def native_operations():
     # Concrete fresh installation is external in this line. Parser presence
     # of a compatibility entrypoint is not proof of a ready local handler.
-    return ()
+    from mcd_agent.operation_support_native_commands import native_mautic_operations
+    return native_mautic_operations()
 
 
 def scenario_operations(config: Any):

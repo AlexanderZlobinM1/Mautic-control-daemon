@@ -27,7 +27,7 @@ class NativeOperation:
     scope: str = "host"
     runtime_operation: str | None = None
     instance_bindings: Mapping[str, str] | None = None
-    instance_profiles: tuple[str, ...] = ("active",)
+    instance_profiles: tuple[str, ...] = ("active", "backup", "quarantine", "cluster")
 
 
 def local_runtime_context(config_path: str) -> Any:
@@ -40,6 +40,8 @@ def local_runtime_context(config_path: str) -> Any:
     return SimpleNamespace(config_file_path=config_path,
                            mcd_install_dir=str(Path(sys.prefix).parent),
                            state_db_path=data.get("runtime", {}).get("state_db_path", "/opt/mcd/var/mcd-state.db"),
+                           php_bin=data.get("runtime", {}).get("php_bin", "/usr/bin/php"),
+                           mautic_run_as_user=data.get("runtime", {}).get("mautic_run_as_user") or "www-data",
                            scenario_update_holds=data.get("runtime", {}).get("scenario_update_holds", []))
 
 
