@@ -26,6 +26,16 @@ def _complete_db_stream(sql: bytes, stream_id: str = "a" * 32) -> io.BytesIO:
 
 
 class InstanceMigrateProbeTests(unittest.TestCase):
+    def _assert_clean_source_receipt(self, receipt):
+        # MCC requires this evidence before reopening focused admission or
+        # completing source finalization; nested runtime_restore is insufficient.
+        self.assertEqual(receipt["scope"], "instance")
+        self.assertIs(receipt["host_maintenance_active"], False)
+        self.assertIs(receipt["cron_stopped"], False)
+        self.assertIs(type(receipt["processes_killed"]), int)
+        self.assertEqual(receipt["processes_killed"], 0)
+        self.assertIs(receipt["kill_orphans"], False)
+
     def test_migration_cli_exposes_target_certificate_and_removes_certificate_transfer(self) -> None:
         from mcd_agent.cli import _build_parser
 
@@ -1111,6 +1121,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
             self.assertEqual(active.readlink(), original)
             self.assertEqual(restored["preservation"]["original_symlink_target"], str(original))
             self.assertTrue(restored["preservation"]["original_config_unchanged"])
+            self._assert_clean_source_receipt(restored)
 
     def test_source_finalize_keeps_files_and_vhost_as_recoverable_artifact(self) -> None:
         class FakeInventory:
@@ -1164,6 +1175,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
             self.assertTrue(quiesced["ok"])
             self.assertTrue(finalized["ok"])
             self.assertTrue(finalized["migration_complete"])
+            self._assert_clean_source_receipt(finalized)
             self.assertTrue(
                 {
                     "schema", "ok", "phase", "migration_complete", "source_authoritative",
@@ -1190,7 +1202,7 @@ class InstanceMigrateProbeTests(unittest.TestCase):
             def list_instances(self):
                 return list(self.installs)
 
-        for invalid_snapshot in ("legacy_alias_only", "conflicting_canonical"):
+        for invalid_snapshot in ("legacy_alias_only", "conflicting_canonical", "missing_scope", "host_scope"):
             with self.subTest(invalid_snapshot=invalid_snapshot), tempfile.TemporaryDirectory() as td:
                 uid, code, domain, root, original, _original_text, active, available, enabled, install, cfg = self._source_migration_fixture(td)
                 FakeInventory.installs = [install]
@@ -1223,8 +1235,12 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                     if invalid_snapshot == "legacy_alias_only":
                         state.pop("original_symlink_target")
                         state["original_link_target"] = str(original)
-                    else:
+                    elif invalid_snapshot == "conflicting_canonical":
                         state["original_symlink_target"] = str(available / "wrong.conf")
+                    elif invalid_snapshot == "missing_scope":
+                        state.pop("maintenance_scope")
+                    else:
+                        state["maintenance_scope"] = "host"
                     state_path.write_text(json.dumps(state), encoding="utf-8")
                     restored = instance_migrate.restore_migration_source(
                         cfg,
@@ -1239,6 +1255,16 @@ class InstanceMigrateProbeTests(unittest.TestCase):
                 self.assertEqual(restored["phase"], "source_restore_failed")
                 self.assertTrue(restored["rollback_required"])
                 self.assertEqual(active.readlink(), maintenance_target)
+                if invalid_snapshot in {"missing_scope", "host_scope"}:
+                    with patch.object(instance_migrate, "MIGRATION_SOURCE_STATE_ROOT", state_root):
+                        finalized = instance_migrate.finalize_migration_source(
+                            cfg, selector=str(root), domains_json=f'["{domain}"]',
+                            instance_uid=uid, instance_code=code,
+                        )
+                    self.assertFalse(finalized["ok"])
+                    self.assertIn("instance-scoped maintenance evidence", finalized["error"])
+                    self.assertEqual(active.readlink(), maintenance_target)
+                    self.assertFalse((root / ".mcd" / "state" / "instance-state.json").exists())
 
     def test_source_quiesce_rejects_broken_original_symlink(self) -> None:
         class FakeInventory:

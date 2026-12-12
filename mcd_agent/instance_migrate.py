@@ -746,6 +746,8 @@ def _validate_source_migration_state(
 ) -> None:
     uid = validate_mcc_instance_uid(instance_uid)
     code = validate_instance_code(instance_code)
+    if state.get("maintenance_scope") != "instance":
+        raise RuntimeError("source migration requires instance-scoped maintenance evidence")
     if str(state.get("instance_uid") or "") != uid or str(state.get("instance_code") or "") != code:
         raise RuntimeError("source migration maintenance identity does not match request")
     if list(state.get("domains") or []) != domains:
@@ -754,6 +756,18 @@ def _validate_source_migration_state(
     if token and Path(token).is_absolute() and Path(token).resolve() != Path(str(state.get("source_root") or "")).resolve():
         raise RuntimeError("source migration maintenance root does not match request")
     _source_original_symlink_target(state)
+
+
+def _source_scope_receipt(config: AgentConfig) -> dict[str, Any]:
+    # These stages preserve the focused gate. They never stop host cron or
+    # processes; expose the actual host pause observation to the orchestrator.
+    return {
+        "scope": "instance",
+        "host_maintenance_active": Path(config.scheduler_pause_flag_path).exists(),
+        "cron_stopped": False,
+        "processes_killed": 0,
+        "kill_orphans": False,
+    }
 
 
 def _source_maintenance_link_active(state: dict[str, Any]) -> bool:
@@ -1082,6 +1096,7 @@ def _restore_migration_source_impl(
     _write_source_migration_state(state_path, state)
     return {
         "schema": "mcd-instance-migration-source-restore-receipt-v1",
+        **_source_scope_receipt(config),
         "ok": True,
         "phase": "source_restored",
         "source_authoritative": True,
@@ -1143,6 +1158,7 @@ def _finalize_migration_source_impl(
         _write_source_migration_state(state_path, state)
         return {
             "schema": "mcd-instance-migration-source-finalize-receipt-v1",
+            **_source_scope_receipt(config),
             "ok": False,
             "phase": "artifact_pending_runtime_restore",
             "migration_complete": False,
@@ -1176,6 +1192,7 @@ def _finalize_migration_source_impl(
         inventory_warning = _safe_runtime_detail(exc)
     receipt = {
         "schema": "mcd-instance-migration-source-finalize-receipt-v1",
+        **_source_scope_receipt(config),
         "ok": True,
         "phase": "complete",
         "migration_complete": True,
