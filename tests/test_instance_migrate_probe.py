@@ -2162,5 +2162,145 @@ class InstanceMigrateProbeTests(unittest.TestCase):
         self.assertNotIn("(1,21,42);", imported_sql)
 
 
+    def _legacy_source_snapshot(self, uid, code, domain, root, original, active, available):
+        return {
+            "schema": instance_migrate.MIGRATION_SOURCE_STATE_SCHEMA, "state": "quiescent",
+            "instance_uid": uid, "instance_code": code, "source_root": str(root), "domains": [domain],
+            "active_link": str(active), "original_symlink_target": str(original),
+            "original_config": str(original), "original_config_sha256": instance_migrate._sha256_file(original),
+            "maintenance_config": str(available / "old-maintenance.conf"),
+            "task_drain": {"ok": True, "stale_assertion": True},
+        }
+
+    def test_legacy_quiescent_ledger_requires_fresh_scope_and_preserves_exact_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            uid, code, domain, root, original, text, active, available, enabled, install, cfg = self._source_migration_fixture(td)
+            # File names are not domain authority; content and selected root are.
+            renamed = original.with_name("unrelated-label.conf")
+            original.rename(renamed)
+            active.unlink()
+            active = enabled / renamed.name
+            active.symlink_to(renamed)
+            original = renamed
+            neighbor = available / "neighbor.conf"
+            neighbor.write_text("server { server_name neighbor.example.com; }", encoding="utf-8")
+            neighbor_before = neighbor.read_bytes()
+            state_root = Path(td) / "source-state"
+            state_root.mkdir()
+            state_path = state_root / f"{uid}.json"
+            old = self._legacy_source_snapshot(uid, code, domain, root, original, active, available)
+            raw = json.dumps(old, indent=3).encode() + b"\n"
+            state_path.write_bytes(raw)
+            inventory = type("Inventory", (), {"__init__": lambda self, path: None, "list_instances": lambda self: [install]})
+            fresh_drain = {"ok": True, "running_observation_complete": True, "drained": True,
+                           "running_tasks": {"tracked": 0, "external": 0, "sql": 0}}
+            with (
+                patch.object(instance_migrate, "NGINX_SITES_AVAILABLE", available),
+                patch.object(instance_migrate, "NGINX_SITES_ENABLED", enabled),
+                patch.object(instance_migrate, "MIGRATION_SOURCE_STATE_ROOT", state_root),
+                patch.object(instance_migrate, "MIGRATION_SOURCE_MAINTENANCE_ROOT", Path(td) / "maintenance"),
+                patch.object(instance_migrate, "InstanceInventory", inventory),
+                patch.object(instance_migrate, "ensure_seeded"),
+                patch.object(instance_migrate, "_run", return_value=(0, f"# configuration file {original}:\n{text}")),
+                patch.object(instance_migrate, "_run_checked", return_value=""),
+                patch.object(instance_migrate, "_focused_source_drain", return_value=fresh_drain) as drain,
+                patch.object(instance_migrate, "_drain_reloaded_nginx_workers", return_value={"ok": True}),
+            ):
+                quiesced = instance_migrate.quiesce_migration_source(
+                    cfg, selector=str(root), domains_json=json.dumps([domain]), instance_uid=uid, instance_code=code,
+                )
+                self.assertTrue(quiesced["ok"], quiesced)
+                state = json.loads(state_path.read_bytes())
+                self.assertEqual(state["maintenance_scope"], "instance")
+                self.assertEqual(state["task_drain"], fresh_drain)
+                self.assertEqual(drain.call_count, 2)
+                history = state["prior_ledger"]
+                self.assertEqual(Path(history["archive_path"]).read_bytes(), raw)
+                self.assertEqual(history["sha256"], instance_migrate.hashlib.sha256(raw).hexdigest())
+                self.assertTrue(history["restored_baseline"]["nginx_config_included"])
+                restored = instance_migrate.restore_migration_source(
+                    cfg, selector=str(root), domains_json=json.dumps([domain]), instance_uid=uid, instance_code=code,
+                )
+                self.assertTrue(restored["ok"], restored)
+            self.assertEqual(active.readlink(), original)
+            self.assertEqual(original.read_text(), text)
+            self.assertEqual(neighbor.read_bytes(), neighbor_before)
+            self.assertEqual(Path(history["archive_path"]).read_bytes(), raw)
+
+    def test_unproven_legacy_ledger_never_mutates_or_lends_receipt_authority(self):
+        cases = ("root", "domain", "uid", "hash", "active_maintenance", "not_included", "not_drained", "host_scope", "symlink_state")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                uid, code, domain, root, original, text, active, available, enabled, install, cfg = self._source_migration_fixture(td)
+                state_root = Path(td) / "source-state"
+                state_root.mkdir()
+                state_path = state_root / f"{uid}.json"
+                old = self._legacy_source_snapshot(uid, code, domain, root, original, active, available)
+                if case == "root": old["source_root"] = str(root.parent / "foreign")
+                elif case == "domain": old["domains"] = ["foreign.example.com"]
+                elif case == "uid": old["instance_uid"] = "caef92b5-337a-45b5-b410-865031547d6a"
+                elif case == "hash": old["original_config_sha256"] = "0" * 64
+                elif case == "host_scope": old["maintenance_scope"] = "host"
+                elif case == "active_maintenance":
+                    maintenance = Path(old["maintenance_config"])
+                    maintenance.write_text("server { return 503; }", encoding="utf-8")
+                    active.unlink()
+                    active.symlink_to(maintenance)
+                raw = json.dumps(old).encode()
+                state_path.write_bytes(raw)
+                if case == "symlink_state":
+                    backing = state_root / "preserved.json"
+                    state_path.rename(backing)
+                    state_path.symlink_to(backing)
+                link_before = active.readlink()
+                files_before = {str(f): f.read_bytes() for f in available.iterdir() if f.is_file()}
+                inventory = type("Inventory", (), {"__init__": lambda self, path: None, "list_instances": lambda self: [install]})
+                included = "" if case == "not_included" else f"# configuration file {original}:\n{text}"
+                with (
+                    patch.object(instance_migrate, "NGINX_SITES_AVAILABLE", available),
+                    patch.object(instance_migrate, "NGINX_SITES_ENABLED", enabled),
+                    patch.object(instance_migrate, "MIGRATION_SOURCE_STATE_ROOT", state_root),
+                    patch.object(instance_migrate, "MIGRATION_SOURCE_MAINTENANCE_ROOT", Path(td) / "maintenance"),
+                    patch.object(instance_migrate, "InstanceInventory", inventory),
+                    patch.object(instance_migrate, "ensure_seeded"),
+                    patch.object(instance_migrate, "_run", return_value=(0, included)),
+                    patch.object(instance_migrate, "_run_checked") as mutate,
+                    patch.object(instance_migrate, "_focused_source_drain", return_value={"ok": case != "not_drained"}),
+                ):
+                    result = instance_migrate.quiesce_migration_source(
+                        cfg, selector=str(root), domains_json=json.dumps([domain]), instance_uid=uid, instance_code=code,
+                    )
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["source_root"], str(root))
+                self.assertEqual(result["preservation"], {})
+                self.assertFalse(result["source_authoritative"])
+                self.assertFalse(result["ledger_evidence_valid"])
+                mutate.assert_not_called()
+                self.assertEqual(state_path.read_bytes(), raw)
+                self.assertEqual(active.readlink(), link_before)
+                self.assertEqual({str(f): f.read_bytes() for f in available.iterdir() if f.is_file()}, files_before)
+                self.assertFalse(list(state_root.glob("*.legacy-*.json")))
+
+
+    def test_legacy_history_never_overwrites_changed_state_or_existing_archive(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            raw = b'{"old": true}\n'
+            path.write_bytes(b'{"changed": true}\n')
+            with self.assertRaisesRegex(RuntimeError, "source_legacy_state_changed"):
+                instance_migrate._archive_legacy_source_state(path, raw)
+            self.assertEqual(len(list(Path(td).iterdir())), 1)
+            path.write_bytes(raw)
+            evidence = instance_migrate._archive_legacy_source_state(path, raw)
+            archive = Path(evidence["archive_path"])
+            self.assertEqual(archive.read_bytes(), raw)
+            self.assertEqual(instance_migrate._archive_legacy_source_state(path, raw), evidence)
+            archive.write_bytes(b"corrupt history")
+            with self.assertRaisesRegex(RuntimeError, "source_legacy_state_archive_conflict"):
+                instance_migrate._archive_legacy_source_state(path, raw)
+            self.assertEqual(archive.read_bytes(), b"corrupt history")
+            self.assertEqual(path.read_bytes(), raw)
+
+
 if __name__ == "__main__":
     unittest.main()

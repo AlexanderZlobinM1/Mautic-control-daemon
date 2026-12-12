@@ -1,3 +1,8 @@
+## 1.6.203 - 2026-12-12
+- Start a fresh focused migration from a legacy source ledger only after exact UID/code/root/domains, unchanged original vhost and active nginx inclusion are proven and the current focused gate is drained. Preserve the old bytes under their digest; obtain new scope, HTTP/TLS 503 and worker-drain evidence for the new attempt.
+- Refuse unresolved, active maintenance, conflicting, changed or host-scoped legacy state. Failed receipts do not reuse paths or authoritative assertions from an unverified ledger. Restore/finalize still require current instance-scoped evidence.
+- Native 1.6 only: the legacy native OS ledger is not part of the 1.7 agent's generic runtime; external 1.7 migration policy remains independently versioned.
+
 ## 1.6.198 - 2026-12-11
 - Add UID-scoped maintenance through the existing maintenance CLI and scheduler admission boundary. Preserve running tasks, durable queues and neighbors; expose bounded scoped drain observation and ordinary cached state. Clean migration orchestration remains gated on its separate combined acceptance.
 

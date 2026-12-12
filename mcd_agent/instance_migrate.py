@@ -736,7 +736,7 @@ def _source_original_preserved(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _validate_source_migration_state(
+def _validate_source_migration_binding(
     state: dict[str, Any],
     *,
     selector: str | None,
@@ -746,8 +746,6 @@ def _validate_source_migration_state(
 ) -> None:
     uid = validate_mcc_instance_uid(instance_uid)
     code = validate_instance_code(instance_code)
-    if state.get("maintenance_scope") != "instance":
-        raise RuntimeError("source migration requires instance-scoped maintenance evidence")
     if str(state.get("instance_uid") or "") != uid or str(state.get("instance_code") or "") != code:
         raise RuntimeError("source migration maintenance identity does not match request")
     if list(state.get("domains") or []) != domains:
@@ -756,6 +754,68 @@ def _validate_source_migration_state(
     if token and Path(token).is_absolute() and Path(token).resolve() != Path(str(state.get("source_root") or "")).resolve():
         raise RuntimeError("source migration maintenance root does not match request")
     _source_original_symlink_target(state)
+
+
+def _validate_source_migration_state(state: dict[str, Any], **binding: Any) -> None:
+    if state.get("maintenance_scope") != "instance":
+        raise RuntimeError("source migration requires instance-scoped maintenance evidence")
+    _validate_source_migration_binding(state, **binding)
+
+
+def _legacy_source_restored_baseline(
+    config: AgentConfig, inst: MauticInstall, root: Path,
+    state: dict[str, Any], *, domains: list[str], instance_uid: str, instance_code: str,
+) -> dict[str, Any]:
+    # Old ledgers are history, never evidence of this attempt's scope or drain.
+    # Reconcile only an original application which is already active; never
+    # restore an old vhost or adopt a legacy quiescent assertion.
+    if "maintenance_scope" in state or state.get("state") not in {"quiescent", "restored", "failed"}:
+        raise RuntimeError("source_legacy_state_baseline_unverified")
+    _validate_source_migration_binding(
+        state, selector=str(root), domains=domains,
+        instance_uid=instance_uid, instance_code=instance_code,
+    )
+    preservation = _source_original_preserved(state)
+    if not preservation["original_config_unchanged"] or not _source_original_link_active(state):
+        raise RuntimeError("source_legacy_state_baseline_unverified")
+    if _source_maintenance_link_active(state):
+        raise RuntimeError("source_legacy_state_baseline_unverified")
+    link, raw_target, original, content = _find_source_vhost(root, domains)
+    if (str(link) != str(state.get("active_link")) or
+            str(original) != str(state.get("original_config")) or
+            raw_target != state.get("original_symlink_target")):
+        raise RuntimeError("source_legacy_state_baseline_unverified")
+    names = {name.lower().rstrip(".") for value in _nginx_directive_values(content, "server_name") for name in value.split()}
+    rc, output = _run(["nginx", "-T"], timeout_sec=30)
+    included = re.findall(r"(?m)^# configuration file (.+):\s*$", output)
+    if rc != 0 or not set(domains).issubset(names) or not any(
+        Path(name).resolve(strict=False) == original.resolve(strict=False) for name in included
+    ):
+        raise RuntimeError("source_legacy_state_baseline_unverified")
+    drain = _focused_source_drain(config, inst)
+    if drain.get("ok") is not True:
+        raise RuntimeError("source_legacy_state_baseline_not_drained")
+    return {"original_link_active": True, "original_config_unchanged": True,
+            "nginx_config_included": True, "domains_verified": True,
+            "task_drain": drain}
+
+
+def _archive_legacy_source_state(path: Path, raw: bytes) -> dict[str, str]:
+    digest = hashlib.sha256(raw).hexdigest()
+    if path.is_symlink() or path.read_bytes() != raw:
+        raise RuntimeError("source_legacy_state_changed")
+    archive = path.with_name(f"{path.stem}.legacy-{digest}.json")
+    try:
+        fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        if archive.is_symlink() or archive.read_bytes() != raw:
+            raise RuntimeError("source_legacy_state_archive_conflict")
+    else:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    return {"sha256": digest, "archive_path": str(archive)}
 
 
 def _source_scope_receipt(config: AgentConfig) -> dict[str, Any]:
@@ -975,6 +1035,7 @@ def _source_quiescent_receipt(state: dict[str, Any]) -> dict[str, Any]:
         "task_drain": dict(state.get("task_drain") or {}),
         "web_request_drain": dict(state.get("web_request_drain") or {}),
         "preservation": preservation,
+        "ledger_reconciliation": dict(state.get("prior_ledger") or {}),
     }
 
 
@@ -1001,18 +1062,28 @@ def _quiesce_migration_source_impl(
     if Path(config.scheduler_pause_flag_path).exists():
         raise RuntimeError("source host maintenance is active; clean migration requires instance scope")
     state_path = _source_migration_state_path(instance_uid)
+    legacy_raw: bytes | None = None
+    legacy_baseline: dict[str, Any] | None = None
     if state_path.is_file():
+        if state_path.is_symlink():
+            raise RuntimeError("source migration maintenance state is invalid")
         try:
-            existing = json.loads(state_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
-        if isinstance(existing, dict) and existing.get("schema") == MIGRATION_SOURCE_STATE_SCHEMA:
+            raw = state_path.read_bytes()
+            existing = json.loads(raw)
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise RuntimeError("source migration maintenance state is invalid") from exc
+        if not isinstance(existing, dict) or existing.get("schema") != MIGRATION_SOURCE_STATE_SCHEMA:
+            raise RuntimeError("source migration maintenance state schema is invalid")
+        if "maintenance_scope" not in existing:
+            legacy_baseline = _legacy_source_restored_baseline(
+                config, _inst, root, existing, domains=domains,
+                instance_uid=instance_uid, instance_code=instance_code,
+            )
+            legacy_raw = raw
+        else:
             _validate_source_migration_state(
-                existing,
-                selector=selector,
-                domains=domains,
-                instance_uid=instance_uid,
-                instance_code=instance_code,
+                existing, selector=selector, domains=domains,
+                instance_uid=instance_uid, instance_code=instance_code,
             )
             if existing.get("state") == "quiescent":
                 existing["activation_proof"] = _source_activation_proof(existing)
@@ -1054,6 +1125,11 @@ def _quiesce_migration_source_impl(
         "cron_marker_preexisting": False,
         "source_quiescent": False,
     }
+    if legacy_raw is not None:
+        state["prior_ledger"] = {**_archive_legacy_source_state(state_path, legacy_raw),
+                                 "restored_baseline": legacy_baseline}
+        if state_path.read_bytes() != legacy_raw:
+            raise RuntimeError("source_legacy_state_changed")
     _write_source_migration_state(state_path, state)
     switched = False
     runtime_changed = False
@@ -1306,10 +1382,30 @@ def _source_operation_failure_receipt(
     except Exception:
         domains = []
     state: dict[str, Any] = {}
+    unverified_state = False
     try:
         _path, state = _read_source_migration_state(instance_uid)
+        if _path.is_symlink():
+            state = {}
+            unverified_state = True
     except Exception:
         state = {}
+        try:
+            path = _source_migration_state_path(instance_uid)
+            unverified_state = path.exists() or path.is_symlink()
+        except Exception:
+            unverified_state = True
+    if state:
+        try:
+            _validate_source_migration_state(
+                state, selector=selector, domains=domains,
+                instance_uid=instance_uid, instance_code=instance_code,
+            )
+        except Exception:
+            # A rejected ledger must not lend another attempt its paths,
+            # drain assertions or authoritative/restore evidence.
+            state = {}
+            unverified_state = True
     source_root = str(state.get("source_root") or selector or "")
     preservation: dict[str, Any] = {}
     if state:
@@ -1321,7 +1417,7 @@ def _source_operation_failure_receipt(
     if operation == "source-quiesce":
         restore_errors = list(state.get("restore_errors") or [])
         maintenance_active = bool(state and _source_maintenance_link_active(state))
-        original_active = not state or _source_original_link_active(state)
+        original_active = not unverified_state and (not state or _source_original_link_active(state))
         return {
             "schema": "mcd-instance-migration-source-quiescence-receipt-v1",
             "ok": False,
@@ -1340,7 +1436,8 @@ def _source_operation_failure_receipt(
             "preservation": preservation,
             "error": error,
             "restore_errors": restore_errors,
-            "rollback_required": bool(restore_errors or maintenance_active),
+            "rollback_required": bool(unverified_state or restore_errors or maintenance_active),
+            "ledger_evidence_valid": not unverified_state,
         }
     if operation == "source-restore":
         original_active = bool(state and _source_original_link_active(state))
