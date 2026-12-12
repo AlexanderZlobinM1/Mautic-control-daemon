@@ -1,0 +1,55 @@
+import json
+from types import SimpleNamespace
+import pytest
+from mcd_agent.inventory import InstanceInventory
+from mcd_agent.scenario_context import provide
+from mcd_agent.scenario_rules import ScenarioRulesError
+
+UID='adea3633-a71f-4a5b-98f5-719484835574';DOMAIN='source.example.invalid'
+
+
+@pytest.fixture
+def context(tmp_path):
+    cfg=SimpleNamespace(state_db_path=str(tmp_path/'state.sqlite'))
+    root=tmp_path/'already-removed'
+    with InstanceInventory(cfg.state_db_path) as inventory:
+        inventory.add_or_update_manual(name=DOMAIN,root=str(root),console_path=str(root/'bin/console'),local_php_path=None,
+            mautic_major=7,db_host=None,db_port=None,db_name=None,db_user=None,db_password=None,db_table_prefix=None,
+            instance_uid=DOMAIN)
+        inventory.conn.execute('UPDATE instances SET source=?,primary_domain=?,db_host=?,db_port=?,db_name=?,db_user=? WHERE root=?',
+            ('artifact',DOMAIN,'localhost',3306,'baza_source','korisnik_source',str(root)));inventory.conn.commit()
+    return cfg,root
+
+
+def test_missing_folder_uses_actual_cached_db_without_password_or_target_name_guess(context):
+    cfg,root=context
+    result=provide(cfg,UID,required_fields={'application_root','primary_domain','database_name','database_user','database_consumers_json'},
+        include_retired=True,expected_root=str(root),expected_domain=DOMAIN)
+    assert result['instance_uid']==UID and result['application_root']==str(root)
+    assert result['database_name']=='baza_source' and result['database_user']=='korisnik_source'
+    assert result['instance_code'] is None
+    assert 'password' not in json.dumps(result)
+    consumers=json.loads(result['database_consumers_json'])
+    assert consumers['complete'] is True and consumers['scope']=='registered_instance_inventory'
+    assert consumers['consumers'][0]['database_name']=='baza_source'
+
+
+@pytest.mark.parametrize('bad',['root','domain','uid'])
+def test_context_never_rebinds_foreign_root_domain_or_uuid(context,bad):
+    cfg,root=context;expected_root=str(root);expected_domain=DOMAIN
+    if bad=='root':expected_root=str(root.parent/'other')
+    if bad=='domain':expected_domain='other.example.invalid'
+    if bad=='uid':
+        with InstanceInventory(cfg.state_db_path) as inventory:
+            inventory.conn.execute('UPDATE instances SET instance_uid=?',('92a6e787-b59d-43bb-899c-e3e9fc7f8594',));inventory.conn.commit()
+    with pytest.raises(ScenarioRulesError):provide(cfg,UID,required_fields={'application_root'},include_retired=True,expected_root=expected_root,expected_domain=expected_domain)
+
+
+def test_unknown_cached_db_is_none_not_invented_from_code(context):
+    cfg,root=context
+    with InstanceInventory(cfg.state_db_path) as inventory:
+        inventory.conn.execute('UPDATE instances SET db_name=NULL,db_user=NULL');inventory.conn.commit()
+    result=provide(cfg,UID,required_fields={'database_name','database_user','database_consumers_json'},
+        include_retired=True,expected_root=str(root),expected_domain=DOMAIN)
+    assert result['database_name'] is None and result['database_user'] is None
+    assert json.loads(result['database_consumers_json'])['complete'] is False

@@ -244,7 +244,15 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
         return {"status": "failed", "reason": "scenario_command_pin_unavailable" if expected is not None else "scenario_command_not_registered"}
     try:
         value = validate_command_inputs(record["rules"], job.get("input") or {})
-        result = _run_once(config, record, value, lambda: _execute_record(record, value, job, config))
+        deletion = record["rules"].get("receipt", {}).get("schema") == "mcc-mautic-delete-terminal-receipt-v1"
+        def operation():
+            if not deletion:
+                return _execute_record(record, value, job, config)
+            from mcd_agent.instance_inventory_reconcile import capture_inventory
+            snapshot = capture_inventory(config)
+            return {**_execute_record(record, value, job, config), "_inventory_before": snapshot}
+        result = dict(_run_once(config, record, value, operation))
+        inventory_before = result.pop("_inventory_before", None)
         policy = record["rules"].get("execution")
         operation_id = value[str(policy["operation_id"]).removeprefix("command.inputs.")] if policy else str(job.get("job_id") or job.get("command_id") or "scenario")
         envelope = {**result, "scenario": {
@@ -256,7 +264,36 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
                     "instance_uid": value["instance_uid"], "operation_id": operation_id,
                     "input_sha256": hashlib.sha256(json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
                 }}
-        if result.get("status") == "succeeded" and not result.get("no_replay") and (result.get("terminal_receipt") or {}).get("mutation_started", True):
+        if deletion and result.get("status") == "succeeded":
+            import socket
+            terminal = result.get("terminal_receipt")
+            terminal = terminal if isinstance(terminal, Mapping) else {}
+            scope = terminal.get("scope")
+            scope = scope if isinstance(scope, Mapping) else {}
+            folder = terminal.get("deleted_folder")
+            folder = folder if isinstance(folder, Mapping) else {}
+            if (terminal.get("schema") == "mcc-mautic-delete-terminal-receipt-v1"
+                    and terminal.get("operation") == "delete" and terminal.get("mode") == "apply"
+                    and terminal.get("status") == "succeeded" and type(terminal.get("exit_code")) is int
+                    and terminal["exit_code"] == 0 and terminal.get("run_id") == value.get("run_id")
+                    and scope.get("instance_uid") == value["instance_uid"]
+                    and scope.get("host_address") == value.get("host_address")
+                    and scope.get("host_name") == socket.gethostname()
+                    and folder.get("decision") in {"deleted", "already_absent"}
+                    and folder.get("path") == scope.get("root")
+                    and value.get('expected_root', scope.get('root')) == scope.get('root')
+                    and value.get('expected_domain', scope.get('domain')) == scope.get('domain')
+                    and isinstance(inventory_before, list)):
+                from mcd_agent.instance_inventory_reconcile import reconcile_deleted_root
+                try:
+                    envelope["reconciliation"] = reconcile_deleted_root(
+                        config, before=inventory_before, root=scope["root"],
+                        instance_uid=str(value["instance_uid"]), domain=str(scope.get("domain") or ""))
+                except Exception as exc:
+                    envelope["reconciliation"] = {"status": "pending", "reason": "deleted_placement_reconciliation_failed", "error_type": type(exc).__name__}
+            elif terminal.get("mode") != "preflight":
+                envelope["reconciliation"] = {"status": "pending", "reason": "deleted_placement_terminal_binding_invalid"}
+        elif result.get("status") == "succeeded" and not result.get("no_replay") and (result.get("terminal_receipt") or {}).get("mutation_started", True):
             from mcd_agent.state_push import sync_patch_inventory_after_operation
             try:
                 envelope["reconciliation"] = sync_patch_inventory_after_operation(
@@ -279,7 +316,13 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         uses_target = any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|"))
         if uses_target:
             fields.update({"source_version", "install_type"})
-        providers = provide(config, str(value["instance_uid"]), required_fields=fields) if fields else {}
+        inventory_scope = record["rules"]["context"].get("inventory")
+        scope_options = {}
+        if inventory_scope is not None:
+            scope_options = {"include_retired": True,
+                "expected_root": value[inventory_scope["expected_root"].removeprefix("command.inputs.")],
+                "expected_domain": value[inventory_scope["expected_domain"].removeprefix("command.inputs.")]}
+        providers = provide(config, str(value["instance_uid"]), required_fields=fields, **scope_options) if fields else {}
         _check_applicability(record["rules"], providers)
         requested_target = str(value.get("target") or "")
         catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))

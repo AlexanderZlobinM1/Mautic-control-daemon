@@ -108,6 +108,16 @@ def validate_rules(value: Mapping[str, Any]) -> dict[str, Any]:
         fields = item.get("fields")
         if not isinstance(fields, list) or any(not isinstance(field, str) or not _FIELD_RE.fullmatch(field) for field in fields):
             raise ScenarioRulesError("scenario_rules_provider_invalid")
+    inventory_scope = context.get("inventory")
+    if inventory_scope is not None:
+        inventory_scope = _mapping(inventory_scope, "scenario_rules_inventory_scope_invalid")
+        if set(inventory_scope) != {"include_retired", "expected_root", "expected_domain"} or inventory_scope["include_retired"] is not True:
+            raise ScenarioRulesError("scenario_rules_inventory_scope_invalid")
+        for field, kind in (("expected_root", "path"), ("expected_domain", "string")):
+            expression = inventory_scope[field]
+            item = next((item for item in required if expression == "command.inputs." + item["name"]), None)
+            if item is None or item["type"] != kind:
+                raise ScenarioRulesError("scenario_rules_inventory_scope_invalid")
     bindings = _mapping(context.get("bindings"), "scenario_rules_bindings_invalid")
     for name, source in bindings.items():
         if not _FIELD_RE.fullmatch(name) or not isinstance(source, str) or any(not _PROVIDER_RE.fullmatch(part) for part in source.split("|")):

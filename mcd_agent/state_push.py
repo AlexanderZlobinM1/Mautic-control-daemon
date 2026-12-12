@@ -2822,7 +2822,15 @@ class MCCStatePusher:
         identity = resolve_agent_identity(self.cfg)
         control_store = ControlStore(self.cfg.state_db_path)
         state_identity = state_identity_payload(self.cfg)
-        self._execute_pending_control_jobs(control_store)
+        executed_control = self._execute_pending_control_jobs(control_store)
+        # Completed resource deletion must also be reflected by the durable
+        # local inventory, including old domain-UID aliases. Re-read after
+        # control jobs so an outer push cannot publish its pre-delete list.
+        from mcd_agent.instance_inventory_reconcile import reconcile_recorded_deletions
+        projection = reconcile_recorded_deletions(self.cfg)
+        if projection.get("observed") or (isinstance(executed_control, list) and executed_control):
+            with InstanceInventory(self.cfg.state_db_path) as current_inventory:
+                installs = current_inventory.list_all_instances()
         docker_image_inventory = collect_inventory(
             agent_id=state_identity["agent_id"],
             host_fingerprint=state_identity["host_fingerprint"],
@@ -3130,6 +3138,8 @@ def push_state_now(
         if not pusher.enabled():
             return False, "push disabled"
 
+        from mcd_agent.instance_inventory_reconcile import reconcile_recorded_deletions
+        reconcile_recorded_deletions(cfg)
         inv = InstanceInventory(cfg.state_db_path)
         ensure_seeded(inv, cfg)
         installs = inv.list_all_instances()

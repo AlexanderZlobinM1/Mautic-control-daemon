@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+from uuid import UUID
 from typing import Any
 
 from mcd_agent.scenario_rules import ScenarioRulesError
 
 
-def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None = None) -> dict[str, Any]:
+def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None = None,
+            include_retired: bool = False, expected_root: str | None = None,
+            expected_domain: str | None = None) -> dict[str, Any]:
     from mcd_agent.instance_uid import canonical_instance_uid
     from mcd_agent.inventory import InstanceInventory
     from mcd_agent.install_type import detect_install_type
@@ -18,14 +22,47 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     required = required_fields if required_fields is not None else {"source_version", "health_url"}
     instance_uid = canonical_instance_uid(instance_uid)
 
+    from mcd_agent.instance_identity import read_instance_identity, read_instance_state
     inventory = InstanceInventory(str(config.state_db_path))
     try:
-        matches = [
-            item for item in inventory.list_instances()
-            if canonical_instance_uid(str(getattr(item, "instance_uid", ""))) == instance_uid
-        ]
+        cached = inventory.list_all_instances() if include_retired else inventory.list_instances()
+        databases = {}
+        if include_retired or required & {"database_name", "database_user", "database_host", "database_port", "database_consumers_json"}:
+            databases = {str(row["root"]): {"host": row["db_host"], "port": row["db_port"],
+                         "name": row["db_name"], "user": row["db_user"]}
+                         for row in inventory.conn.execute("SELECT root,db_host,db_port,db_name,db_user FROM instances")}
     finally:
         inventory.close()
+    if include_retired:
+        if (not isinstance(expected_root, str) or not Path(expected_root).is_absolute()
+                or Path(expected_root) == Path('/') or '..' in Path(expected_root).parts or Path(expected_root).is_symlink()
+                or not isinstance(expected_domain, str) or not expected_domain.strip()):
+            raise ScenarioRulesError("scenario_context_instance_locator_invalid")
+        expected_domain = expected_domain.strip().lower().rstrip('.')
+        matches = []
+        for item in cached:
+            if str(Path(item.root)) != str(Path(expected_root)):
+                continue
+            observed_domain = str(item.primary_domain or '').lower().rstrip('.')
+            uid = canonical_instance_uid(str(item.instance_uid or ''))
+            for marker in (read_instance_identity(item.root), read_instance_state(item.root)):
+                if marker and str(marker.get('primary_domain') or expected_domain).lower().rstrip('.') != expected_domain:
+                    raise ScenarioRulesError('scenario_context_instance_domain_conflict')
+                if marker and canonical_instance_uid(marker['instance_uid']) != instance_uid:
+                    raise ScenarioRulesError('scenario_context_instance_identity_conflict')
+            if observed_domain and observed_domain != expected_domain:
+                raise ScenarioRulesError("scenario_context_instance_domain_conflict")
+            if uid != instance_uid:
+                try:
+                    UUID(uid)
+                except ValueError:
+                    if uid != expected_domain:
+                        raise ScenarioRulesError("scenario_context_instance_alias_unproven")
+                else:
+                    raise ScenarioRulesError("scenario_context_instance_identity_conflict")
+            matches.append(item)
+    else:
+        matches = [item for item in cached if canonical_instance_uid(str(item.instance_uid or '')) == instance_uid]
     if len(matches) != 1:
         raise ScenarioRulesError("scenario_context_instance_not_current")
     install = matches[0]
@@ -41,6 +78,24 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     if not health_url and "health_url" in required:
         raise ScenarioRulesError("scenario_context_health_url_unavailable")
     identity = resolve_agent_identity(config) if required & {"host_name", "local_hostname"} else {}
+    db = databases.get(root) or {}
+    consumers_json = None
+    if "database_consumers_json" in required:
+        consumers = []
+        unknown = 0
+        for item in cached:
+            other_db = databases.get(item.root) or {}
+            if not all(other_db.get(field) for field in ("host", "port", "name", "user")):
+                unknown += 1
+                continue
+            if (db.get("name") and other_db["name"] == db["name"]) or (db.get("user") and other_db["user"] == db["user"]):
+                consumers.append({"root": item.root, "instance_uid": item.instance_uid,
+                    "database_host": other_db["host"], "database_port": str(other_db["port"]),
+                    "database_name": other_db["name"], "database_user": other_db["user"]})
+        value = {"schema": "mcd-database-consumer-inventory-v1", "scope": "registered_instance_inventory",
+                 "complete": unknown == 0, "unknown_count": unknown, "selected_root": root, "consumers": consumers}
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        consumers_json = encoded if len(encoded) <= 4096 else None
     return {
         "instance_uid": instance_uid,
         "application_root": root,
@@ -51,7 +106,14 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
         "health_url": health_url,
         "composer_bin": str(getattr(install, "composer_bin", "") or getattr(config, "composer_bin", "") or ""),
         "instance_name": str(getattr(install, "name", "") or ""),
-        "primary_domain": domain,
+        "primary_domain": domain or (expected_domain if include_retired else None),
+        "domains_json": json.dumps(list(getattr(install, "domains", None) or ([domain or expected_domain] if domain or expected_domain else []))),
+        "instance_code": getattr(install, "instance_code", None),
+        "database_name": db.get("name") or None,
+        "database_user": db.get("user") or None,
+        "database_host": db.get("host") or None,
+        "database_port": str(db["port"]) if db.get("port") else None,
+        "database_consumers_json": consumers_json,
         "host_name": str(identity.get("effective_hostname") or ""),
         "local_hostname": str(identity.get("local_hostname") or ""),
     }
