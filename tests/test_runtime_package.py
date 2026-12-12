@@ -50,6 +50,21 @@ class RuntimePackageTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_canonical_gate_rejects_stale_remote_wrong_sha_and_unknown_lane(self) -> None:
+        builder = self._builder_module()
+        with tempfile.TemporaryDirectory(prefix="mcd-canonical-stale-") as temporary:
+            source, commit = _canonical_source_fixture(Path(temporary))
+            with self.assertRaisesRegex(RuntimeError, "source commit mismatch"):
+                builder._canonical_source_commit(source, "0" * 40)
+            with self.assertRaisesRegex(RuntimeError, "unsupported release lane"):
+                builder._canonical_source_commit(source, commit, "arbitrary")
+            subprocess.run(["git", "commit", "--allow-empty", "-qm", "Remote advanced"], cwd=source, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=source, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-q", "--detach", commit], cwd=source, check=True, capture_output=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", commit], cwd=source, check=True)
+            with self.assertRaisesRegex(RuntimeError, "remote readback mismatch"):
+                builder._canonical_source_commit(source, commit)
+
     def test_explicit_dev_lane_uses_only_the_maintained_remote_ref(self) -> None:
         builder = self._builder_module()
         commit = "1" * 40
