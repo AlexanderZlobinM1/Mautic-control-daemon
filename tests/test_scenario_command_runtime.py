@@ -73,3 +73,43 @@ def test_runner_failure_keeps_bounded_terminal_receipt(monkeypatch) -> None:
         assert exc.result["error_code"] == "cache_clear_failed"
     else:
         raise AssertionError("runner failure was swallowed before execute() could preserve it")
+
+
+def test_oversized_success_receipt_is_rejected_with_its_actual_runner_evidence(monkeypatch, tmp_path):
+    import sys
+    from mcd_agent.commercial_self_hosted import ExternalProcessPolicy
+    argv = [str(Path(sys.executable).resolve()), "-c",
+            'import json; print(json.dumps({"schema":"mcd-self-hosted-terminal-receipt-v2",'
+            '"status":"succeeded","records":[{"id":str(i),"notes":"x"*1024} for i in range(40)]}))']
+    monkeypatch.setattr(runtime, "bind_context", lambda *_args, **kwargs: {})
+    monkeypatch.setattr(runtime, "translate_argv", lambda *_args, **kwargs: argv)
+    result = runtime.launch(rules={"receipt": {"schema": "mcd-self-hosted-terminal-receipt-v2"}},
+        entrypoint=Path(argv[0]), command_inputs={}, providers={},
+        runner=ExternalProcessPolicy([], timeout_sec=10), cwd=str(tmp_path))
+    assert result["status"] == "failed" and result["reason"] == "scenario_terminal_receipt_bounded"
+    assert result.get("terminal_receipt") is None
+    evidence = result["runner_evidence"]
+    assert evidence["exit_code"] == 0 and evidence["stdout_bytes"] > 16 * 1024
+    assert evidence["stdout_truncated"] is False and evidence["timed_out"] is False
+    assert result["runner"]["runner"] == {"status": "completed", "evidence": "bounded"}
+
+
+def test_execution_preserves_a_returned_launcher_failure_reason_and_evidence(monkeypatch, tmp_path):
+    import json
+    import tempfile
+    from types import SimpleNamespace
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({}))
+    stage = tempfile.TemporaryDirectory(dir=tmp_path)
+    record = {"catalog_path": str(catalog), "scenario_id": "fixture", "scenario_revision": "1.0.0",
+              "rules": {"context": {"bindings": {}}, "module": {"id": "fixture"}}}
+    monkeypatch.setattr(runtime, "_materialize", lambda row: (stage, {"manifest": {}}, Path(stage.name)/"fixture", None, None, None))
+    failure = {"status": "failed", "reason": "scenario_terminal_receipt_bounded",
+               "runner": {"status": "succeeded", "runner": {"status": "completed", "evidence": "bounded"}},
+               "runner_evidence": {"exit_code": 0, "stdout_bytes": 42116, "timed_out": False}}
+    monkeypatch.setattr(runtime, "launch", lambda **kwargs: failure)
+    result = runtime._execute_record(record, {"instance_uid": "selected", "run_id": "original-job"}, {},
+        SimpleNamespace(config_file_path=str(tmp_path / "config.toml"), command_timeout_sec=1800))
+    assert result["status"] == "failed" and result["reason"] == failure["reason"]
+    assert result["runner"] == failure["runner"] and result["runner_evidence"] == failure["runner_evidence"]
+    assert result["terminal_receipt"] is None

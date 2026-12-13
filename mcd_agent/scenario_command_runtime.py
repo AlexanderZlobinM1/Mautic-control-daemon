@@ -184,11 +184,15 @@ def launch(*, rules: Mapping[str, Any], entrypoint: Path, command_inputs: Mappin
     argv = translate_argv(rules, entrypoint=entrypoint, context=context)
     result = runner.run_typed_cli(argv=argv, cwd=cwd, receipt_schema=str(rules["receipt"]["schema"]))
     receipt = result.get("runner") if isinstance(result, Mapping) else None
+    failure_details = {"runner": dict(result)} if isinstance(result, Mapping) else {}
+    if isinstance(result, Mapping) and isinstance(result.get("runner_evidence"), Mapping):
+        failure_details["runner_evidence"] = dict(result["runner_evidence"])
     if not isinstance(receipt, Mapping):
-        return {"status": "failed", "reason": "scenario_terminal_receipt_missing"}
+        return {"status": "failed", "reason": "scenario_terminal_receipt_missing", **failure_details}
     status = str(receipt.get("status") or "").strip().lower()
     if status not in {"succeeded", "failed"}:
-        return {"status": "failed", "reason": "scenario_terminal_receipt_status_invalid"}
+        reason = "scenario_terminal_receipt_bounded" if receipt.get("evidence") == "bounded" else "scenario_terminal_receipt_status_invalid"
+        return {"status": "failed", "reason": reason, **failure_details}
     return {"status": status, "runner": result, "terminal_receipt": dict(receipt)}
 
 
@@ -398,6 +402,10 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
                     "scenario": {"id": record["scenario_id"], "revision": record["scenario_revision"]},
                     **({"requested_target": requested_target or None, "resolved_target": target} if uses_target else {}),
                     "terminal_receipt": result.get("terminal_receipt"), "runner": result.get("runner")}
+            if result.get("reason"):
+                envelope["reason"] = result["reason"]
+            if isinstance(result.get("runner_evidence"), Mapping):
+                envelope["runner_evidence"] = dict(result["runner_evidence"])
             if maintenance:
                 envelope["maintenance"] = maintenance
                 if maintenance.get("admission_restored") is not True:
