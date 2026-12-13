@@ -4,10 +4,34 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
 from uuid import UUID
 from typing import Any
 
 from mcd_agent.scenario_rules import ScenarioRulesError
+
+
+def _normalize_runtime_executable(value: Any) -> str:
+    """Return the verified non-symlink path for a configured executable.
+
+    Scenario rules deliberately reject symlink paths at the final typed argv
+    boundary.  Host configuration commonly points at an alternatives link
+    (for example ``/usr/bin/php``), so resolve that one observed executable
+    before binding it.  Relative command names remain unchanged for the
+    existing PATH-based configuration contract; absolute paths must resolve
+    to an existing regular executable file and otherwise fail closed.
+    """
+    raw = str(value or "").strip()
+    if not raw or not Path(raw).is_absolute():
+        return raw
+    path = Path(raw)
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ScenarioRulesError("scenario_context_runtime_executable_invalid") from exc
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ScenarioRulesError("scenario_context_runtime_executable_invalid")
+    return resolved.as_posix()
 
 
 def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None = None,
@@ -71,7 +95,10 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     source_version = str(evidence.get("version") or "").strip()
     if not source_version and "source_version" in required:
         raise ScenarioRulesError("scenario_context_version_unavailable")
-    php_bin = str(getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php")
+    raw_php_bin = getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php"
+    # Do not make an unrelated scenario depend on an unused runtime field;
+    # normalize only when the selected rules actually bind php_bin.
+    php_bin = _normalize_runtime_executable(raw_php_bin) if "php_bin" in required else str(raw_php_bin)
     run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
     domain = str(getattr(install, "primary_domain", "") or "").strip()
     health_url = str(getattr(install, "health_url", "") or "").strip() or ("https://" + domain.rstrip("/") + "/s/login" if domain else "")

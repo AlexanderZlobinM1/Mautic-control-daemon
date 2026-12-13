@@ -53,3 +53,31 @@ def test_unknown_cached_db_is_none_not_invented_from_code(context):
         include_retired=True,expected_root=str(root),expected_domain=DOMAIN)
     assert result['database_name'] is None and result['database_user'] is None
     assert json.loads(result['database_consumers_json'])['complete'] is False
+
+
+def test_runtime_php_symlink_is_normalized_to_verified_executable(context):
+    cfg, root = context
+    target = root.parent / 'php8.4'
+    target.write_text('#!/bin/sh\n', encoding='utf-8')
+    target.chmod(0o755)
+    link = root.parent / 'php'
+    link.symlink_to(target)
+    with InstanceInventory(cfg.state_db_path) as inventory:
+        inventory.conn.execute('UPDATE instances SET runtime_php_bin=? WHERE root=?', (str(link), str(root)))
+        inventory.conn.commit()
+
+    result = provide(cfg, UID, required_fields={'php_bin'}, include_retired=True,
+                     expected_root=str(root), expected_domain=DOMAIN)
+    assert result['php_bin'] == str(target)
+
+
+def test_missing_absolute_runtime_php_fails_closed(context):
+    cfg, root = context
+    missing = root.parent / 'missing-php'
+    with InstanceInventory(cfg.state_db_path) as inventory:
+        inventory.conn.execute('UPDATE instances SET runtime_php_bin=? WHERE root=?', (str(missing), str(root)))
+        inventory.conn.commit()
+
+    with pytest.raises(ScenarioRulesError, match='runtime_executable'):
+        provide(cfg, UID, required_fields={'php_bin'}, include_retired=True,
+                expected_root=str(root), expected_domain=DOMAIN)
