@@ -15,6 +15,22 @@ from mcd_agent.mautic_patch_plan_v3 import execute
 SCHEMA = "mcd-mautic-patch-operation-v1"
 
 
+def _persist_operation_receipt(context, receipt):
+    run_id, phase = receipt.get("run_id"), receipt.get("phase")
+    if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id)
+            or phase is not None and (not isinstance(phase, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", phase))):
+        return
+    try:
+        from mcd_agent.mautic_patch_runtime import _save_local_receipt
+        suffix = "." + phase if phase else ""
+        receipt["receipt_path"] = str(_save_local_receipt(
+            Path(context["context"]["application_root"]), run_id + suffix, receipt))
+        receipt["receipt_persistence"] = {"status": "saved"}
+    except Exception as exc:
+        # A terminal operation must never be rerun because its audit write failed.
+        receipt["receipt_persistence"] = {"status": "failed", "reason": type(exc).__name__}
+
+
 def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
         reconcile=True):
@@ -45,6 +61,7 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         reconcile=True):
     receipt = dict(schema=SCHEMA, status="error", operation=operation,
         instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[])
+    context = None
     try:
         if (operation not in {"status", "verify", "apply", "rollback"}
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(run_id or ""))):
@@ -129,15 +146,7 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                 raise ValueError("patch_execution_failed")
         receipt["status"] = "success"
         if operation in {"apply", "rollback"} and records:
-            try:
-                from mcd_agent.mautic_patch_runtime import _save_local_receipt
-                suffix = "." + phase if phase else ""
-                receipt["receipt_path"] = str(_save_local_receipt(
-                    Path(context["context"]["application_root"]), run_id + suffix, receipt))
-                receipt["receipt_persistence"] = {"status": "saved"}
-            except Exception as exc:
-                # Execution is already terminal; metadata failure cannot rerun it.
-                receipt["receipt_persistence"] = {"status": "failed", "reason": type(exc).__name__}
+            _persist_operation_receipt(context, receipt)
         if operation in {"apply", "rollback"} and reconcile:
             try:
                 from mcd_agent.state_push import sync_patch_inventory_after_operation
@@ -154,6 +163,8 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
             failure = evidence.get("failure")
             if isinstance(failure, dict) and failure.get("id") in receipt["selected"]:
                 receipt["records"].append(dict(id=failure["id"], decision="error", gates=failure.get("gates", [])))
+        if context is not None and operation in {"apply", "rollback"}:
+            _persist_operation_receipt(context, receipt)
         return receipt
 
 

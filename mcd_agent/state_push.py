@@ -2257,6 +2257,15 @@ def _detect_sender_profile(root: str, plugins: list[dict[str, str]]) -> dict[str
     }
 
 
+def _runtime_profile_observation(config, install, profile):
+    wire = profile.safe_dict()
+    if profile.allows("core-upgrade"):
+        from mcd_agent.mautic_upgrade_runtime import cached_applicability
+        if not cached_applicability(config, install.instance_uid):
+            wire["operations"].remove("core-upgrade")
+    return wire
+
+
 class MCCStatePusher:
     def __init__(self, cfg: AgentConfig, runtime_store: Any | None = None) -> None:
         self.cfg = cfg
@@ -2900,7 +2909,7 @@ class MCCStatePusher:
                     "runtime_adapter": str(i.runtime_adapter or ""),
                     "runtime_image_ref": str(i.runtime_image_ref or ""),
                     "docker_runtime_capability": getattr(i, "docker_runtime_capability", None) if str(i.runtime or "").strip().lower() == "docker" else None,
-                    "runtime_profile": runtime_profile.safe_dict(),
+                    "runtime_profile": _runtime_profile_observation(self.cfg, i, runtime_profile),
                     "plugins": plugins,
                     "plugin_inventory": plugin_observation,
                     "instance_maintenance": collect_instance_maintenance(self.cfg, i),

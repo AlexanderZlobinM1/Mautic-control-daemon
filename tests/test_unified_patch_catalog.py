@@ -116,3 +116,50 @@ def test_target_override_without_active_upgrade_is_rejected_before_fetch(tmp_pat
     result = run(config, instance_uid=installs[0].instance_uid, run_id="not-an-upgrade",
         target_version="7.2.4", phase="post_source_install", catalog_sha256="0" * 64, reconcile=False)
     assert result["reason"] == "patch_target_not_bound_to_active_upgrade"
+
+
+@pytest.mark.parametrize("audit_write_fails", [False, True])
+def test_ambiguous_source_failure_retains_scoped_terminal_evidence_without_reapplying(tmp_path, monkeypatch, audit_write_fails):
+    config, installs = populated(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    config.mcc_url = "https://example.invalid"
+    value = catalog_fixture()
+    source = Path(selected.root) / "docroot/app/fixture.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("unknown source state\n")
+    neighbor_file = Path(neighbor.root) / "untouched"
+    neighbor_file.write_text("neighbor")
+    monkeypatch.setattr("mcd_agent.plugins._fetch_json", lambda *a, **k: value)
+    if audit_write_fails:
+        def fail(*args):
+            raise OSError("private filesystem detail")
+        monkeypatch.setattr("mcd_agent.mautic_patch_runtime._save_local_receipt", fail)
+    phase = value["records"][0]["phases"][0]
+    result = run(config, instance_uid=selected.instance_uid, run_id="failed-patch-audit",
+        phase=phase, patch_ids=[value["records"][0]["id"]], reconcile=False)
+    assert result["status"] == "error" and result["reason"] == "patch_source_state_ambiguous"
+    assert result["selected"] == [value["records"][0]["id"]]
+    assert result["records"][0]["decision"] == "error"
+    assert source.read_text() == "unknown source state\n" and neighbor_file.read_text() == "neighbor"
+    assert "private filesystem detail" not in json.dumps(result)
+    if audit_write_fails:
+        assert result["receipt_persistence"] == {"status": "failed", "reason": "OSError"}
+    else:
+        saved = json.loads(Path(result["receipt_path"]).read_text())
+        assert saved["status"] == "error" and saved["reason"] == result["reason"]
+        assert saved["instance_uid"] == selected.instance_uid and saved["run_id"] == "failed-patch-audit"
+        assert saved["selected"] == result["selected"] and saved["phase"] == phase
+
+
+def test_verify_failure_does_not_save_a_mutating_operation_receipt(tmp_path, monkeypatch):
+    config, installs = populated(tmp_path, monkeypatch)
+    config.mcc_url = "https://example.invalid"
+    value = catalog_fixture()
+    source = Path(installs[0].root) / "docroot/app/fixture.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("unknown\n")
+    monkeypatch.setattr("mcd_agent.plugins._fetch_json", lambda *a, **k: value)
+    monkeypatch.setattr("mcd_agent.mautic_patch_runtime._save_local_receipt", lambda *a: pytest.fail("verify wrote an operation receipt"))
+    result = run(config, instance_uid=installs[0].instance_uid, run_id="verify-failure", operation="verify", reconcile=False)
+    assert result["status"] == "error" and result["reason"] == "patch_source_state_ambiguous"
+    assert "receipt_persistence" not in result

@@ -347,12 +347,9 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
     maintenance = {}
     try:
         expressions = record["rules"]["context"]["bindings"].values()
-        fields = {part.split(".")[-1] for expression in expressions for part in expression.split("|")
-                  if part.split(".")[0] in {"selected_instance", "runtime"}}
-        fields.update(condition["from"].split(".")[-1] for condition in (record["rules"].get("applicability") or {}).get("conditions", []))
+        from mcd_agent.scenario_context import required_provider_fields
+        fields = required_provider_fields(record["rules"])
         uses_target = any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|"))
-        if uses_target:
-            fields.update({"source_version", "install_type"})
         inventory_scope = record["rules"]["context"].get("inventory")
         scope_options = {}
         if inventory_scope is not None:

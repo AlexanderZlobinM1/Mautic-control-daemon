@@ -11,6 +11,17 @@ from typing import Any
 from mcd_agent.scenario_rules import ScenarioRulesError
 
 
+def required_provider_fields(rules: Any) -> set[str]:
+    expressions = rules.get("context", {}).get("bindings", {}).values()
+    fields = {part.split(".")[-1] for expression in expressions for part in expression.split("|")
+              if part.split(".")[0] in {"selected_instance", "runtime"}}
+    fields.update(condition["from"].split(".")[-1]
+                  for condition in (rules.get("applicability") or {}).get("conditions", []))
+    if any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|")):
+        fields.update({"source_version", "install_type"})
+    return fields
+
+
 def _normalize_runtime_executable(value: Any) -> str:
     """Return the verified non-symlink path for a configured executable.
 

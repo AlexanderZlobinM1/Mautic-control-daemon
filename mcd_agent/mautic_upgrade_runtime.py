@@ -41,6 +41,26 @@ class UpgradeAdmissionError(ValueError):
         self.code, self.evidence = code, evidence or {}
 
 
+def cached_applicability(config, instance_uid):
+    """Use the dispatch predicate for normal cached availability, never a probe."""
+    import sqlite3
+    from mcd_agent.operation_support_providers import scenario_operations
+    from mcd_agent.scenario_context import provide, required_provider_fields
+    from mcd_agent.scenario_command_runtime import _check_applicability
+    try:
+        records = [row for row in scenario_operations(config)
+                   if row["rules"]["module"].get("id") == "mautic-upgrade"
+                   and row["rules"]["module"].get("capability") == "apply"]
+        if len(records) != 1:
+            return False
+        rules = records[0]["rules"]
+        providers = provide(config, instance_uid, required_fields=required_provider_fields(rules))
+        _check_applicability(rules, providers)
+        return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+        return False
+
+
 def owns_admission(config, root, run_id):
     """The job ID joins an existing exact operation; it is not a bypass flag."""
     from mcd_agent.mautic_local_context import load_cached_install

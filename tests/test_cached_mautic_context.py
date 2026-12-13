@@ -165,3 +165,48 @@ def test_normal_composer_observation_omits_unusable_executable(tmp_path, monkeyp
         binary.chmod(0o644)
     monkeypatch.setattr("mcd_agent.install_readiness.shutil.which", lambda command: str(binary))
     assert observed_executable_path("composer") is None
+
+
+def test_normal_upgrade_availability_waits_for_the_same_cached_dispatch_fields(tmp_path, monkeypatch):
+    from mcd_agent.state_push import _runtime_profile_observation
+    from mcd_agent.runtime_matrix import build_runtime_profile
+    monkeypatch.setattr("mcd_agent.install_readiness.observed_executable_path", lambda command: None)
+    config, installs = populated(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    (Path(selected.root) / "composer.json").write_text('{"name":"mautic/recommended-project"}')
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        selected = next(i for i in inventory.list_instances() if i.root == selected.root)
+    # A verified host-loaded declaration alone cannot make missing local facts ready.
+    row = {"rules": {"module": {"id": "mautic-upgrade", "capability": "apply"},
+                     "context": {"bindings": {"composer": "selected_instance.composer_bin",
+                                                "source": "selected_instance.source_version"}},
+                     "applicability": {}}}
+    monkeypatch.setattr("mcd_agent.operation_support_providers.scenario_operations", lambda cfg: [row])
+    profile = build_runtime_profile(runtime="host", install_type="composer")
+    assert profile.allows("core-upgrade")
+    assert "core-upgrade" not in _runtime_profile_observation(config, selected, profile)["operations"]
+    # ZIP has no mandatory Composer dependency despite the optional binding.
+    zip_profile = build_runtime_profile(runtime="host", install_type="zip")
+    assert "core-upgrade" in _runtime_profile_observation(config, neighbor, zip_profile)["operations"]
+
+    binary = tmp_path / "actual-composer"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr("mcd_agent.install_readiness.observed_executable_path", lambda command: str(binary))
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        selected = next(i for i in inventory.list_instances() if i.root == selected.root)
+    monkeypatch.setattr("mcd_agent.install_readiness.observed_executable_path", lambda *_: pytest.fail("command-time observation"))
+    assert "core-upgrade" in _runtime_profile_observation(config, selected, profile)["operations"]
+    # Manifest applicability remains the authority, even after the cache is complete.
+    row["rules"]["applicability"]["conditions"] = [{"from": "selected_instance.source_version", "type": "semver", "minimum": "8.0.0"}]
+    assert "core-upgrade" not in _runtime_profile_observation(config, selected, profile)["operations"]
+
+
+def test_unsupported_runtime_profile_never_asks_for_upgrade_context(tmp_path, monkeypatch):
+    from mcd_agent.state_push import _runtime_profile_observation
+    from mcd_agent.runtime_matrix import build_runtime_profile
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.cached_applicability", lambda *_: pytest.fail("unsupported runtime context requested"))
+    profile = build_runtime_profile(runtime="docker", install_type="composer", capabilities=["image-managed-upgrade"])
+    assert "core-upgrade" not in _runtime_profile_observation(None, SimpleNamespace(instance_uid="unselected"), profile)["operations"]
