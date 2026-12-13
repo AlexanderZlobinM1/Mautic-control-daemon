@@ -53,6 +53,13 @@ _MCC_403_DETAIL_RE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
 _IMPLEMENTED_EXECUTION_KINDS = {"git_patch_v1"}
 
 
+def _version_tuple(value: str) -> tuple[int, int, int] | None:
+    match = _VERSION_RE.fullmatch(str(value).strip())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
 class MauticPatchResolutionError(RuntimeError):
     """The MCC catalog could not safely resolve or record a patch operation."""
 
@@ -65,7 +72,13 @@ def _contract() -> dict[str, Any]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise MauticPatchResolutionError("resolution_contract_unavailable") from exc
-    if value.get("schema") != RESOLUTION_SCHEMA or value.get("minimum_agent_version") != __version__:
+    minimum = value.get("minimum_agent_version")
+    if (
+        value.get("schema") != RESOLUTION_SCHEMA
+        or _version_tuple(str(minimum or "")) is None
+        or _version_tuple(__version__) is None
+        or _version_tuple(__version__) < _version_tuple(str(minimum))
+    ):
         raise MauticPatchResolutionError("resolution_contract_version_mismatch")
     return value
 
@@ -105,13 +118,6 @@ def read_plan_file(path: str, expected_sha256: str) -> str:
     if canonical_json_sha256(plan) != expected_sha256:
         raise MauticPatchResolutionError("plan_file_sha256_mismatch")
     return text
-
-
-def _version_tuple(value: str) -> tuple[int, int, int] | None:
-    match = _VERSION_RE.fullmatch(value.strip())
-    if not match:
-        return None
-    return tuple(int(part) for part in match.groups())
 
 
 def _endpoint(config: AgentConfig, suffix: str) -> str:

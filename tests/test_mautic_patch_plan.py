@@ -16,7 +16,7 @@ def test_contract_has_no_embedded_patch_catalog_and_advertises_both_generic_vers
     assert 'patches' not in advertised
     assert 'mautic-patch-plan-v3' in advertised['capabilities']
     assert 'mautic-patch-plan-v2' in advertised['capabilities']
-    assert advertised['minimum_agent_version'] == __version__
+    assert tuple(map(int, advertised['minimum_agent_version'].split('.'))) <= tuple(map(int, __version__.split('.')))
 
 
 def test_static_catalog_is_rejected_without_source_access(tmp_path):

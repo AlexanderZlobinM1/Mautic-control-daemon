@@ -199,7 +199,10 @@ class MauticPatchResolutionTransportTests(unittest.TestCase):
         contract = resolution._contract()
         self.assertIn("before_campaign_trigger", contract["phases"])
         self.assertIn("before_campaign_trigger", resolution._PHASES)
-        self.assertEqual(contract["minimum_agent_version"], __version__)
+        self.assertLessEqual(
+            resolution._version_tuple(contract["minimum_agent_version"]),
+            resolution._version_tuple(__version__),
+        )
 
     def test_requires_rollback_run_id(self):
         with self.assertRaisesRegex(resolution.MauticPatchResolutionError, "rollback_run_id_required"):
