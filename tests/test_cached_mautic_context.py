@@ -114,3 +114,54 @@ def test_domain_without_observed_url_does_not_invent_https_health_endpoint(tmp_p
     from mcd_agent.scenario_rules import ScenarioRulesError
     with pytest.raises(ScenarioRulesError, match="health_url_unavailable"):
         provide(config, selected.instance_uid, required_fields={"health_url"})
+
+
+def test_normal_inventory_caches_actual_composer_path_commands_never_lookup_again(tmp_path, monkeypatch):
+    binary = tmp_path / "composer-actual"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    alias = tmp_path / "composer"
+    alias.symlink_to(binary)
+    monkeypatch.setattr("mcd_agent.install_readiness.shutil.which", lambda command: str(alias) if command == "composer" else None)
+    config, installs = populated(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    assert selected.mautic_context["composer_bin"] == str(binary)
+    before = cached_local_context(neighbor)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("command attempted runtime discovery instead of its active cache")
+
+    monkeypatch.setattr("mcd_agent.install_readiness.observed_executable_path", forbidden)
+    monkeypatch.setattr("mcd_agent.install_readiness.shutil.which", forbidden)
+    result = provide(config, selected.instance_uid, required_fields={"composer_bin"})
+    assert result["composer_bin"] == str(binary)
+    assert cached_local_context(neighbor) == before
+
+
+def test_missing_cached_composer_fails_before_execution_but_zip_does_not_depend_on_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("mcd_agent.install_readiness.shutil.which", lambda command: None)
+    config, installs = populated(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    (Path(selected.root) / "composer.json").write_text('{"name":"mautic/recommended-project"}')
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        selected = next(i for i in inventory.list_instances() if i.root == selected.root)
+    assert selected.install_type == "composer"
+    assert "composer_bin" not in selected.mautic_context
+    from mcd_agent.scenario_rules import ScenarioRulesError
+    with pytest.raises(ScenarioRulesError, match="scenario_context_composer_bin_unavailable"):
+        provide(config, selected.instance_uid, required_fields={"composer_bin"})
+    assert provide(config, neighbor.instance_uid, required_fields={"composer_bin"})["composer_bin"] == ""
+
+
+@pytest.mark.parametrize("kind", ["directory", "not_executable", "missing"])
+def test_normal_composer_observation_omits_unusable_executable(tmp_path, monkeypatch, kind):
+    from mcd_agent.install_readiness import observed_executable_path
+    binary = tmp_path / "composer"
+    if kind == "directory":
+        binary.mkdir()
+    elif kind == "not_executable":
+        binary.write_text("not executable")
+        binary.chmod(0o644)
+    monkeypatch.setattr("mcd_agent.install_readiness.shutil.which", lambda command: str(binary))
+    assert observed_executable_path("composer") is None

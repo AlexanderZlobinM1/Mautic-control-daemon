@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import grp
+import os
 import pwd
 from pathlib import Path
 import re
@@ -37,6 +38,18 @@ def _cmd_version(cmd: str, args: list[str] | None = None) -> tuple[bool, str]:
     if rc != 0 and not out:
         return True, ""
     return True, out.splitlines()[0].strip() if out else ""
+
+
+def observed_executable_path(command: str) -> str | None:
+    """Share an actual normal-observation PATH fact without executing the tool."""
+    raw = shutil.which(command)
+    if not raw:
+        return None
+    try:
+        resolved = Path(raw).resolve(strict=True)
+        return str(resolved) if resolved.is_file() and os.access(resolved, os.X_OK) else None
+    except (OSError, RuntimeError):
+        return None
 
 
 def _version_tuple(raw: str) -> list[int]:
@@ -289,7 +302,7 @@ def collect_mautic_install_readiness(cfg: Any | None = None) -> dict[str, Any]:
         "composer": {
             "installed": bool(composer_exists),
             "version": composer_version,
-            "path": shutil.which("composer") or "",
+            "path": observed_executable_path("composer") or "",
         },
         "node": {
             "installed": bool(node_exists),

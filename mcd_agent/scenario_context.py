@@ -110,6 +110,14 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     health_url = str((getattr(install, "mautic_context", None) or {}).get("health_url") or "").strip()
     if not health_url and "health_url" in required:
         raise ScenarioRulesError("scenario_context_health_url_unavailable")
+    composer_bin = str((getattr(install, "mautic_context", None) or {}).get("composer_bin") or "").strip()
+    if "composer_bin" in required:
+        if not composer_bin and install.install_type == "composer":
+            raise ScenarioRulesError("scenario_context_composer_bin_unavailable")
+        if composer_bin:
+            if not Path(composer_bin).is_absolute():
+                raise ScenarioRulesError("scenario_context_runtime_executable_invalid")
+            composer_bin = _normalize_runtime_executable(composer_bin)
     identity = resolve_agent_identity(config) if required & {"host_name", "local_hostname"} else {}
     db = databases.get(root) or {}
     consumers_json = None
@@ -141,7 +149,7 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
         "run_as_user": run_as_user,
         "php_bin": php_bin,
         "health_url": health_url,
-        "composer_bin": str(getattr(install, "composer_bin", "") or getattr(config, "composer_bin", "") or ""),
+        "composer_bin": composer_bin,
         "instance_name": str(getattr(install, "name", "") or ""),
         "primary_domain": domain or (expected_domain if include_retired else None),
         "domains_json": json.dumps(list(getattr(install, "domains", None) or ([domain or expected_domain] if domain or expected_domain else []))),

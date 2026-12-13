@@ -54,6 +54,10 @@ def observe_inventory_context(install):
         health_url = observed_health_url(install)
         if health_url:
             value["health_url"] = health_url
+        from mcd_agent.install_readiness import observed_executable_path
+        composer_bin = observed_executable_path("composer")
+        if composer_bin:
+            value["composer_bin"] = composer_bin
         return value
     except (OSError, ValueError, RuntimeError):
         return None
