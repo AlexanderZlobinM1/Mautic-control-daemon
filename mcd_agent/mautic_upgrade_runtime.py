@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from contextlib import contextmanager
 
 from mcd_agent.state_db import connect_state_db
 
@@ -14,18 +16,87 @@ def operation_key(run_id):
 
 
 def active_context(config, instance_uid, run_id):
+    from mcd_agent.instance_uid import canonical_instance_uid
     conn = connect_state_db(config.state_db_path)
     try:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sync'").fetchone():
             return None
         row = conn.execute("SELECT payload_json FROM runtime_sync WHERE key=?", (operation_key(run_id),)).fetchone()
         value = json.loads(row[0]) if row else {}
-        if (value.get("phase") == "started" and value.get("instance_uid") == instance_uid
-                and value.get("operation_id") == run_id):
+        from mcd_agent.update_admission import _pid_is_alive, _pid_start_time
+        pid, start = value.get("executor_pid"), value.get("pid_start_time")
+        live = (type(pid) is int and type(start) is int and start > 0
+                and _pid_is_alive(pid) and _pid_start_time(pid) == start)
+        if (value.get("phase") == "started" and canonical_instance_uid(value.get("instance_uid", "")) == canonical_instance_uid(instance_uid)
+                and value.get("operation_id") == run_id and live):
             return value.get("upgrade_context")
         return None
     finally:
         conn.close()
+
+
+class UpgradeAdmissionError(ValueError):
+    def __init__(self, code, evidence=None):
+        super().__init__(code)
+        self.code, self.evidence = code, evidence or {}
+
+
+def owns_admission(config, root, run_id):
+    """The job ID joins an existing exact operation; it is not a bypass flag."""
+    from mcd_agent.mautic_local_context import load_cached_install
+    from mcd_agent.maintenance_mode import _read_instance_maintenance
+    if not isinstance(run_id,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
+        return False
+    if not getattr(config,"scheduler_pause_flag_path",None):
+        return False
+    install = load_cached_install(config, root=root)
+    active = active_context(config, install.instance_uid, run_id)
+    marker = _read_instance_maintenance(config, root)
+    domain = str(install.primary_domain or (install.domains or [""])[0]).lower().rstrip(".")
+    return bool(active and active.get("root") == root and marker.get("active") is True
+                and marker.get("domain") == domain
+                and marker.get("operation_id") == run_id and marker.get("instance_uid") == install.instance_uid)
+
+
+@contextmanager
+def admission(config, instance_uid, run_id):
+    from mcd_agent.mautic_local_context import load_cached_install
+    from mcd_agent.maintenance_mode import instance_maintenance, focused_running_observation, InstanceMaintenanceError
+    from mcd_agent.source_operation import source_operation_lease
+    if not getattr(config,"scheduler_pause_flag_path",None):
+        raise UpgradeAdmissionError("upgrade_admission_namespace_unavailable")
+    install = load_cached_install(config, instance_uid=instance_uid)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(run_id or "")):
+        raise UpgradeAdmissionError("upgrade_run_id_invalid")
+    active = active_context(config, install.instance_uid, run_id)
+    if active is None or active.get("root") != install.root:
+        raise UpgradeAdmissionError("upgrade_execution_intent_not_active")
+    evidence = {"scope": "instance", "instance_uid": instance_uid, "run_id": run_id,
+                "neighbors_affected": False, "cron_stopped": False, "processes_killed": False}
+    owned = False
+    with source_operation_lease(config):
+        try:
+            before = instance_maintenance(config, install, action="status")
+            if before["active"]:
+                raise UpgradeAdmissionError("upgrade_instance_maintenance_already_active", evidence)
+            enabled = instance_maintenance(config, install, action="on", operation_id=run_id)
+            if not enabled["changed"]:
+                raise UpgradeAdmissionError("upgrade_instance_admission_not_owned", evidence)
+            owned = True
+            observation = focused_running_observation(config, install.root)
+            evidence.update(admission="blocked", **observation)
+            if not observation["running_observation_complete"] or not observation["drained"]:
+                raise UpgradeAdmissionError("upgrade_instance_not_drained", evidence)
+            yield evidence
+        except InstanceMaintenanceError as exc:
+            raise UpgradeAdmissionError(str(exc), evidence) from exc
+        finally:
+            if owned:
+                try:
+                    off = instance_maintenance(config, install, action="off", expected_operation_id=run_id)
+                    evidence["admission_restored"] = off["active"] is False
+                except (OSError, InstanceMaintenanceError) as exc:
+                    evidence.update(admission_restored=False, restore_error=type(exc).__name__)
 
 
 def reconcile_selected(config, instance_uid, operation_id):

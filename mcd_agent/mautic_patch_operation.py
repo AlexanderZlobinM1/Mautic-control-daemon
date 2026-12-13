@@ -18,6 +18,31 @@ SCHEMA = "mcd-mautic-patch-operation-v1"
 def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
         reconcile=True):
+    from contextlib import nullcontext
+    from mcd_agent.source_operation import source_operation_lease
+    lease = source_operation_lease(config) if operation in {"apply", "rollback"} else nullcontext()
+    with lease:
+        from mcd_agent.maintenance_mode import instance_dispatch_fence
+        from mcd_agent.mautic_upgrade_runtime import owns_admission
+        try:
+            install = load_cached_install(config, instance_uid=instance_uid)
+            fence = instance_dispatch_fence(config, install.root) if operation in {"apply", "rollback"} else nullcontext(True)
+            with fence as admitted:
+                if not admitted and not owns_admission(config, install.root, run_id):
+                    raise ValueError("instance_maintenance_admission_blocked")
+                return _run(config, instance_uid=instance_uid, run_id=run_id, operation=operation,
+                    patch_ids=patch_ids, phase=phase, target_version=target_version,
+                    catalog_sha256=catalog_sha256, trigger=trigger, reconcile=reconcile)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            reason = str(exc)
+            return dict(schema=SCHEMA, status="error", operation=operation,
+                instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[],
+                reason=reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason) else "patch_operation_failed")
+
+
+def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
+        phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
+        reconcile=True):
     receipt = dict(schema=SCHEMA, status="error", operation=operation,
         instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[])
     try:
@@ -39,6 +64,9 @@ def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                 raise ValueError("patch_target_not_bound_to_active_upgrade")
             source = active["source_version"]
             trigger = "upgrade_lifecycle"
+            from mcd_agent.mautic_upgrade_runtime import owns_admission
+            if not owns_admission(config, install.root, run_id):
+                raise ValueError("patch_upgrade_admission_not_owned")
         elif target != source:
             raise ValueError("patch_target_not_bound_to_active_upgrade")
         catalog = fetch_catalog(config, expected_sha256=catalog_sha256)

@@ -14,11 +14,13 @@ import secrets
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 
 from mcd_agent import __version__, state_recovery
+from mcd_agent.mautic_upgrade_runtime import owns_admission as _owns_upgrade_admission
 from mcd_agent.backup import (
     backup_preflight,
     backup_profile_apply_sync,
@@ -1167,7 +1169,7 @@ def _apt_job_cli(cfg, args) -> int:
         store.close()
 
 
-@instance_admission_gate(config_from="cfg", blocked=lambda: (2, "instance_maintenance_admission_blocked"))
+@instance_admission_gate(config_from="cfg", blocked=lambda: (2, "instance_maintenance_admission_blocked"), owner_admission=_owns_upgrade_admission)
 def _run_manual_command_with_scheduler(
     *,
     cfg,
@@ -1178,8 +1180,19 @@ def _run_manual_command_with_scheduler(
     timeout_sec: int,
     run_as_user: str | None,
     console_args: list[str] | None = None,
+    operation_id: str | None = None,
 ) -> tuple[int, str]:
-    if instance_maintenance_paused(cfg, root):
+    owned_upgrade = False
+    if operation_id is not None:
+        from mcd_agent.mautic_upgrade_runtime import owns_admission
+        try:
+            owned_upgrade = owns_admission(cfg, root, operation_id)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            return 2, "instance_operation_admission_unavailable"
+        if not owned_upgrade or command not in {"version", "cache:clear", "cache:warmup",
+                "doctrine:migrations:migrate", "mautic:update:apply", "mautic:assets:generate", "assets:install"}:
+            return 2, "instance_operation_admission_not_owned"
+    if instance_maintenance_paused(cfg, root) and not owned_upgrade:
         return 2, "instance_maintenance_admission_blocked"
     task_type = command_task_type(command)
     if (
@@ -2283,6 +2296,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     exec_cmd.add_argument("--php-bin", default="/usr/bin/php")
     exec_cmd.add_argument("--timeout", type=int, default=1800)
     exec_cmd.add_argument("--run-as-user", default="www-data")
+    exec_cmd.add_argument("--run-id", help="Join the exact active MCD-owned upgrade operation")
 
     exec_cmd.add_argument("--console-arg", action="append", default=[], help="One literal Mautic argument; repeat --console-arg=VALUE")
 
@@ -3978,7 +3992,7 @@ def main() -> int:
             except ValueError as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
-        note = maybe_notify_update(cfg)
+        note = None if args.run_id else maybe_notify_update(cfg)
         if note:
             print(f"NOTICE: {note}")
         rc, output = _run_manual_command_with_scheduler(
@@ -3990,6 +4004,7 @@ def main() -> int:
             timeout_sec=args.timeout,
             run_as_user=run_as_user,
             console_args=args.console_arg,
+            **({"operation_id": args.run_id} if args.run_id else {}),
         )
         if output:
             print(output)

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import time
 from typing import Any
@@ -649,6 +650,7 @@ def instance_maintenance_paused(cfg: Any, root: str) -> bool:
 
 def instance_maintenance(
     cfg: Any, inst: Any, *, action: str = "status", expected_root: str = "", expected_domain: str = "",
+    operation_id: str | None = None, expected_operation_id: str | None = None,
 ) -> dict[str, Any]:
     """One focused handler shared by interactive/API and migration callers."""
     uid = str(getattr(inst, "instance_uid", "") or "").strip()
@@ -678,12 +680,18 @@ def instance_maintenance(
         with instance_dispatch_fence(cfg, root, exclusive=True):
             state = observe()
             active = action == "on"
+            if expected_operation_id is not None and state.get("operation_id") != expected_operation_id:
+                raise InstanceMaintenanceError("instance_maintenance_owner_changed")
+            if active and operation_id is not None and state.get("active") and state.get("operation_id") != operation_id:
+                raise InstanceMaintenanceError("instance_maintenance_already_owned")
             changed = state.get("active", False) != active
             if changed:
                 import tempfile
                 path, _ = _instance_maintenance_paths(cfg, root)
                 state = {"schema": INSTANCE_MAINTENANCE_SCHEMA, "instance_uid": uid,
                          "root": root, "domain": domain, "active": active, "changed_at": _utc_now_iso()}
+                if operation_id is not None:
+                    state["operation_id"] = operation_id
                 fd, temporary = tempfile.mkstemp(prefix=".maintenance-", dir=path.parent)
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -713,7 +721,7 @@ def instance_maintenance(
             "running_observation_complete": False, "drained": False, "observation_error": "not_requested"}
 
 
-def instance_admission_gate(*, root_from: str = "root", config_from: str = "config", blocked=None):
+def instance_admission_gate(*, root_from: str = "root", config_from: str = "config", blocked=None, owner_admission=None):
     """Apply the same focused fence to an existing admission entry point."""
     from functools import wraps
     from inspect import signature
@@ -729,6 +737,13 @@ def instance_admission_gate(*, root_from: str = "root", config_from: str = "conf
             selected = bound.arguments[root_from]
             root = selected if isinstance(selected, (str, Path)) else getattr(selected, "root", "")
             with instance_dispatch_fence(config, str(root)) as admitted:
+                if not admitted and owner_admission is not None:
+                    # The callback is a native handler, never a caller flag.
+                    # It must bind the live operation to this exact root.
+                    try:
+                        admitted = bool(owner_admission(config, str(root), bound.arguments.get("operation_id")))
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                        admitted = False
                 if not admitted:
                     if blocked is not None:
                         return blocked()

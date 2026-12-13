@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from contextlib import nullcontext
 import sqlite3
 import tempfile
 import time
@@ -218,6 +220,9 @@ def _run_once(config: Any, record: Mapping[str, Any], value: Mapping[str, Any], 
             return {"status": "failed", "reason": "scenario_operation_outcome_unknown", "no_replay": True}
         started = {"phase": "started", "binding_sha256": binding,
                    "instance_uid": value["instance_uid"], "operation_id": operation_id}
+        if record["rules"]["module"]["id"] == "mautic-upgrade":
+            from mcd_agent.update_admission import _pid_start_time
+            started.update(executor_pid=os.getpid(), pid_start_time=_pid_start_time(os.getpid()))
         conn.execute("INSERT INTO runtime_sync(key,payload_json,updated_at) VALUES(?,?,?)", (key, json.dumps(started), time.time()))
         conn.commit()
         result = dict(operation())
@@ -319,7 +324,7 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
                     envelope["reconciliation"] = {"status": "pending", "reason": "deleted_placement_reconciliation_failed", "error_type": type(exc).__name__}
             elif terminal.get("mode") != "preflight":
                 envelope["reconciliation"] = {"status": "pending", "reason": "deleted_placement_terminal_binding_invalid"}
-        elif result.get("status") == "succeeded" and not result.get("no_replay") and (result.get("terminal_receipt") or {}).get("mutation_started", True):
+        elif (result.get("status") == "succeeded" or record["rules"]["module"]["id"] == "mautic-upgrade" and (result.get("terminal_receipt") or {}).get("status") == "succeeded") and not result.get("no_replay") and (result.get("terminal_receipt") or {}).get("mutation_started", True):
             from mcd_agent.state_push import sync_patch_inventory_after_operation
             try:
                 if record["rules"]["module"]["id"] == "mautic-upgrade":
@@ -338,6 +343,7 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
 
 
 def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Mapping[str, Any], config: Any) -> Mapping[str, Any]:
+    maintenance = {}
     try:
         expressions = record["rules"]["context"]["bindings"].values()
         fields = {part.split(".")[-1] for expression in expressions for part in expression.split("|")
@@ -380,25 +386,32 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             if "patch_catalog_url" in fields:
                 from mcd_agent.mautic_patch_public_catalog import catalog_url
                 providers["patch_catalog_url"] = catalog_url(config)
-            result = launch(
-                rules=record["rules"], entrypoint=entrypoint, command_inputs=value,
-                providers={"selected_instance": providers, "published_scenario_closure": providers,
-                           "runtime": providers, "target_resolver": {"latest_compatible_target": target}},
-                runner=ExternalProcessPolicy([], timeout_sec=int(getattr(config, "command_timeout_sec", 1800) or 1800)),
-                # New commands use their closure as cwd; existing target-based
-                # commands preserve their established application-root cwd.
-                cwd=str(providers["application_root"]) if uses_target else str(stage.name),
-            )
-            return {"status": result.get("status"),
+            from mcd_agent.mautic_upgrade_runtime import admission
+            guard = admission(config, value["instance_uid"], providers["run_id"]) if uses_target and record["rules"]["module"]["id"] == "mautic-upgrade" else nullcontext(maintenance)
+            with guard as maintenance:
+                result = launch(
+                    rules=record["rules"], entrypoint=entrypoint, command_inputs=value,
+                    providers={"selected_instance": providers, "published_scenario_closure": providers,
+                               "runtime": providers, "target_resolver": {"latest_compatible_target": target}},
+                    runner=ExternalProcessPolicy([], timeout_sec=int(getattr(config, "command_timeout_sec", 1800) or 1800)),
+                    cwd=str(providers["application_root"]) if uses_target else str(stage.name),
+                )
+            envelope = {"status": result.get("status"),
                     "scenario": {"id": record["scenario_id"], "revision": record["scenario_revision"]},
                     **({"requested_target": requested_target or None, "resolved_target": target} if uses_target else {}),
                     "terminal_receipt": result.get("terminal_receipt"), "runner": result.get("runner")}
+            if maintenance:
+                envelope["maintenance"] = maintenance
+                if maintenance.get("admission_restored") is not True:
+                    envelope.update(status="failed", reason="upgrade_admission_restore_pending")
+            return envelope
         finally:
             stage.cleanup()
     except RunnerExecutionError as exc:
         result = getattr(exc, "terminal_receipt", getattr(exc, "result", None))
-        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_failed"))[:128], "terminal_receipt": dict(result) if isinstance(result, Mapping) else None, "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
+        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_failed"))[:128], "terminal_receipt": dict(result) if isinstance(result, Mapping) else None, "runner_evidence": dict(getattr(exc, "evidence", {}) or {}), **({"maintenance": maintenance} if maintenance else {})}
     except RunnerTimeoutError as exc:
-        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_timeout"))[:128], "runner_evidence": dict(getattr(exc, "evidence", {}) or {})}
+        return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_timeout"))[:128], "runner_evidence": dict(getattr(exc, "evidence", {}) or {}), **({"maintenance": maintenance} if maintenance else {})}
     except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError) as exc:
-        return {"status": "failed", "reason": getattr(exc, "code", "scenario_command_context_failed")}
+        return {"status": "failed", "reason": getattr(exc, "code", "scenario_command_context_failed"),
+                **({"maintenance": getattr(exc,"evidence")} if isinstance(getattr(exc,"evidence",None),dict) else {})}
