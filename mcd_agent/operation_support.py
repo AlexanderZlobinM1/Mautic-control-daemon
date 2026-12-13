@@ -197,6 +197,12 @@ def _scenario_row(record: Mapping[str, Any], instance: Mapping[str, Any] | None 
             _check_applicability(rules, instance)
         except ScenarioRulesError:
             return None
+        for name in rules.get("context", {}).get("required", []):
+            expression = rules["context"]["bindings"].get(name, "")
+            if expression.startswith("selected_instance.") and "|" not in expression:
+                value = instance.get(expression.removeprefix("selected_instance."))
+                if value is None or value == "":
+                    return None
     operation_id = str(rules["module"]["id"]) + ":" + str(rules["module"]["capability"])
     if not isinstance(operation_id, str) or not _IDENTITY.fullmatch(operation_id):
         raise ValueError("operation_support_identity_invalid")

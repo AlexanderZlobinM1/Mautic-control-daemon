@@ -1,24 +1,16 @@
-"""Authenticated transport for MCC-resolved Mautic patch plans."""
+"""Validation helpers for the single internal MCD patch executor."""
 from __future__ import annotations
 
-from mcd_agent.mcc_transport import mcc_request
-
 import hashlib
-import os
-import stat
 from pathlib import Path
 import importlib.resources
 import json
 import base64
 import re
-import urllib.error
-import urllib.request
-import uuid
 from typing import Any
 
 from mcd_agent import __version__
 from mcd_agent.config import AgentConfig
-from mcd_agent.host_identity import resolve_agent_identity
 
 
 RESOLUTION_SCHEMA = "mcd-mautic-patch-resolution-v1"
@@ -88,36 +80,6 @@ def canonical_json_sha256(value: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def read_plan_file(path: str, expected_sha256: str) -> str:
-    """Read a bounded private host plan and verify its immutable canonical hash."""
-    if not _SHA64_RE.fullmatch(str(expected_sha256 or "")):
-        raise MauticPatchResolutionError("plan_file_sha256_required")
-    if not Path(path).is_absolute():
-        raise MauticPatchResolutionError("plan_file_absolute_path_required")
-    maximum = int(_contract()["max_plan_bytes"])
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid() or info.st_size > maximum:
-            raise MauticPatchResolutionError("plan_file_permissions_or_size_invalid")
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            raw = stream.read(maximum + 1)
-        if len(raw) > maximum:
-            raise MauticPatchResolutionError("plan_file_too_large")
-    finally:
-        os.close(fd)
-    text = raw.decode("utf-8")
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise MauticPatchResolutionError("plan_file_duplicate_key")
-            result[key] = value
-        return result
-    plan = json.loads(text, object_pairs_hook=unique)
-    if canonical_json_sha256(plan) != expected_sha256:
-        raise MauticPatchResolutionError("plan_file_sha256_mismatch")
-    return text
 
 
 def _endpoint(config: AgentConfig, suffix: str) -> str:
@@ -129,95 +91,14 @@ def _endpoint(config: AgentConfig, suffix: str) -> str:
     return base + "/api/v1" + suffix
 
 
-def _http_error_reason(exc: urllib.error.HTTPError) -> str:
-    prefix = f"mcc_patch_http_{int(exc.code)}"
-    if int(exc.code) != 403:
-        return prefix
-    try:
-        raw = exc.read(4096)
-        value = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
-        return prefix
-    detail = value.get("detail") if isinstance(value, dict) else None
-    if isinstance(detail, str) and _MCC_403_DETAIL_RE.fullmatch(detail):
-        return f"{prefix}:{detail}"
-    return prefix
 
 
-def _post_json(config: AgentConfig, suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
-    token = str(getattr(config, "mcc_token", "") or "").strip()
-    if not token:
-        raise MauticPatchResolutionError("mcc_token_missing")
-    body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    request = mcc_request(
-        _endpoint(config, suffix),
-        data=body,
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        raise MauticPatchResolutionError(_http_error_reason(exc)) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise MauticPatchResolutionError(f"mcc_patch_transport_failed: {exc}") from exc
-    try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise MauticPatchResolutionError("mcc_patch_response_invalid_json") from exc
-    if not isinstance(value, dict):
-        raise MauticPatchResolutionError("mcc_patch_response_not_object")
-    return value
 
 
-def _host_identity(config: AgentConfig) -> tuple[str, str]:
-    identity = resolve_agent_identity(config)
-    hostname = str(identity.get("effective_hostname") or "").strip()
-    host_name = str(identity.get("effective_mcc_host_name") or "").strip() or hostname
-    if not hostname:
-        raise MauticPatchResolutionError("mcc_host_identity_unavailable")
-    return host_name, hostname
 
 
-def _resolved_host_id(value: Any) -> str:
-    raw = str(value or "").strip()
-    try:
-        parsed = uuid.UUID(raw)
-    except (ValueError, AttributeError) as exc:
-        raise MauticPatchResolutionError("mcc_resolved_host_id_invalid") from exc
-    if str(parsed) != raw.lower():
-        raise MauticPatchResolutionError("mcc_resolved_host_id_invalid")
-    return raw
 
 
-def _agent_capabilities(contract: dict[str, Any]) -> dict[str, Any]:
-    result = {
-        key: contract[key]
-        for key in (
-            "schema",
-            "minimum_agent_version",
-            "plan_schema",
-            "evidence_schema",
-            "triggers",
-            "operations",
-            "execution_kinds",
-            "phases",
-            "gate_kinds",
-            "gate_groups",
-            "max_plan_bytes",
-            "max_payload_bytes",
-            "install_types",
-        )
-    }
-    result["execution_kinds"] = [kind for kind in contract["execution_kinds"] if kind in _IMPLEMENTED_EXECUTION_KINDS]
-    result["predicate_kinds"] = contract.get("predicate_kinds", [])
-    result["features"] = contract.get("features", {})
-    return result
 
 
 def _safe_relative_path(value: Any, *, suffix: str | None = None) -> bool:
@@ -393,12 +274,10 @@ def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigg
             not isinstance(triggers, list)
             or not triggers
             or any(value not in _TRIGGERS for value in triggers)
-            or trigger not in triggers
             or not isinstance(phases, list)
             or not phases
             or any(value not in _PHASES for value in phases)
-            or (trigger != "upgrade_lifecycle" and phase not in phases)
-            or (trigger == "upgrade_lifecycle" and phase != "dependency_update_preflight")
+            or (phase not in phases and not (trigger == "upgrade_lifecycle" and phase == "dependency_update_preflight"))
             or isinstance(order, bool)
             or not isinstance(order, int)
             or not 0 <= order <= 10000
@@ -444,195 +323,3 @@ def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigg
                 raise MauticPatchResolutionError("db_operation_gate_unsupported")
     if used_payload_paths != set(payload_by_path):
         raise MauticPatchResolutionError("unreferenced_patch_payload")
-
-
-def resolve_plan(
-    config: AgentConfig,
-    install: Any,
-    *,
-    trigger: str,
-    phase: str,
-    operation: str,
-    observed_version: str | None,
-    install_type: str,
-    observed_major: int | None = None,
-    target_version: str | None = None,
-    run_id: str | None = None,
-    cached_catalog_revision: str | None = None,
-    cached_catalog_sha256: str | None = None,
-) -> dict[str, Any]:
-    contract = _contract()
-    if trigger not in _TRIGGERS or trigger not in contract["triggers"]:
-        raise MauticPatchResolutionError("unsupported_patch_trigger")
-    if phase not in _PHASES or phase not in contract["phases"]:
-        raise MauticPatchResolutionError("unsupported_patch_phase")
-    if operation not in _OPERATIONS or operation not in contract["operations"]:
-        raise MauticPatchResolutionError("unsupported_patch_operation")
-    if operation == "rollback" and not run_id:
-        raise MauticPatchResolutionError("rollback_run_id_required")
-    if run_id is None and operation != "rollback":
-        run_id = uuid.uuid4().hex
-    if run_id is not None and not _RUN_ID_RE.fullmatch(str(run_id)):
-        raise MauticPatchResolutionError("invalid_patch_run_id")
-    if observed_version is None and (isinstance(observed_major, bool) or observed_major not in range(1, 100)):
-        raise MauticPatchResolutionError("unknown_version_requires_confirmed_major")
-
-    host_name, hostname = _host_identity(config)
-    instance_uid = str(getattr(install, "instance_uid", "") or "").strip()
-    install_type = str(install_type or "").strip().lower()
-    if not instance_uid or install_type not in set(contract["install_types"]):
-        raise MauticPatchResolutionError("patch_instance_identity_invalid")
-
-    request_payload = {
-        "schema": REQUEST_SCHEMA,
-        "mcc_host_name": host_name,
-        "hostname": hostname,
-        "agent_version": __version__,
-        "instance_uid": instance_uid,
-        "observed_version": observed_version,
-        "observed_major": observed_major,
-        "target_version": target_version,
-        "install_type": install_type,
-        "trigger": trigger,
-        "phase": phase,
-        "operation": operation,
-        "run_id": run_id,
-        "cached_catalog_revision": cached_catalog_revision,
-        "cached_catalog_sha256": cached_catalog_sha256,
-        "agent_patch_contract": _agent_capabilities(contract),
-    }
-    from mcd_agent.mautic_patch_fact_binding import discover_execution_context, needs_facts
-    execution_context = discover_execution_context(config, install)
-    if execution_context is not None:
-        request_payload["execution_context"] = execution_context
-    result = _post_json(config, "/agent/mautic-patches/resolve", request_payload)
-    if result.get("schema") != RESPONSE_SCHEMA:
-        raise MauticPatchResolutionError("mcc_patch_response_schema_mismatch")
-    if result.get("instance_uid") != instance_uid:
-        raise MauticPatchResolutionError("mcc_patch_instance_mismatch")
-    _resolved_host_id(result.get("host_id"))
-    status = result.get("status")
-    if status not in {"selected", "noop", "blocked"}:
-        raise MauticPatchResolutionError("mcc_patch_response_status_invalid")
-    # MCC may return a deliberately minimal blocked response when admission
-    # fails before catalog selection (for example, an unsupported execution
-    # kind). There is no selected plan to bind to the request in that case.
-    if status == "blocked" and "trigger" not in result and "phase" not in result:
-        if result.get("plan") is not None:
-            raise MauticPatchResolutionError("mcc_nonselected_response_has_plan")
-        return result
-    if result.get("trigger") != trigger or result.get("phase") != phase:
-        raise MauticPatchResolutionError("mcc_patch_response_context_mismatch")
-    if not str(result.get("catalog_revision", "") or "").strip() or not _SHA64_RE.fullmatch(str(result.get("catalog_sha256", ""))):
-        raise MauticPatchResolutionError("mcc_catalog_identity_invalid")
-    if not _SHA40_RE.fullmatch(str(result.get("registry_commit", ""))):
-        raise MauticPatchResolutionError("mcc_registry_commit_invalid")
-    if not _SHA64_RE.fullmatch(str(result.get("registry_sha256", ""))):
-        raise MauticPatchResolutionError("mcc_registry_sha256_invalid")
-    if status != "selected":
-        if result.get("plan") is not None:
-            raise MauticPatchResolutionError("mcc_nonselected_response_has_plan")
-        return result
-
-    plan = result.get("plan")
-    if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
-        raise MauticPatchResolutionError("mcc_patch_plan_schema_mismatch")
-    if result.get("plan_sha256") != canonical_json_sha256(plan):
-        raise MauticPatchResolutionError("mcc_patch_plan_sha256_mismatch")
-    _validate_plan_records(plan, contract, trigger, phase)
-    if needs_facts(plan) and (execution_context is None or plan.get("execution_context") != execution_context):
-        raise MauticPatchResolutionError("mcc_plan_execution_context_mismatch")
-    if plan.get("registry_commit") != result.get("registry_commit") or plan.get("registry_sha256") != result.get("registry_sha256"):
-        raise MauticPatchResolutionError("mcc_plan_registry_mismatch")
-    if plan.get("instance_uid") not in (None, instance_uid):
-        raise MauticPatchResolutionError("mcc_plan_instance_mismatch")
-    if plan.get("trigger") != trigger or plan.get("phase") != phase or plan.get("operation") != operation:
-        raise MauticPatchResolutionError("mcc_plan_context_mismatch")
-    if (
-        plan.get("source_version") != result.get("source_version")
-        or plan.get("target_version") != result.get("target_version")
-        or plan.get("install_type") != result.get("install_type")
-    ):
-        raise MauticPatchResolutionError("mcc_plan_response_metadata_mismatch")
-    if plan.get("run_id") != run_id:
-        raise MauticPatchResolutionError("mcc_plan_run_id_mismatch")
-    source_value = plan.get("source_version")
-    target_value = plan.get("target_version")
-    source_tuple = _version_tuple(str(source_value)) if source_value is not None else None
-    target_tuple = _version_tuple(str(target_value)) if target_value is not None else None
-    if trigger == "upgrade_lifecycle":
-        if source_tuple is None or target_tuple is None or source_tuple >= target_tuple:
-            raise MauticPatchResolutionError("upgrade_plan_version_relation_invalid")
-    elif source_value is None and target_value is None:
-        if observed_version is not None or observed_major is None or not all(record.get("allow_unknown_version") is True for record in plan["patches"]):
-            raise MauticPatchResolutionError("unknown_version_plan_not_authorized")
-    elif source_tuple is None or target_tuple is None or source_tuple != target_tuple:
-        if source_tuple is None or target_tuple is None or source_tuple > target_tuple:
-            raise MauticPatchResolutionError("remediation_plan_version_relation_invalid")
-        raise MauticPatchResolutionError("remediation_plan_version_mismatch")
-    elif observed_version is not None and source_tuple != _version_tuple(observed_version):
-        raise MauticPatchResolutionError("remediation_plan_observed_version_mismatch")
-    if len(json.dumps(plan, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > int(contract["max_plan_bytes"]):
-        raise MauticPatchResolutionError("mcc_patch_plan_too_large")
-    payloads = plan.get("payloads", [])
-    if not isinstance(payloads, list):
-        raise MauticPatchResolutionError("mcc_patch_payloads_invalid")
-    payload_bytes = 0
-    for item in payloads:
-        if not isinstance(item, dict) or not isinstance(item.get("content_base64"), str):
-            raise MauticPatchResolutionError("mcc_patch_payload_invalid")
-        try:
-            content = base64.b64decode(item["content_base64"], validate=True)
-        except (ValueError, TypeError) as exc:
-            raise MauticPatchResolutionError("mcc_patch_payload_invalid_base64") from exc
-        payload_bytes += len(content)
-        if not _SHA64_RE.fullmatch(str(item.get("sha256", ""))):
-            raise MauticPatchResolutionError("mcc_patch_payload_sha256_invalid")
-        if hashlib.sha256(content).hexdigest() != item["sha256"]:
-            raise MauticPatchResolutionError("mcc_patch_payload_sha256_mismatch")
-    if payload_bytes > int(contract["max_payload_bytes"]):
-        raise MauticPatchResolutionError("mcc_patch_payload_too_large")
-    return result
-
-
-def report_evidence(
-    config: AgentConfig,
-    *,
-    instance_uid: str,
-    mcc_host_name: str,
-    hostname: str,
-    host_id: str,
-    catalog_revision: str,
-    catalog_sha256: str,
-    plan_sha256: str,
-    trigger: str,
-    phase: str,
-    run_id: str,
-    evidence: dict[str, Any],
-) -> dict[str, Any]:
-    contract = _contract()
-    if trigger not in _TRIGGERS or phase not in _PHASES or not _RUN_ID_RE.fullmatch(run_id):
-        raise MauticPatchResolutionError("patch_evidence_context_invalid")
-    if not _SHA64_RE.fullmatch(catalog_sha256) or not _SHA64_RE.fullmatch(plan_sha256):
-        raise MauticPatchResolutionError("patch_evidence_hash_invalid")
-    payload = {
-        "schema": EVIDENCE_SCHEMA,
-        "mcc_host_name": mcc_host_name,
-        "hostname": hostname,
-        "instance_uid": instance_uid,
-        "catalog_revision": catalog_revision,
-        "catalog_sha256": catalog_sha256,
-        "plan_sha256": plan_sha256,
-        "trigger": trigger,
-        "phase": phase,
-        "run_id": run_id,
-        "evidence": evidence,
-    }
-    if str(host_id or "").strip():
-        payload["host_id"] = _resolved_host_id(host_id)
-    result = _post_json(config, "/agent/mautic-patches/evidence", payload)
-    if result.get("schema") != EVIDENCE_ACCEPTED_SCHEMA or result.get("status") != "accepted":
-        raise MauticPatchResolutionError("mcc_patch_evidence_not_accepted")
-    if not str(result.get("evidence_id", "") or "").strip():
-        raise MauticPatchResolutionError("mcc_patch_evidence_id_missing")
-    return result

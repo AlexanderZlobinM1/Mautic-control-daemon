@@ -143,8 +143,9 @@ def test_scoped_support_checks_only_selected_instance_and_applies_actual_rules(t
     def evidence(path):
         observed.append(path)
         assert path == str(root)
-        return {"version": "7.2.3"}
-    monkeypatch.setattr(mautic_version_cache, "read_mautic_version_evidence_read_only", evidence)
+        return "7.2.3"
+    monkeypatch.setattr(mautic_version_cache, "read_cached_mautic_version", evidence)
+    monkeypatch.setattr(mautic_version_cache, "read_mautic_version_evidence_read_only", lambda _: pytest.fail("must use cache"))
     row = record(tmp_path)
     row["rules"]["applicability"]["conditions"] = [{"from": "selected_instance.source_version", "type": "semver", "minimum": "7.2.0", "maximum_exclusive": "7.3.0"}]
     before = __import__("pathlib").Path(cfg.state_db_path).read_bytes()
@@ -242,7 +243,7 @@ def test_shared_native_operations_are_real_handlers_with_uid_bound_parseable_arg
     cfg, root = instance_fixture(tmp_path)
     report = collect_operation_support(cfg, instance_uid="selected")
     identifiers = {row["operation_id"] for row in report["operations"]}
-    assert identifiers == {"mautic-console:" + key for key in ("segment_update", "campaign_update", "campaign_rebuild", "campaign_trigger", "import_run", "cache_clear", "cache_warmup")} | {"mautic-cache:hard", "mautic-admin:reset_password", "mautic-plugins:inventory", "mautic-plugins:enqueue"}
+    assert identifiers == {"mautic-console:" + key for key in ("segment_update", "campaign_update", "campaign_rebuild", "campaign_trigger", "import_run", "cache_clear", "cache_warmup")} | {"mautic-cache:hard", "mautic-admin:reset_password", "mautic-plugins:inventory", "mautic-plugins:enqueue", "mautic-patch:apply"}
     assert report["errors"] == []
     for row in report["operations"]:
         if row["operation_id"] == "mautic-plugins:inventory":

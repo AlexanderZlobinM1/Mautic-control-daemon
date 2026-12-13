@@ -129,30 +129,25 @@ def discover_execution_context(config: Any, selected: Any) -> dict[str, str] | N
 
 
 def bound_provider(config: Any, selected_root: str):
-    """Rediscover the selected root on each observation; never trust plan DB data."""
+    """Rebind the active inventory snapshot on each DB observation."""
     admitted_connection = None
     def observe(plan: dict[str, Any], operation: str, phase: str) -> dict[str, Any]:
         nonlocal admitted_connection
         from mcd_agent.db import MauticDB
-        from mcd_agent.discovery import discover_mautic
-        from mcd_agent.localphp import parse_local_php
-        from mcd_agent.mautic_patch_stage import application_root
+        from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
         from mcd_agent.instance_uid import instance_uid_matches
         validate_context(plan)
-        installs = discover_mautic(config.discovery_roots, config.exclude_path_contains,
-                                   config.supported_mautic_majors, config.custom_instances)
-        install, requested = _select_instance(installs, selected_root)
+        install = load_cached_install(config, root=selected_root)
+        cached = cached_local_context(install)
+        requested = cached["context"]["application_root"]
         context = plan["execution_context"]
         db = install.db
         if (not instance_uid_matches(context["instance_uid"], install.instance_uid,
                                      getattr(config, "mcc_host_name", ""))
                 or str(requested) != context["application_root"]
-                or db is None or db.table_prefix != context["table_prefix"] or not install.local_php_path):
+                or db is None or db.table_prefix != context["table_prefix"]):
             raise PatchFactsError("fact_independent_instance_binding_mismatch")
-        local = parse_local_php(install.local_php_path)
-        local_prefix = _resolved_local_table_prefix(local, db.table_prefix)
-        if (local_prefix is None or local_prefix != context["table_prefix"]
-                or local.get("db_name") != db.name):
+        if cached["context"]["table_prefix"] != context["table_prefix"]:
             raise PatchFactsError("fact_local_database_binding_unknown")
         predicates: list[dict[str, Any]] = []
         indexes: dict[str, int] = {}
@@ -230,14 +225,15 @@ def bound_provider(config: Any, selected_root: str):
 
     def execute_declared_migration(declaration: dict[str, Any]) -> int:
         from mcd_agent.executor import execute_mautic_command_template
-        from mcd_agent.mautic_root_mapping import discover_root_mapping
-        project_root = discover_root_mapping(selected_root)["project_root"]
+        from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
+        install = load_cached_install(config, root=selected_root)
+        project_root = cached_local_context(install)["layout"]["project_root"]
         rc, _output = execute_mautic_command_template(
-            php_bin=str(getattr(config, "php_bin", "php") or "php"),
+            php_bin=str(install.runtime_php_bin or getattr(config, "php_bin", "php") or "php"),
             root=project_root,
             template="doctrine:migrations:execute {fqcn} --up",
             timeout_sec=int(getattr(config, "command_timeout_sec", 0) or 0),
-            run_as_user=str(getattr(config, "mautic_run_as_user", "www-data") or "www-data"),
+            run_as_user=str(install.runtime_user or getattr(config, "mautic_run_as_user", "www-data") or "www-data"),
             fqcn=declaration["fqcn"],
         )
         return int(rc)

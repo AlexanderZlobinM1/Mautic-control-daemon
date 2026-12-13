@@ -5,10 +5,7 @@ from typing import Iterable
 
 
 MATRIX_SCHEMA = "mautic-runtime-matrix-v1"
-MAUTIC_PATCH_PREFLIGHT_OPERATION = "mcd-mautic-patch-preflight-v1"
-MAUTIC_PATCH_PLAN_V2_CAPABILITY = "mautic-patch-plan-v2"
-MAUTIC_PATCH_PREFLIGHT_V2_OPERATION = "mcd-mautic-patch-preflight-v2"
-MAUTIC_PATCH_PLAN_V2_SCHEMA = "mcd-mautic-patch-plan-v2"
+MAUTIC_PATCH_CATALOG_CAPABILITY = "mautic-patch-catalog-v1"
 CONTACT_FIELD_METADATA_OPERATION = "mcd-contact-field-metadata-v1"
 SEGMENT_LANE_SETTINGS_CAPABILITY = "segment_lane_settings"
 SEGMENT_LAZY_UPDATE_CAPABILITY = "segment_lazy_update_enabled"
@@ -56,22 +53,6 @@ def normalize_capabilities(values: Iterable[object] | None) -> frozenset[str]:
     )
 
 
-def _patch_v2_executor_available() -> bool:
-    try:
-        from mcd_agent import mautic_patch_plan, mautic_patch_plan_v2
-    except ImportError:
-        return False
-    return (
-        getattr(mautic_patch_plan, "PLAN_V2_SCHEMA", None) == MAUTIC_PATCH_PLAN_V2_SCHEMA
-        and callable(getattr(mautic_patch_plan, "parse_plan", None))
-        and callable(getattr(mautic_patch_plan, "execute", None))
-        and callable(getattr(mautic_patch_plan, "atomic_preflight", None))
-        and callable(getattr(mautic_patch_plan, "rollback", None))
-        and callable(getattr(mautic_patch_plan_v2, "parse_plan", None))
-        and callable(getattr(mautic_patch_plan_v2, "execute", None))
-        and callable(getattr(mautic_patch_plan_v2, "atomic_preflight", None))
-        and callable(getattr(mautic_patch_plan_v2, "rollback", None))
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +96,7 @@ def build_runtime_profile(
     install_name = normalize_install_type(install_type)
     declared = normalize_capabilities(capabilities)
     effective = _HOST_DEFAULT_CAPABILITIES if runtime_name == "host" and not declared else declared
+    effective = effective - {"mautic-patch-plan-v2", "mcd-mautic-patch-preflight-v1", "mcd-mautic-patch-preflight-v2"}
     if "database" in effective:
         effective = effective | {CONTACT_FIELD_METADATA_OPERATION}
     if runtime_name == "host" and install_name in KNOWN_INSTALL_TYPES:
@@ -125,17 +107,6 @@ def build_runtime_profile(
             SEGMENT_LAZY_UPDATE_CAPABILITY,
             SEGMENT_LAZY_UPDATE_INSTANCE_CAPABILITY,
         }
-    if (
-        runtime_name == "host"
-        and install_name in KNOWN_INSTALL_TYPES
-        and {"filesystem", "console"}.issubset(effective)
-    ):
-        effective = effective | {MAUTIC_PATCH_PREFLIGHT_OPERATION}
-        if _patch_v2_executor_available():
-            effective = effective | {
-                MAUTIC_PATCH_PLAN_V2_CAPABILITY,
-                MAUTIC_PATCH_PREFLIGHT_V2_OPERATION,
-            }
     blockers: list[str] = []
     if runtime_name not in KNOWN_RUNTIMES:
         blockers.append(f"unsupported runtime: {runtime_name}")
@@ -173,12 +144,10 @@ def build_runtime_profile(
         if install_name in KNOWN_INSTALL_TYPES and "host-managed-upgrade" in effective:
             operations.add("core-upgrade")
         if install_name in KNOWN_INSTALL_TYPES and {"filesystem", "console"}.issubset(effective):
-            operations.add(MAUTIC_PATCH_PREFLIGHT_OPERATION)
-            if _patch_v2_executor_available():
-                operations.update({
-                    MAUTIC_PATCH_PLAN_V2_CAPABILITY,
-                    MAUTIC_PATCH_PREFLIGHT_V2_OPERATION,
-                })
+            from mcd_agent.mautic_patch_operation import run as patch_operation
+            if callable(patch_operation):
+                effective = effective | {MAUTIC_PATCH_CATALOG_CAPABILITY}
+                operations.add(MAUTIC_PATCH_CATALOG_CAPABILITY)
         if install_name == "zip" and {"filesystem", "database", "console"}.issubset(effective):
             operations.add("composer-move")
         if install_name in KNOWN_INSTALL_TYPES and "filesystem" in effective:
@@ -190,9 +159,7 @@ def build_runtime_profile(
         operations.difference_update(
             {
                 "core-upgrade",
-                MAUTIC_PATCH_PREFLIGHT_OPERATION,
-                MAUTIC_PATCH_PLAN_V2_CAPABILITY,
-                MAUTIC_PATCH_PREFLIGHT_V2_OPERATION,
+                MAUTIC_PATCH_CATALOG_CAPABILITY,
                 "composer-move",
                 "filesystem-operations",
                 "image-sync",
@@ -206,9 +173,7 @@ def build_runtime_profile(
         operations.difference_update(
             {
                 "core-upgrade",
-                MAUTIC_PATCH_PREFLIGHT_OPERATION,
-                MAUTIC_PATCH_PLAN_V2_CAPABILITY,
-                MAUTIC_PATCH_PREFLIGHT_V2_OPERATION,
+                MAUTIC_PATCH_CATALOG_CAPABILITY,
                 "composer-move",
                 "image-sync",
                 "migration-source",

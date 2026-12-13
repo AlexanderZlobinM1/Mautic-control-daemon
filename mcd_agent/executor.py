@@ -28,6 +28,9 @@ SUPPORTED_COMMANDS = {
     "cache:warmup": "cache:warmup",
     "version": "--version",
     "doctrine:migrations:migrate": "doctrine:migrations:migrate",
+    "mautic:update:apply": "mautic:update:apply",
+    "mautic:assets:generate": "mautic:assets:generate",
+    "assets:install": "assets:install",
 }
 
 COMMAND_TASK_TYPES = {

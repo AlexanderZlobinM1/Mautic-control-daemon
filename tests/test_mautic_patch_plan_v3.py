@@ -161,7 +161,10 @@ class MauticPatchPlanV3Tests(unittest.TestCase):
                                  mautic_run_as_user="www-data")
         provider = bound_provider(config, str(self.root / "docroot"))
         declaration = self.migration_plan()["patches"][0]["doctrine_migrations"][0]
-        with patch("mcd_agent.executor.execute_mautic_command_template", return_value=(0, "ignored")) as run:
+        cached = SimpleNamespace(runtime_php_bin=None, runtime_user=None)
+        with patch("mcd_agent.mautic_local_context.load_cached_install", return_value=cached), \
+             patch("mcd_agent.mautic_local_context.cached_local_context", return_value={"layout": {"project_root": str(self.root.resolve())}}), \
+             patch("mcd_agent.executor.execute_mautic_command_template", return_value=(0, "ignored")) as run:
             self.assertEqual(provider.execute_declared_migration(declaration), 0)
         self.assertEqual(run.call_args.kwargs, {
             "php_bin": "/usr/local/bin/php",

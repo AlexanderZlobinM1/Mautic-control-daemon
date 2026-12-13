@@ -2841,6 +2841,15 @@ class MCCStatePusher:
         active_installs = []
         plugin_inventory_observations: list[dict[str, Any]] = []
         patch_inventory_observations: list[dict[str, Any]] = []
+        published_patch_catalog = None
+        if getattr(self, "runtime_store", None) is not None and installs:
+            try:
+                from mcd_agent.mautic_patch_public_catalog import fetch_catalog
+                published_patch_catalog = fetch_catalog(self.cfg)
+            except Exception:
+                # Preserve old observations as explicitly last-known on failure;
+                # never fall back to a host-delivered or projected catalog.
+                published_patch_catalog = {"schema": "unavailable"}
         for i in installs:
             if pending_migration_target(i.root):
                 continue
@@ -2866,7 +2875,7 @@ class MCCStatePusher:
                 install=i,
                 mautic_version=mautic_version,
                 install_type=install_type,
-                catalog_raw=getattr(self.cfg, "patch_inventory_catalog", {}),
+                catalog_raw=published_patch_catalog,
                 store=self.runtime_store,
             ) if self.runtime_store is not None else None
             if isinstance(patch_observation, dict):

@@ -21,21 +21,32 @@ _ENC_PREFIX = "enc:v1:"
 
 
 class InstanceInventory:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        if not read_only:
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db_lock = threading.RLock()
-        self.conn = connect_state_db(db_path, check_same_thread=False, row_factory=sqlite3.Row)
+        self.conn = connect_state_db(Path(db_path).absolute().as_uri() + "?mode=ro", uri=True,
+            read_only=True, check_same_thread=False, row_factory=sqlite3.Row) if read_only else connect_state_db(
+            db_path, check_same_thread=False, row_factory=sqlite3.Row)
         key_path = str(Path(db_path).parent / "inventory-secrets.key")
-        self._secrets = SecretStore(key_path=key_path)
-        self._init_schema()
+        try:
+            self._secrets = SecretStore(key_path=key_path, create_if_missing=not read_only)
+        except (OSError, ValueError):
+            if not read_only:
+                raise
+            self._secrets = None
+        if not read_only:
+            self._init_schema()
 
     def close(self) -> None:
         """Close the inventory handle and make a best-effort passive checkpoint."""
 
         with self._db_lock:
             try:
-                passive_checkpoint(self.conn)
+                if not self.read_only:
+                    passive_checkpoint(self.conn)
             except (sqlite3.Error, ValueError):
                 pass
             try:
@@ -75,7 +86,7 @@ class InstanceInventory:
             return value
         token = value[len(_ENC_PREFIX) :]
         try:
-            return self._secrets.decrypt(token)
+            return self._secrets.decrypt(token) if self._secrets is not None else None
         except Exception:
             return None
 
@@ -138,6 +149,7 @@ class InstanceInventory:
             "install_type": "TEXT",
             "runtime_capabilities_json": "TEXT",
             "runtime_adapter": "TEXT",
+            "mautic_context_json": "TEXT",
         }.items():
             if column not in names:
                 self.conn.execute(f"ALTER TABLE instances ADD COLUMN {column} {sql_type}")
@@ -145,6 +157,7 @@ class InstanceInventory:
         if name_is_pk:
             self._migrate_instances_legacy_pk_name()
             self.conn.execute("ALTER TABLE instances ADD COLUMN instance_code TEXT")
+            self.conn.execute("ALTER TABLE instances ADD COLUMN mautic_context_json TEXT")
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_instances_uid ON instances(instance_uid)")
         self._ensure_instance_uids()
         if "registering_operation_id" not in {str(row["name"]) for row in self.conn.execute("PRAGMA table_info(instances)")} :
@@ -325,7 +338,15 @@ class InstanceInventory:
             ),
         )
 
-        self.conn.execute("UPDATE instances SET instance_code=? WHERE root=?", (code, inst.root))
+        # This is the normal cache population path, never a command-time scan.
+        from mcd_agent.mautic_local_context import observe_inventory_context
+        from mcd_agent.install_type import detect_install_type
+        inst.instance_uid = uid
+        inst.mautic_context = observe_inventory_context(inst)
+        if not inst.install_type and inst.mautic_context is not None:
+            inst.install_type = detect_install_type(inst.root)
+        self.conn.execute("UPDATE instances SET instance_code=?,mautic_context_json=?,install_type=? WHERE root=?",
+            (code, json.dumps(inst.mautic_context) if inst.mautic_context is not None else None, inst.install_type, inst.root))
 
     def list_all_instances(self) -> list[MauticInstall]:
         rows = self.conn.execute("SELECT * FROM instances ORDER BY root, name").fetchall()
@@ -376,6 +397,7 @@ class InstanceInventory:
                         else []
                     ),
                     runtime_adapter=str(r["runtime_adapter"]) if r["runtime_adapter"] else None,
+                    mautic_context=json.loads(r["mautic_context_json"]) if "mautic_context_json" in r.keys() and r["mautic_context_json"] else None,
                 )
             )
         return out

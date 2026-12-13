@@ -166,7 +166,7 @@ def test_selected_context_exposes_only_requested_requirements_and_current_identi
     from mcd_agent import inventory,mautic_version_cache,host_identity
     install=SimpleNamespace(instance_uid='instance-1@old-host',root=str(tmp_path),name='sample',primary_domain='sample.invalid',install_type='zip')
     class Inventory:
-        def __init__(self,*a): pass
+        def __init__(self,*a,**kwargs): pass
         def list_instances(self): return [install]
         def close(self): pass
     monkeypatch.setattr(inventory,'InstanceInventory',Inventory)
@@ -347,11 +347,12 @@ def test_unused_host_provider_is_not_resolved_for_existing_context(tmp_path,monk
     from mcd_agent import inventory,mautic_version_cache,host_identity
     install=SimpleNamespace(instance_uid='fixture-1',root=str(tmp_path),name='sample',primary_domain='sample.invalid',install_type='zip')
     class Inventory:
-        def __init__(self,*a):pass
+        def __init__(self,*a,**kw):pass
         def list_instances(self):return [install]
         def close(self):pass
     monkeypatch.setattr(inventory,'InstanceInventory',Inventory)
-    monkeypatch.setattr(mautic_version_cache,'read_mautic_version_evidence_read_only',lambda _: {'version':'6.0.10'})
+    monkeypatch.setattr(mautic_version_cache,'read_cached_mautic_version',lambda _: '6.0.10')
+    monkeypatch.setattr(mautic_version_cache,'read_mautic_version_evidence_read_only',lambda _: pytest.fail('must use cached version'))
     monkeypatch.setattr(host_identity,'resolve_agent_identity',lambda _:pytest.fail('unselected provider must not create a template marker'))
     assert provide(SimpleNamespace(state_db_path=str(tmp_path/'state.db')),'fixture-1')['source_version']=='6.0.10'
 
@@ -479,7 +480,7 @@ def test_missing_required_instance_is_typed_and_never_materializes(tmp_path, mon
     cfg, directory, root, count, job = _bundle(tmp_path, monkeypatch)
 
     class Inventory:
-        def __init__(self, *a): pass
+        def __init__(self, *a, **kwargs): pass
         def list_instances(self): return []
         def close(self): pass
 

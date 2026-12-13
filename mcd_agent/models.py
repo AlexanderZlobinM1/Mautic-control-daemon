@@ -36,6 +36,7 @@ class MauticInstall:
     runtime_adapter: str | None = None
 
     instance_code: str | None = None
+    mautic_context: dict[str, object] | None = None
 
     def safe_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {

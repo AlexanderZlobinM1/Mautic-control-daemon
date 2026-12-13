@@ -1,0 +1,118 @@
+import base64
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from test_cached_mautic_context import populated
+from test_mautic_patch_plan_v3 import _plan
+from mcd_agent.mautic_patch_operation import run
+from mcd_agent.mautic_patch_public_catalog import (
+    PublicPatchCatalogError, applicable, catalog_url, internal_plan, select_records, validate_catalog,
+)
+
+
+def document(records):
+    raw = (json.dumps(records, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+    return dict(schema="mcc-mautic-patch-catalog-v1", records=records,
+        revision=hashlib.sha1(raw).hexdigest(), sha256=hashlib.sha256(raw).hexdigest())
+
+
+def catalog_fixture():
+    plan = _plan()
+    row = deepcopy(plan["patches"][0])
+    payload = plan["payloads"][0]
+    row.update(status="active", enabled=True, install_types=["composer", "zip"],
+        affected_ranges=[">=7.0.0 <7.3.0"], fixed_ranges=[], depends_on=[], conflicts_with=[],
+        patch_path=row.pop("payload_path"), patch_sha256=payload["sha256"],
+        payload=base64.b64decode(payload["content_base64"]).decode())
+    return document([row])
+
+
+def test_catalog_is_complete_canonical_document_not_projection():
+    value = catalog_fixture()
+    assert validate_catalog(value) == value
+    changed = deepcopy(value)
+    changed["records"][0]["enabled"] = False
+    with pytest.raises(PublicPatchCatalogError, match="integrity_invalid"):
+        validate_catalog(changed)
+    changed = document(changed["records"])
+    with pytest.raises(PublicPatchCatalogError, match="catalog_changed"):
+        validate_catalog(changed, expected_sha256=value["sha256"])
+    assert select_records(changed, version="7.2.3", install_type="composer") == []
+    with pytest.raises(PublicPatchCatalogError, match="not_published"):
+        select_records(changed, version="7.2.3", install_type="composer", patch_ids=[value["records"][0]["id"]])
+    with pytest.raises(PublicPatchCatalogError, match="catalog_invalid"):
+        validate_catalog(dict(schema="mcd-mautic-patch-catalog-projection-v1", selectors=[]))
+
+
+def test_payload_and_compatibility_are_bound_even_with_recomputed_catalog_hash():
+    value = catalog_fixture()
+    row = value["records"][0]
+    assert applicable(row, "7.2.4", "zip")
+    assert not applicable(row, "7.3.0", "zip")
+    row["payload"] += "corrupt"
+    value = validate_catalog(document([row]))
+    with pytest.raises(PublicPatchCatalogError, match="payload_integrity"):
+        select_records(value, version="7.2.4", install_type="zip")
+    # An unselected optional payload is not an execution prerequisite.
+    assert select_records(value, version="4.4.0", install_type="zip") == []
+
+
+def test_published_checkbox_versions_are_not_hidden_by_legacy_selectors():
+    value = catalog_fixture()
+    row = value["records"][0]
+    row.update(affected_ranges=["=7.2.4"], fixed_ranges=["=7.2.4"], version_ranges=["=4.4.0"],
+        mautic_lines=["4.4"], triggers=["daemon_reconcile"])
+    selected = select_records(document([row]), version="7.2.4", install_type="composer",
+        phase="before_plugin_reload", trigger="upgrade_lifecycle")
+    assert [item["id"] for item in selected] == [row["id"]]
+    assert not select_records(document([row]), version="7.2.3", install_type="composer")
+
+
+def test_reference_only_apply_repeat_and_rollback_use_real_engine_and_cached_inventory(tmp_path, monkeypatch):
+    config, installs = populated(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    config.mcc_url = "https://example.invalid/api/v1"
+    value = catalog_fixture()
+    source = Path(selected.root) / "docroot/app/fixture.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("before\n")
+    neighbor_file = Path(neighbor.root) / "unchanged"
+    neighbor_file.write_text("neighbor")
+    calls = []
+    def fetch(url, token, **kwargs):
+        calls.append((url, token))
+        return value
+    monkeypatch.setattr("mcd_agent.plugins._fetch_json", fetch)
+    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *a, **k: pytest.fail("operation rescanned"))
+    options = dict(instance_uid=selected.instance_uid, run_id="reference-only-test",
+        patch_ids=[value["records"][0]["id"]], reconcile=False)
+    verified = run(config, operation="verify", **options)
+    assert verified["status"] == "success", json.dumps(verified)
+    assert source.read_text() == "before\n"
+    applied = run(config, **options)
+    assert applied["status"] == "success", applied
+    assert source.read_text() == "after\n"
+    assert applied["catalog_sha256"] == value["sha256"]
+    repeated = run(config, **options)
+    assert repeated["status"] == "success", repeated
+    assert repeated["records"][0]["decision"] == "already"
+    rolled_back = run(config, operation="rollback", **options)
+    assert rolled_back["status"] == "success", rolled_back
+    assert source.read_text() == "before\n"
+    assert neighbor_file.read_text() == "neighbor"
+    assert all(url == "https://example.invalid/api/v1/agent/mautic-patches/catalog" and token is None for url, token in calls)
+
+
+def test_target_override_without_active_upgrade_is_rejected_before_fetch(tmp_path, monkeypatch):
+    config, installs = populated(tmp_path, monkeypatch)
+    monkeypatch.setattr("mcd_agent.mautic_patch_operation.fetch_catalog", lambda *a, **k: pytest.fail("unexpected fetch"))
+    from mcd_agent.state_db import connect_state_db
+    with connect_state_db(config.state_db_path) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS runtime_sync(key TEXT PRIMARY KEY,payload_json TEXT,updated_at REAL)")
+    result = run(config, instance_uid=installs[0].instance_uid, run_id="not-an-upgrade",
+        target_version="7.2.4", phase="post_source_install", catalog_sha256="0" * 64, reconcile=False)
+    assert result["reason"] == "patch_target_not_bound_to_active_upgrade"

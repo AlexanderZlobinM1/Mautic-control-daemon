@@ -21,6 +21,14 @@ def native_mautic_operations(*, console_selector: str = "instance_uid"):
         selectors += [{"name":"php_bin","flag":"--php-bin","type":"path"}, {"name":"run_as_user","flag":"--run-as-user","type":"string"}]
         binding = {**binding,"php_bin":"_php_bin","run_as_user":"_run_as_user"}
     rows = []
+    from mcd_agent.mautic_patch_operation import run as patch_operation
+    rows.append(NativeOperation("mautic-patch:apply", patch_operation, {
+        "tokens": ["mautic-patch", "apply"], "inputs": {"required": [uid,
+            {"name": "run_id", "flag": "--run-id", "type": "string"}], "optional": [
+            {"name": "patch_id", "flag": "--patch-id", "type": "string"},
+            {"name": "phase", "flag": "--phase", "type": "string"}]},
+        "fixed_arguments": ["--json"], "metadata_arguments": []}, scope="instance",
+        runtime_operation="mautic-patch-catalog-v1", instance_bindings={"instance_uid": "instance_uid"}))
     for capability, command in (
         ("segment_update", "segments:update"), ("campaign_update", "campaigns:update"),
         ("campaign_rebuild", "campaigns:rebuild"), ("campaign_trigger", "campaigns:trigger"),

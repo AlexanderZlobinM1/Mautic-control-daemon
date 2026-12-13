@@ -1,10 +1,4 @@
-"""Typed, cached patch inventory derived from MCC package signatures.
-
-The catalog is delivered by the existing desired-state runtime lane.  This
-module never fetches a catalog, accepts SQL text, or creates a separate job.
-It evaluates a bounded allowlist of file and database predicates and keeps the
-last successful observation durable for ordinary state-push publication.
-"""
+"""Cached observations of the one published catalog's actual record gates."""
 
 from __future__ import annotations
 
@@ -25,7 +19,7 @@ from mcd_agent.runtime_descriptor import RuntimeDescriptor, descriptor_for_root
 from mcd_agent.instance_uid import canonical_instance_uid
 
 
-PATCH_INVENTORY_CATALOG_SCHEMA = "mcd-patch-inventory-catalog-v1"
+PATCH_INVENTORY_CATALOG_SCHEMA = "mcc-mautic-patch-catalog-v1"
 PATCH_INVENTORY_SCHEMA = "mcd-patch-inventory-observation-v1"
 PATCH_INVENTORY_RUNTIME_PREFIX = "patch_inventory:"
 PATCH_INVENTORY_REFRESH_KEY = "patch_inventory_refresh_pending"
@@ -188,108 +182,36 @@ def _normalize_group(raw: object, *, name: str) -> list[dict[str, Any]]:
     return out
 
 
-def _targeted_requests(raw: object) -> list[dict]:
-    if not isinstance(raw, list) or len(raw) > 256:
-        raise PatchInventoryError("patch_inventory_targeted_rescans_invalid")
-    unique = {}
-    for row in raw:
-        if not isinstance(row, dict) or set(row) != {"instance_uid", "id", "package_fingerprint", "request_revision"}:
-            raise PatchInventoryError("patch_inventory_targeted_request_invalid")
-        uid, patch_id, fingerprint, revision = (
-            row["instance_uid"], row["id"], row["package_fingerprint"], row["request_revision"]
-        )
-        if not (isinstance(uid, str) and 0 < len(uid) <= 255 and uid == uid.strip() and "@" not in uid
-                and isinstance(patch_id, str) and 0 < len(patch_id) <= 160 and patch_id == patch_id.strip()
-                and isinstance(fingerprint, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", fingerprint)
-                and type(revision) is int and 0 < revision < 2**53):
-            raise PatchInventoryError("patch_inventory_targeted_request_invalid")
-        key = uid, patch_id
-        if key in unique and unique[key] != row:
-            raise PatchInventoryError("patch_inventory_targeted_request_conflict")
-        unique[key] = row
-    return [dict(unique[key]) for key in sorted(unique)]
 
 
 def normalize_catalog(raw: object) -> dict[str, Any] | None:
     if raw in (None, {}):
         return None
-    if not isinstance(raw, Mapping) or raw.get("schema") != PATCH_INVENTORY_CATALOG_SCHEMA:
-        raise PatchInventoryError("patch_inventory_catalog_schema_invalid")
-    revision = raw.get("revision")
-    if not isinstance(revision, (str, int)) or isinstance(revision, bool) or not str(revision).strip():
-        raise PatchInventoryError("patch_inventory_catalog_revision_invalid")
-    catalog_sha = _normalized_sha256(
-        raw.get("sha256", raw.get("catalog_sha256")),
-        field="patch_inventory_catalog_sha256",
-    )
-    rescan_revision = raw.get("rescan_revision", "")
-    if not isinstance(rescan_revision, (str, int)) or isinstance(rescan_revision, bool):
-        raise PatchInventoryError("patch_inventory_rescan_revision_invalid")
-    packages = raw.get("patches")
-    if not isinstance(packages, list) or len(packages) > _MAX_PATCHES:
+    from mcd_agent.mautic_patch_public_catalog import validate_catalog
+    from mcd_agent.mautic_patch_resolution import canonical_json_sha256
+    catalog = validate_catalog(raw)
+    if len(catalog["records"]) > _MAX_PATCHES:
         raise PatchInventoryError("patch_inventory_catalog_patches_invalid")
-    seen: set[str] = set()
     normalized: list[dict[str, Any]] = []
-    for package in packages:
-        if not isinstance(package, Mapping):
-            raise PatchInventoryError("patch_inventory_package_invalid")
-        patch_id = str(package.get("id") or "").strip()
-        if not patch_id or len(patch_id) > 160 or patch_id in seen:
-            raise PatchInventoryError("patch_inventory_patch_id_invalid")
-        seen.add(patch_id)
-        fingerprint = _normalized_sha256(
-            package.get("package_fingerprint"),
-            field="patch_inventory_package_fingerprint",
-        )
-        applicability = package.get("applicability")
-        if not isinstance(applicability, Mapping):
-            raise PatchInventoryError("patch_inventory_applicability_invalid")
-        versions = applicability.get("mautic_versions")
-        install_types = applicability.get("install_types")
-        if not isinstance(versions, list) or not versions or not isinstance(install_types, list) or not install_types:
-            raise PatchInventoryError("patch_inventory_applicability_invalid")
-        normalized_versions = sorted({str(value).strip() for value in versions})
-        normalized_types = sorted({str(value).strip().lower() for value in install_types})
-        if any(_VERSION_RE.fullmatch(value) is None for value in normalized_versions):
-            raise PatchInventoryError("patch_inventory_mautic_version_invalid")
-        if any(value not in {"composer", "zip"} for value in normalized_types):
-            raise PatchInventoryError("patch_inventory_install_type_invalid")
-        detection = package.get("detection")
-        if not isinstance(detection, Mapping):
-            raise PatchInventoryError("patch_inventory_detection_invalid")
-        normalized.append(
-            {
-                "id": patch_id,
-                "enabled": bool(package.get("enabled", True)),
-                "package_fingerprint": fingerprint,
-                "applicability": {
-                    "mautic_versions": normalized_versions,
-                    "install_types": normalized_types,
-                },
-                "detection": {
-                    "vulnerable": _normalize_group(detection.get("vulnerable"), name="vulnerable"),
-                    "fixed": _normalize_group(detection.get("fixed"), name="fixed"),
-                },
-            }
-        )
+    for package in catalog["records"]:
+        normalized.append({"id": package["id"], "record": package,
+            "enabled": package["enabled"], "package_fingerprint": "sha256:" + canonical_json_sha256(package),
+            "detection": {group: [
+                gate for gate in package.get("gate", []) if isinstance(gate,dict) and gate.get("group") == group]
+                for group in ("vulnerable", "fixed")}})
     normalized.sort(key=lambda item: item["id"])
     return {
         "schema": PATCH_INVENTORY_CATALOG_SCHEMA,
-        "revision": revision,
-        "sha256": catalog_sha,
-        "rescan_revision": rescan_revision,
+        "revision": catalog["revision"],
+        "sha256": "sha256:" + catalog["sha256"],
+        "rescan_revision": "",
         "patches": normalized,
-        "targeted_rescans": _targeted_requests(raw.get("targeted_rescans", [])),
     }
 
 
 def _applicable(package: Mapping[str, Any], *, mautic_version: str, install_type: str) -> bool:
-    applicability = package["applicability"]
-    return (
-        bool(package.get("enabled", True))
-        and str(mautic_version or "").strip() in applicability["mautic_versions"]
-        and str(install_type or "").strip().lower() in applicability["install_types"]
-    )
+    from mcd_agent.mautic_patch_public_catalog import applicable
+    return applicable(package["record"], str(mautic_version or ""), str(install_type or "").lower())
 
 
 def _resolve_relative(root: Path, relative: str) -> Path:
@@ -526,8 +448,8 @@ def scan_patch(
     db: MauticDB | None,
     readings=None,
 ) -> dict[str, Any]:
-    vulnerable = package["detection"]["vulnerable"]
-    fixed = package["detection"]["fixed"]
+    vulnerable = _normalize_group(package["detection"]["vulnerable"], name="vulnerable")
+    fixed = _normalize_group(package["detection"]["fixed"], name="fixed")
     vulnerable_all, vulnerable_matches, vulnerable_evidence = _evaluate_group(vulnerable, root=root, db=db, readings=readings)
     fixed_all, fixed_matches, fixed_evidence = _evaluate_group(fixed, root=root, db=db, readings=readings)
     if fixed_all and vulnerable_matches == 0:
@@ -536,12 +458,38 @@ def scan_patch(
         state = "missing"
     else:
         state = "unknown"
+    record = package.get("record") or {}
+    typed_evidence = None
+    if record.get("preconditions") or record.get("doctrine_migrations"):
+        # Reuse MCD's bounded typed observer, not a second SQL implementation.
+        from mcd_agent.mautic_patch_facts import ReadOnlyObserver
+        predicates = list(record.get("preconditions") or [])
+        predicate_count = len(predicates)
+        predicates.extend(dict(kind="migration_execution_state", table_suffix=row["table_suffix"],
+            version_column=row["version_column"], migration=row["fqcn"], encoding=row["encoding"], expected="executed")
+            for row in record.get("doctrine_migrations", []))
+        if db is None:
+            state = "unknown"
+        else:
+            connection = db._connect()
+            try:
+                observation = ReadOnlyObserver(connection, db.cfg.table_prefix).observe(predicates)
+            finally:
+                connection.close()
+            if observation["database_identity"]["database_name"] != db.cfg.name:
+                raise PatchInventoryError("patch_inventory_database_binding_mismatch")
+            typed_evidence = _sha256_text(observation)
+            if state == "installed" and any(not row["matched"] for row in observation["facts"][predicate_count:]):
+                state = "missing"
+            if state == "missing" and predicate_count and not all(row["matched"] for row in observation["facts"][:predicate_count]):
+                state = "unknown"
     digest_payload = {
         "id": package["id"],
         "package_fingerprint": package["package_fingerprint"],
         "state": state,
         "vulnerable": vulnerable_evidence,
         "fixed": fixed_evidence,
+        "typed_observation_sha256": typed_evidence,
     }
     return {
         "id": str(package["id"]),
@@ -684,102 +632,42 @@ def observe(
 def _observe(install, mautic_version, install_type, catalog_raw, store, uid):
     root_value = str(getattr(install, "root", "") or "").strip()
     previous = store.get_runtime_sync(runtime_key(uid))
-    previous = previous if isinstance(previous, Mapping) else None
-    if previous and previous.get("root") != root_value:
-        previous = None
+    previous = previous if isinstance(previous, Mapping) and previous.get("root") == root_value else None
     if catalog_raw in (None, {}):
-        # A temporarily absent delivery has no catalog identity. A published
-        # empty catalog has a revision, a SHA and an explicit empty patch list.
         return _public_observation(previous) if previous else None
-    now = utc_now()
-    refresh = _refresh_request(store, uid)
-    attempt = None
-    pending = {}
-    targets = None
-    catalog = None
-    fingerprints = None
-    ledger = dict((previous or {}).get("targeted_request_ledger") or {})
-    requests = []
+    now, refresh = utc_now(), _refresh_request(store, uid)
+    catalog, fingerprints, attempt = None, None, None
     try:
         catalog = normalize_catalog(catalog_raw)
-        requests = [r for r in catalog["targeted_rescans"] if r["instance_uid"] == canonical_instance_uid(uid)]
-        for r in requests:
-            last = ledger.get(r["id"], {})
-            if r["request_revision"] > last.get("request_revision", 0):
-                pending[r["id"]] = r
         version = str(mautic_version or "").strip()
         if not version:
             raise PatchInventoryError("patch_inventory_mautic_version_unavailable")
-        applicable = [
-            package for package in catalog["patches"]
-            if _applicable(package, mautic_version=version, install_type=install_type)
-        ]
+        applicable = [package for package in catalog["patches"]
+                      if _applicable(package, mautic_version=version, install_type=install_type)]
         fingerprints = {package["id"]: package["package_fingerprint"] for package in applicable}
-        targets = {key for key, r in pending.items() if fingerprints.get(key) == r["package_fingerprint"]}
-        refresh_reason = refresh[0]
-        attempt = [catalog["sha256"], catalog["revision"], catalog["rescan_revision"],
-                   root_value, version, install_type, *refresh]
-        if not pending and previous and previous.get("status") == "error" and previous.get("scan_attempt") == attempt:
-            return _with_targeted_acks(previous, requests, ledger)
-        previous_fingerprints = dict((previous or {}).get("scan_fingerprints") or {})
-        changed_ids = {
-            patch_id for patch_id, fingerprint in fingerprints.items()
-            if previous_fingerprints.get(patch_id) != fingerprint
-        }
-        removed_ids = set(previous_fingerprints) - set(fingerprints)
-        must_scan = (
-            previous is None
-            or bool(changed_ids or removed_ids)
-            or previous.get("rescan_revision") != catalog["rescan_revision"]
-            or previous.get("status") != "ok"
-            or bool(refresh_reason)
-            or bool(pending)
-        )
-        if not must_scan:
-            if (
-                previous.get("catalog_revision") != catalog["revision"]
-                or previous.get("catalog_sha256") != catalog["sha256"]
-            ):
-                current = dict(previous)
-                current.update(
-                    {
-                        "catalog_revision": catalog["revision"],
-                        "catalog_sha256": catalog["sha256"],
-                        "observed_at_utc": now,
-                        "scan_reason": "catalog_identity_refresh",
-                        "dirty": False,
-                    }
-                )
-                store.put_runtime_sync(runtime_key(uid), current)
-                return _with_targeted_acks(current, requests, ledger)
-            return _with_targeted_acks(previous, requests, ledger)
-        scan_all = (
-            previous is None
-            or previous.get("rescan_revision") != catalog["rescan_revision"]
-            or previous.get("status") != "ok"
-            or bool(refresh_reason)
-        )
-        previous_patches = {
-            str(row.get("id") or ""): dict(row)
-            for row in ((previous or {}).get("patches") or [])
-            if isinstance(row, Mapping)
-        }
-        to_scan = [package for package in applicable
-                   if scan_all or package["id"] in changed_ids or package["id"] not in previous_patches]
-        if pending:
-            to_scan = [package for package in applicable if package["id"] in targets]
-            # Retain only facts whose source and fingerprint still match. The
-            # next ordinary delivery can collect independently missing facts.
-            previous_patches = {
-                key: fact for key, fact in previous_patches.items()
-                if (previous or {}).get("status") == "ok" and fingerprints.get(key) == fact.get("package_fingerprint")
-            }
-        probes = list(dict.fromkeys(
-            _file_probe_key(predicate) for package in to_scan for group in package["detection"].values()
-            for predicate in group if predicate["kind"] in {"path_state", "sha256", "exact_count"}
-        ))
-        root = Path(root_value)
-        readings = None
+        attempt = [catalog["sha256"], catalog["revision"], root_value, version, install_type, *refresh]
+        if previous and previous.get("status") == "error" and previous.get("scan_attempt") == attempt:
+            return _public_observation(previous)
+        before = dict((previous or {}).get("scan_fingerprints") or {})
+        changed = {key for key, value in fingerprints.items() if before.get(key) != value}
+        removed = set(before) - set(fingerprints)
+        scan_all = (previous is None or previous.get("status") != "ok" or bool(refresh[0])
+                    or previous.get("mautic_version") != version or previous.get("install_type") != install_type)
+        if not scan_all and not changed and not removed:
+            if previous.get("catalog_sha256") != catalog["sha256"]:
+                previous = dict(previous, catalog_revision=catalog["revision"], catalog_sha256=catalog["sha256"],
+                                observed_at_utc=now, scan_reason="catalog_identity_refresh")
+                store.put_runtime_sync(runtime_key(uid), previous)
+            return _public_observation(previous)
+        facts = {row["id"]: dict(row) for row in (previous or {}).get("patches", [])}
+        to_scan = [package for package in applicable if scan_all or package["id"] in changed or package["id"] not in facts]
+        for package in to_scan:
+            package["detection"] = {group: _normalize_group(value,name=group)
+                                    for group,value in package["detection"].items()}
+        probes = list(dict.fromkeys(_file_probe_key(predicate)
+            for package in to_scan for group in package["detection"].values() for predicate in group
+            if predicate["kind"] in {"path_state", "sha256", "exact_count"}))
+        root, readings = Path(root_value), None
         if probes:
             descriptor = descriptor_for_root(root_value)
             if descriptor is not None:
@@ -790,86 +678,30 @@ def _observe(install, mautic_version, install_type, catalog_raw, store, uid):
                 root = application_root(root_value)
         db = MauticDB(install.db) if to_scan and getattr(install, "db", None) is not None else None
         for package in to_scan:
-            previous_patches[package["id"]] = scan_patch(package, root=root, db=db, readings=readings)
-        patches = [previous_patches[p["id"]] for p in applicable if p["id"] in previous_patches]
-        current = {
-            "schema": PATCH_INVENTORY_SCHEMA,
-            "instance_uid": uid,
-            "root": root_value,
-            "catalog_revision": catalog["revision"],
-            "catalog_sha256": catalog["sha256"],
-            "status": "ok",
-            "complete": len(patches) == len(applicable),
-            "last_known": False,
-            "patches": patches,
-            "scan_fingerprints": {p["id"]: p["package_fingerprint"] for p in patches},
-            "rescan_revision": ((previous or {}).get("rescan_revision", catalog["rescan_revision"])
-                                if pending else catalog["rescan_revision"]),
-            "observed_at_utc": now,
-            "last_known_observed_at_utc": now,
-            "scan_error": None,
-            "scan_reason": ("targeted_rescan" if pending else
-                            refresh_reason or ("package_fingerprint_change" if previous else "initial")),
-            "dirty": False,
-        }
+            facts[package["id"]] = scan_patch(package, root=root, db=db, readings=readings)
+        patches = [facts[package["id"]] for package in applicable]
+        current = dict(schema=PATCH_INVENTORY_SCHEMA, instance_uid=uid, root=root_value,
+            catalog_revision=catalog["revision"], catalog_sha256=catalog["sha256"],
+            status="ok", complete=len(patches) == len(applicable), last_known=False,
+            patches=patches, scan_fingerprints=fingerprints, mautic_version=version, install_type=install_type,
+            observed_at_utc=now, last_known_observed_at_utc=now, scan_error=None,
+            scan_reason=refresh[0] or ("package_fingerprint_change" if previous else "initial"), dirty=False)
     except Exception as exc:
-        current = {
-            "schema": PATCH_INVENTORY_SCHEMA,
-            "instance_uid": uid,
-            "root": root_value,
-            "catalog_revision": (
-                catalog["revision"] if catalog else ""
-            ),
-            "catalog_sha256": (
-                catalog["sha256"] if catalog else ""
-            ),
-            "status": "error",
-            "complete": False,
-            "last_known": bool((previous or {}).get("last_known_observed_at_utc")),
-            "scan_fingerprints": (
-                fingerprints if fingerprints is not None else dict((previous or {}).get("scan_fingerprints") or {})
-            ),
-            "rescan_revision": (
-                catalog["rescan_revision"] if catalog
-                else (previous or {}).get("rescan_revision", "")
-            ),
-            "observed_at_utc": now,
-            "last_known_observed_at_utc": str((previous or {}).get("last_known_observed_at_utc") or ""),
-            "scan_error": {"error_type": type(exc).__name__, "message": str(exc)[:300]},
-            "scan_reason": refresh[0] or "scan_retry",
-            "scan_attempt": attempt,
-            "dirty": True,
-        }
-        if previous is not None and isinstance(previous.get("patches"), list):
-            current["patches"] = list(previous["patches"])
-    for key, r in pending.items():
-        status = "observed" if current["status"] == "ok" else "error"
-        if targets is not None and key not in targets:
-            status = "not_applicable"
-        ledger[key] = {**r, "status": status}
-    if requests or ledger:
-        # Retired packages cannot execute. Keep their reply while requested.
-        keep = {r["id"] for r in requests}
-        if catalog:
-            keep.update(p["id"] for p in catalog["patches"])
-            ledger = {key: ack for key, ack in ledger.items() if key in keep}
-        current["targeted_request_ledger"] = ledger
+        current = dict(schema=PATCH_INVENTORY_SCHEMA, instance_uid=uid, root=root_value,
+            catalog_revision=catalog["revision"] if catalog else "",
+            catalog_sha256=catalog["sha256"] if catalog else "", status="error", complete=False,
+            last_known=bool((previous or {}).get("last_known_observed_at_utc")),
+            scan_fingerprints=fingerprints if fingerprints is not None else dict((previous or {}).get("scan_fingerprints") or {}),
+            observed_at_utc=now, last_known_observed_at_utc=str((previous or {}).get("last_known_observed_at_utc") or ""),
+            scan_error={"error_type": type(exc).__name__, "message": str(exc)[:300]},
+            scan_reason=refresh[0] or "scan_retry", scan_attempt=attempt, dirty=True,
+            patches=list((previous or {}).get("patches") or []))
     store.put_runtime_sync(runtime_key(uid), current)
-    if current["status"] == "ok" and not pending:
+    if current["status"] == "ok":
         _consume_refresh(store, uid, refresh)
-    return _with_targeted_acks(current, requests, ledger)
+    return _public_observation(current)
 
 
-def _with_targeted_acks(observation, requests, ledger):
-    public = _public_observation(observation)
-    acks = []
-    for request in requests:
-        ack = ledger.get(request["id"])
-        if ack and all(ack.get(k) == v for k, v in request.items()):
-            acks.append(ack)
-    if acks:
-        public["targeted_rescan_acks"] = acks
-    return public
 
 
 def operation_may_change_patch_state(reason: str) -> bool:

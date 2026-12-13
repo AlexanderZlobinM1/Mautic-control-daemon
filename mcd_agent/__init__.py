@@ -1,3 +1,3 @@
 """MCD Agent package."""
 
-__version__ = "1.7.107"
+__version__ = "1.7.108"

@@ -11,7 +11,7 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
                       expected_domain: str | None = None, include_retired: bool = False) -> dict[str, Any]:
     from mcd_agent.instance_uid import canonical_instance_uid
     from mcd_agent.instance_identity import read_instance_state, read_instance_identity, pending_migration_target
-    from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
+    from mcd_agent.mautic_version_cache import read_cached_mautic_version
     from mcd_agent.state_db import connect_state_db
 
     requested = canonical_instance_uid(uid)
@@ -24,7 +24,7 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
         # Select only non-secret fields. Opening a compatibility query must not
         # initialize inventory, migrate a schema, or create a secret-store key.
         columns = {row[1] for row in connection.execute("PRAGMA table_info(instances)")}
-        optional = ",".join(name if name in columns else "NULL AS " + name for name in ("runtime_php_bin", "runtime_user", "instance_code", "source"))
+        optional = ",".join(name if name in columns else "NULL AS " + name for name in ("runtime_php_bin", "runtime_user", "instance_code", "source", "mautic_context_json", "console_path"))
         query = "SELECT instance_uid,root,primary_domain,install_type,runtime,runtime_capabilities_json," + optional + " FROM instances WHERE instance_uid=?"
         arguments = (requested,)
         if include_retired:
@@ -57,11 +57,27 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
                          or evidence.get("primary_domain") and evidence["primary_domain"] != domain):
             raise ValueError("operation_support_instance_mismatch")
     profile = str((state or {}).get("profile") or "active")
-    version = read_mautic_version_evidence_read_only(root).get("version") or ""
+    local = json.loads(row.get("mautic_context_json") or "null")
+    version = read_cached_mautic_version(root) or (local or {}).get("source_version") or ""
+    layout = {}
+    if local is not None:
+        from types import SimpleNamespace
+        from mcd_agent.mautic_local_context import cached_local_context
+        try:
+            verified = cached_local_context(SimpleNamespace(instance_uid=row["instance_uid"],root=root,
+                console_path=row["console_path"],db=None,mautic_context=local))
+            layout = {"project_root": verified["layout"]["project_root"],
+                "mautic_application_root": verified["context"]["application_root"],
+                "console_relative_path": verified["layout"]["console_relative_path"]}
+        except ValueError:
+            pass
     capabilities = json.loads(row["runtime_capabilities_json"] or "[]")
     if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
         raise ValueError("operation_support_instance_invalid")
-    return {"instance_uid": requested, "application_root": root, "primary_domain": domain,
+    return {**layout, "instance_uid": requested, "application_root": root, "primary_domain": domain,
+            "health_url": "https://" + domain + "/s/login" if domain else "",
+            "php_bin": row.get("runtime_php_bin") or getattr(config,"php_bin","/usr/bin/php"),
+            "run_as_user": row.get("runtime_user") or getattr(config,"mautic_run_as_user","www-data"),
             "source_version": str(version), "install_type": str(row["install_type"] or ""),
             "runtime": str(row["runtime"] or "host"), "runtime_capabilities": capabilities,
             "_retired_context": include_retired, "_root_present": Path(root).is_dir(),

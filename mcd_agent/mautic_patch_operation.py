@@ -1,0 +1,155 @@
+"""Reference-only patch operations over the active instance cache and one catalog."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from pathlib import Path
+
+from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
+from mcd_agent.mautic_patch_public_catalog import fetch_catalog, internal_plan, select_records
+from mcd_agent.mautic_patch_plan_v3 import execute
+
+SCHEMA = "mcd-mautic-patch-operation-v1"
+
+
+def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
+        phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
+        reconcile=True):
+    receipt = dict(schema=SCHEMA, status="error", operation=operation,
+        instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[])
+    try:
+        if (operation not in {"status", "verify", "apply", "rollback"}
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(run_id or ""))):
+            raise ValueError("patch_operation_or_run_invalid")
+        if catalog_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", catalog_sha256):
+            raise ValueError("patch_catalog_sha256_invalid")
+        install = load_cached_install(config, instance_uid=instance_uid)
+        receipt["instance_uid"] = install.instance_uid
+        context = cached_local_context(install)
+        source = context["source_version"]
+        target = target_version or source
+        from mcd_agent.mautic_upgrade_runtime import active_context
+        active = active_context(config, install.instance_uid, run_id)
+        if active is not None:
+            if (active.get("target_version") != target or active.get("root") != install.root
+                    or source not in {active.get("source_version"), target} or phase is None):
+                raise ValueError("patch_target_not_bound_to_active_upgrade")
+            source = active["source_version"]
+            trigger = "upgrade_lifecycle"
+        elif target != source:
+            raise ValueError("patch_target_not_bound_to_active_upgrade")
+        catalog = fetch_catalog(config, expected_sha256=catalog_sha256)
+        receipt.update(source_version=source, target_version=target,
+            catalog_revision=catalog["revision"], catalog_sha256=catalog["sha256"])
+        records = select_records(catalog, version=target, install_type=install.install_type,
+            patch_ids=patch_ids, phase=phase, trigger=trigger)
+        receipt["selected"] = [record["id"] for record in records]
+        if operation == "status":
+            from mcd_agent.patch_inventory import runtime_key
+            from mcd_agent.state_db import connect_state_db
+            connection = connect_state_db(config.state_db_path)
+            try:
+                row = connection.execute("SELECT payload_json FROM runtime_sync WHERE key=?", (runtime_key(install.instance_uid),)).fetchone() if connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sync'").fetchone() else None
+                observed = json.loads(row[0]) if row else {}
+            finally:
+                connection.close()
+            from mcd_agent.mautic_patch_resolution import canonical_json_sha256
+            facts = {row["id"]: row for row in observed.get("patches", [])}
+            receipt["records"] = []
+            for record in records:
+                fact = facts.get(record["id"], {})
+                fingerprint = canonical_json_sha256(record)
+                current = (observed.get("status") == "ok" and observed.get("root") == install.root
+                    and str(fact.get("package_fingerprint", "")).removeprefix("sha256:") == fingerprint)
+                receipt["records"].append(dict(id=record["id"], decision=fact.get("state", "unknown") if current else "unknown",
+                    available=True, phases=record["phases"]))
+            receipt["status"] = "success"
+            return receipt
+        groups = {}
+        for record in records:
+            selected_phase = phase or record["phases"][0]
+            groups.setdefault(selected_phase, []).append(record)
+        plans = []
+        for selected_phase, selected in groups.items():
+            # Existing phase journal identity; public run id remains unchanged.
+            engine_run = hashlib.sha256(json.dumps([run_id, selected_phase,
+                [row["id"] for row in selected]], separators=(",", ":")).encode()).hexdigest()
+            plan = internal_plan(catalog, selected, source_version=source, target_version=target,
+                install_type=install.install_type, trigger=trigger, phase=selected_phase,
+                operation=operation, run_id=engine_run, execution_context={
+                    "instance_uid": install.instance_uid, **{key: context["context"][key]
+                        for key in ("application_root", "table_prefix")}})
+            from mcd_agent.mautic_patch_fact_binding import needs_facts, bound_provider
+            provider = bound_provider(config, install.root) if needs_facts(plan) else None
+            # Validate every selected phase and closure before the first write.
+            from mcd_agent.mautic_patch_plan_v3 import _validate_plan
+            _validate_plan(plan)
+            admission = execute(context["context"]["application_root"], dict(plan, operation="verify"),
+                phase=selected_phase, observed_major=int(target.split(".")[0]), facts_provider=provider) if operation == "apply" else {}
+            plans.append((plan, provider, admission))
+        for plan, provider, admission in plans:
+            result = execute(context["context"]["application_root"], plan,
+                phase=plan["phase"], observed_major=int(target.split(".")[0]), facts_provider=provider,
+                accepted_facts=admission.get("facts_receipt"))
+            receipt["records"].extend({key: row[key] for key in ("id", "decision", "gates", "migrations") if key in row}
+                for row in result.get("patches", []))
+            if result.get("status") != "success":
+                raise ValueError("patch_execution_failed")
+        receipt["status"] = "success"
+        if operation in {"apply", "rollback"} and records:
+            try:
+                from mcd_agent.mautic_patch_runtime import _save_local_receipt
+                suffix = "." + phase if phase else ""
+                receipt["receipt_path"] = str(_save_local_receipt(
+                    Path(context["context"]["application_root"]), run_id + suffix, receipt))
+                receipt["receipt_persistence"] = {"status": "saved"}
+            except Exception as exc:
+                # Execution is already terminal; metadata failure cannot rerun it.
+                receipt["receipt_persistence"] = {"status": "failed", "reason": type(exc).__name__}
+        if operation in {"apply", "rollback"} and reconcile:
+            try:
+                from mcd_agent.state_push import sync_patch_inventory_after_operation
+                receipt["inventory_reconciliation"] = sync_patch_inventory_after_operation(config,
+                    reason="mautic-patch-" + operation, instance_uid=install.instance_uid, root=install.root)
+            except Exception as exc:
+                receipt["inventory_reconciliation"] = dict(status="pending", reason=type(exc).__name__)
+        return receipt
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error) as exc:
+        reason = str(exc)
+        receipt["reason"] = reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason) else "patch_operation_failed"
+        evidence = getattr(exc, "evidence", None)
+        if isinstance(evidence, dict):
+            failure = evidence.get("failure")
+            if isinstance(failure, dict) and failure.get("id") in receipt["selected"]:
+                receipt["records"].append(dict(id=failure["id"], decision="error", gates=failure.get("gates", [])))
+        return receipt
+
+
+def interactive(config, instance_uid, *, ask=input, display=print):
+    """The CLI menu is a consumer of the same status/apply route as MCC."""
+    labels = {"installed": "Установлен", "missing": "Доступен", "unknown": "Статус неизвестен"}
+    while True:
+        status = run(config, instance_uid=instance_uid, run_id="cli-status-" + uuid.uuid4().hex, operation="status")
+        if status["status"] != "success":
+            display("Патчи недоступны: " + status.get("reason", "patch_status_failed"))
+            return 2
+        records = status["records"]
+        display("Патчи")
+        for index, row in enumerate(records, 1):
+            display(f"{index}. {row['id']} — {labels.get(row['decision'], row['decision'])}")
+        display("0. Назад")
+        choice = ask("Номер патча для применения (r — обновить список): ").strip().lower()
+        if choice in {"0", "q", "quit", "exit"}:
+            return 0
+        if choice == "r":
+            continue
+        if not choice.isdigit() or not 1 <= int(choice) <= len(records):
+            display("Неизвестный пункт")
+            continue
+        result = run(config, instance_uid=instance_uid, run_id="cli-patch-" + uuid.uuid4().hex,
+            operation="apply", patch_ids=[records[int(choice) - 1]["id"]])
+        display(json.dumps(result, ensure_ascii=False, indent=2))

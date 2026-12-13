@@ -155,38 +155,14 @@ def _emit_maintenance_guard_failure(
 
 
 def _pick_install_record(config: AgentConfig, root: str | None) -> MauticInstall:
-    installs = discover_mautic(
-        config.discovery_roots,
-        config.exclude_path_contains,
-        config.supported_mautic_majors,
-        config.custom_instances,
-    )
+    from mcd_agent.instance_uid import canonical_instance_uid
+    with InstanceInventory(config.state_db_path) as inventory:
+        installs = inventory.list_instances()
     if root:
-        for inst in installs:
-            if inst.root == root:
-                return inst
-        # A complete manual registration is authoritative even when its root
-        # is intentionally outside discovery_roots.  This is the normal path
-        # for stable-UID MCC/standalone operations; do not rediscover or
-        # synthesize a second installation record.
-        inventory = InstanceInventory(config.state_db_path)
-        try:
-            registered = [inst for inst in inventory.list_instances() if inst.root == root]
-        finally:
-            inventory.conn.close()
-        if len(registered) == 1:
-            inst = registered[0]
-            if (
-                str(getattr(inst, "runtime", "host") or "host") == "host"
-                and Path(inst.root).is_dir()
-                and Path(inst.console_path).is_file()
-            ):
-                return inst
-        raise RuntimeError(f"Mautic install not found: {root}")
-    if not installs:
-        raise RuntimeError("No Mautic install found")
-    if len(installs) > 1:
-        raise RuntimeError("Multiple installs found, pass --root")
+        installs = [item for item in installs if item.root == root
+                    or canonical_instance_uid(item.instance_uid) == canonical_instance_uid(root)]
+    if len(installs) != 1:
+        raise RuntimeError("cached_instance_not_current_or_ambiguous")
     return installs[0]
 
 
@@ -1247,24 +1223,10 @@ def _patch_evidence_records(plan: dict[str, Any], outcomes: list[dict[str, Any]]
 def _patch_resolution_for_upgrade_evidence(config: AgentConfig, install: MauticInstall, plan: dict[str, Any],
                                            *, current: str, target: str, mode: str,
                                            run_id: str | None) -> dict[str, Any] | None:
-    """Recover the already-issued envelope; never select a second catalog plan."""
-    if not getattr(config, "mcc_url", None) or not run_id:
-        return None
-    try:
-        from mcd_agent.mautic_patch_resolution import canonical_json_sha256, resolve_plan
-        result = resolve_plan(
-            config, install, trigger="upgrade_lifecycle", phase="dependency_update_preflight",
-            operation="apply", observed_version=current, observed_major=_parse_semver(current)[0],
-            target_version=target, install_type=mode, run_id=run_id,
-        )
-        if (result.get("status") != "selected"
-                or result.get("plan_sha256") != canonical_json_sha256(plan)
-                or result.get("plan") != plan):
-            return None
-        return result
-    except Exception as exc:
-        print(f"WARN MCD v3 evidence envelope lookup unavailable: {type(exc).__name__}: {exc}")
-        return None
+    """Evidence refers to the same locally validated catalog snapshot."""
+    from mcd_agent.mautic_patch_resolution import canonical_json_sha256
+    return dict(status="selected", plan=plan, plan_sha256=canonical_json_sha256(plan),
+        catalog_revision=plan["registry_commit"], catalog_sha256=plan["registry_sha256"])
 
 
 def _report_upgrade_patch_evidence(config: AgentConfig, install: MauticInstall, resolution: dict[str, Any] | None,
@@ -1300,20 +1262,9 @@ def _report_upgrade_patch_evidence(config: AgentConfig, install: MauticInstall, 
                                                    separators=(",", ":")), flush=True)
     if resolution is None:
         return False
-    try:
-        from mcd_agent.mautic_patch_resolution import _host_identity, report_evidence
-        host_name, hostname = _host_identity(config)
-        report_evidence(
-            config, instance_uid=install.instance_uid, mcc_host_name=host_name, hostname=hostname,
-            host_id=str(resolution["host_id"]), catalog_revision=str(resolution["catalog_revision"]),
-            catalog_sha256=str(resolution["catalog_sha256"]), plan_sha256=str(resolution["plan_sha256"]),
-            trigger="upgrade_lifecycle", phase="dependency_update_preflight",
-            run_id=str(plan["run_id"]), evidence=evidence,
-        )
-        return True
-    except Exception as exc:
-        print(f"WARN MCD v3 evidence submission failed: {type(exc).__name__}: {exc}")
-        return False
+    # Ordinary MCD state push carries inventory and operation results. There
+    # is no separate remote plan issuer/evidence transport in this path.
+    return True
 
 
 def _apply_zip(config: AgentConfig, root: str, console_path: str, php_bin: str, target: str, after_source_install=None) -> None:
@@ -2397,6 +2348,8 @@ def run_upgrade_apply(
     upgrade_plan_ref: str = "",
     upgrade_plan_sha256: str = "",
 ) -> int:
+    if patch_plan_json or patch_run_id:
+        raise RuntimeError("patch_plan_transport_retired")
     inst = _pick_install_record(config, root)
     if str(getattr(inst, "runtime", "host") or "host").strip().lower() == "docker":
         raise RuntimeError(
@@ -2404,7 +2357,8 @@ def run_upgrade_apply(
         )
     config = _config_for_install_runtime(config, inst)
     install_root, console = inst.root, inst.console_path
-    current = _read_current_version(install_root, console, config.php_bin, config.mautic_run_as_user)
+    from mcd_agent.mautic_local_context import cached_local_context
+    current = cached_local_context(inst)["source_version"]
     upgrade_stage = "preflight"
     patch_resolution: dict[str, Any] | None = None
     validated_patch_plan: dict[str, Any] | None = None
@@ -2567,10 +2521,10 @@ def run_upgrade_apply(
 
     print(f"Upgrade plan: {current} -> {target} (mode={chosen_mode})")
     if not mcc_preflighted_single_instance and not patch_plan_json and not patch_run_id and getattr(config, "mcc_url", ""):
-        from mcd_agent.mautic_patch_resolution import resolve_plan
-        selected = resolve_plan(config, inst, trigger="upgrade_lifecycle", phase="dependency_update_preflight",
+        from mcd_agent.mautic_patch_public_catalog import resolve_catalog
+        selected = resolve_catalog(config, inst, trigger="upgrade_lifecycle", phase="dependency_update_preflight",
                                 operation="apply", observed_version=current, observed_major=_parse_semver(current)[0],
-                                target_version=target, install_type=chosen_mode)
+                                target_version=target, install_type=chosen_mode, run_id=upgrade_operation_id)
         if selected["status"] == "blocked":
             raise RuntimeError("Mautic catalog upgrade resolution blocked: " + str(selected.get("reason")))
         if selected["status"] == "selected":

@@ -127,9 +127,6 @@ from mcd_agent.hardware_profile import (
 )
 from mcd_agent.mautic_composer_move import move_zip_to_composer
 from mcd_agent.mautic_image_install import install_from_image
-from mcd_agent.mautic_upgrade import (
-    run_upgrade_interactive,
-)
 from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
 from mcd_agent.scenario_command_runtime import execute as execute_scenario_command
 from mcd_agent.mautic6_core_patch import (
@@ -1869,6 +1866,37 @@ def _run_custom_menu(cfg) -> int:
             print(f"Script failed rc={rc}")
 
 
+def _run_cached_upgrade_menu(cfg, root):
+    from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
+    from mcd_agent.scenario_command_runtime import _resolve_target
+    import uuid
+    install = load_cached_install(cfg, root=root)
+    context = cached_local_context(install)
+    records = [row for row in load_local_command_rules(cfg)
+               if tuple(command_identity(row["rules"])) == ("mautic-upgrade", "apply")]
+    if len(records) != 1:
+        print("Upgrade unavailable: local handler not loaded")
+        return 2
+    record = records[0]
+    manifest = json.loads(Path(record["catalog_path"]).read_text())
+    target = _resolve_target(manifest, record.get("upgrade_transition") or {},
+        context["source_version"], install.install_type, "")
+    if not target:
+        print("No compatible newer target in the loaded scenario")
+        return 0
+    print(f"Mautic {context['source_version']} → {target}")
+    if _ask("Apply upgrade? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        return 0
+    value = {"instance_uid": install.instance_uid, "run_id": "cli-upgrade-" + uuid.uuid4().hex, "target": target}
+    rules = record["rules"]
+    result = execute_scenario_command({"job_id": value["run_id"],
+        "capability": {"capability_id": capability_id(rules)},
+        "command": {"command_id": command_identity(rules)[-1]}, "input": value,
+        "scenario_catalog_sha256": record["catalog_sha256"]}, config=cfg)
+    print("MCD_SCENARIO_RECEIPT=" + json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 0 if result.get("status") in {"succeeded", "no_update_available"} else 2
+
+
 def _run_interactive_hub(cfg, root: str | None, no_color: bool) -> int:
     active_root = root
     while active_root is None:
@@ -1900,7 +1928,7 @@ def _run_interactive_hub(cfg, root: str | None, no_color: bool) -> int:
         print("5. Select Active Instance")
         print("6. Environment")
         print("7. Backup")
-        print("8. Mautic6 Core Patch")
+        print("8. Патчи")
         print("9. Custom Scripts")
         print("0. Exit")
         choice = _ask("Select option: ").strip()
@@ -1935,7 +1963,7 @@ def _run_interactive_hub(cfg, root: str | None, no_color: bool) -> int:
                 print("Select active instance first")
                 continue
             try:
-                rc = run_upgrade_interactive(cfg, active_root)
+                rc = _run_cached_upgrade_menu(cfg, active_root)
                 if rc == 0:
                     _push_state_after_change(cfg, "mautic-upgrade-interactive")
             except Exception as e:
@@ -2171,7 +2199,13 @@ def _run_interactive_hub(cfg, root: str | None, no_color: bool) -> int:
             if not active_root:
                 print("Select active instance first")
                 continue
-            _run_mautic6_patch_menu(cfg, active_root)
+            from mcd_agent.mautic_local_context import load_cached_install
+            from mcd_agent.mautic_patch_operation import interactive
+            try:
+                selected = load_cached_install(cfg, root=active_root)
+                interactive(cfg, selected.instance_uid, ask=_ask)
+            except ValueError as exc:
+                print(str(exc))
             continue
         if choice == "9":
             _run_custom_menu(cfg)
@@ -2240,6 +2274,9 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             "cache:warmup",
             "version",
             "doctrine:migrations:migrate",
+            "mautic:update:apply",
+            "mautic:assets:generate",
+            "assets:install",
         ],
     )
     exec_cmd.add_argument("--instance-id", type=int)
@@ -2892,25 +2929,18 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     patch_context.add_argument("--instance-uid", required=True)
     patch_context.add_argument("--json", action="store_true")
 
-    patch_plan = sub.add_parser("mautic-patch-plan", help="Verify/apply a revision-pinned MCC Mautic patch plan")
-    patch_plan.add_argument("op", choices=["contract", "status", "verify", "apply", "rollback"], nargs="?", default="contract")
-    patch_plan.add_argument("--root")
-    patch_plan.add_argument("--plan-json", default="")
-    patch_plan.add_argument("--plan-file", default="")
-    patch_plan.add_argument("--plan-sha256", default="")
-    patch_plan.add_argument("--phase", default="")
-    patch_plan.add_argument("--run-id", default="")
+    patch_plan = sub.add_parser("mautic-patch", help="Use the published catalog for one cached instance")
+    patch_plan.add_argument("op", choices=["status", "verify", "apply", "rollback"])
+    patch_plan.add_argument("--instance-uid", required=True)
+    patch_selection = patch_plan.add_mutually_exclusive_group()
+    patch_selection.add_argument("--patch-id", action="append", default=None)
+    patch_selection.add_argument("--all", action="store_true", help="All enabled compatible published patches")
+    patch_plan.add_argument("--catalog-sha256", default=None)
+    patch_plan.add_argument("--target-version", default=None)
+    patch_plan.add_argument("--phase", default=None)
+    patch_plan.add_argument("--run-id", help="Existing operation ID; generated for a new interactive CLI operation")
     patch_plan.add_argument("--json", action="store_true")
     patch_plan.add_argument("--config", default=default_cfg)
-    patch_backup = sub.add_parser("mautic-patch-backup-authorize", help="Bind a verified backup to an immutable upgrade patch plan")
-    patch_backup.add_argument("--root", required=True)
-    patch_backup.add_argument("--instance-uid", required=True)
-    patch_backup.add_argument("--plan-json", default="")
-    patch_backup.add_argument("--plan-file", default="")
-    patch_backup.add_argument("--plan-sha256", default="")
-    patch_backup.add_argument("--backup-evidence-json", required=True)
-    patch_backup.add_argument("--output-file", required=True)
-    patch_backup.add_argument("--signing-key-file", default="/etc/mcd/mcc-operation-signing.key")
 
     m713p = sub.add_parser("mautic713-import-tag-patch", help="Manage the reversible Mautic 7.0-7.2 import tag remediation")
     m713p.add_argument("--config", default=default_cfg)
@@ -3033,6 +3063,8 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             nested = current.add_subparsers(dest=f"_scenario_token_{index}", required=True)
             current = nested.add_parser(token, help="Published scenario command")
         current.add_argument("--config", default=default_cfg)
+        if not any(item["flag"] == "--json" for group in ("required", "optional") for item in rules["command"]["inputs"][group]):
+            current.add_argument("--json", action="store_true", help="Print the terminal scenario receipt")
         current.add_argument("--scenario-catalog-sha256", dest="_scenario_catalog_sha256", help="Expected immutable scenario closure SHA-256")
         inputs = rules["command"]["inputs"]
         for item in inputs["required"] + inputs["optional"]:
@@ -5523,60 +5555,20 @@ def main() -> int:
         print(json.dumps(contract(), ensure_ascii=True))
         return 0
 
-    if args.cmd == "mautic-patch-backup-authorize":
-        if args.plan_file:
-            if args.plan_json:
-                raise RuntimeError("Choose exactly one patch plan transport")
-            from mcd_agent.mautic_patch_resolution import read_plan_file
-            args.plan_json = read_plan_file(args.plan_file, args.plan_sha256)
-        from mcd_agent.mautic_patch_backup import issue
-        result = issue(plan=json.loads(args.plan_json), instance_uid=args.instance_uid,
-                       root=args.root, backup_evidence=json.loads(args.backup_evidence_json),
-                       key_path=args.signing_key_file, output_path=args.output_file)
-        print(json.dumps(result, ensure_ascii=True, indent=2))
-        return 0
-
-    if args.cmd == "mautic-patch-plan":
-        cfg = load_config(args.config)
-        if args.plan_file:
-            if args.plan_json:
-                raise RuntimeError("Choose exactly one patch plan transport")
-            from mcd_agent.mautic_patch_resolution import read_plan_file
-            args.plan_json = read_plan_file(args.plan_file, args.plan_sha256)
-        from mcd_agent.mautic_patch_plan import PatchPlanError, contract, execute, rollback
-        if args.op == "contract":
-            print(json.dumps(contract(), ensure_ascii=True, indent=2))
-            return 0
-        try:
-            from mcd_agent.mautic_patch_plan import parse_plan
-            from mcd_agent.mautic_patch_fact_binding import needs_facts, bound_provider
-            plan = parse_plan(args.plan_json)
-            options = {}
-            if needs_facts(plan):
-                provider = bound_provider(load_config(args.config), args.root or "")
-                options["facts_provider"] = provider
-                if args.op == "apply":
-                    admission = execute(args.root or "", json.dumps(dict(plan, operation="verify")), args.phase, args.run_id, "verify", **options)
-                    options["accepted_facts"] = admission["facts_receipt"]
-            result = rollback(args.root or "", args.plan_json, args.run_id, **options) if args.op == "rollback" else execute(args.root or "", args.plan_json, args.phase, args.run_id, args.op, **options)
-        except PatchPlanError as exc:
-            result = {"status": "error", "reason": str(exc)}
-            if exc.evidence is not None:
-                result["evidence"] = exc.evidence
-        if result.get("status") == "success" and args.op in {"apply", "rollback"}:
-            try:
-                result["patch_inventory_reconciliation"] = sync_patch_inventory_after_operation(
-                    cfg,
-                    reason=f"mautic-patch-plan-{args.op}",
-                    root=str(args.root or ""),
-                )
-            except Exception as exc:
-                result["patch_inventory_reconciliation"] = {
-                    "status": "pending",
-                    "instances": [],
-                    "reason": f"mautic-patch-plan-{args.op}",
-                    "last_error": type(exc).__name__,
-                }
+    if args.cmd == "mautic-patch":
+        from mcd_agent.mautic_patch_operation import SCHEMA, run
+        if args.op == "apply" and not args.patch_id and not args.all:
+            result = dict(schema=SCHEMA, status="error", reason="patch_selection_required",
+                operation=args.op, instance_uid=args.instance_uid, run_id=args.run_id, selected=[], records=[])
+        elif args.op == "rollback" and not args.run_id:
+            result = dict(schema=SCHEMA, status="error", reason="rollback_run_id_required",
+                operation=args.op, instance_uid=args.instance_uid, selected=[], records=[])
+        else:
+            import uuid
+            result = run(load_config(args.config, allow_recover_from_mcc=False), instance_uid=args.instance_uid,
+                run_id=args.run_id or "cli-patch-" + uuid.uuid4().hex,
+                operation=args.op, patch_ids=args.patch_id, phase=args.phase,
+                target_version=args.target_version, catalog_sha256=args.catalog_sha256)
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0 if result.get("status") == "success" else 2
 

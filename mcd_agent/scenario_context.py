@@ -39,15 +39,14 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
             expected_domain: str | None = None) -> dict[str, Any]:
     from mcd_agent.instance_uid import canonical_instance_uid
     from mcd_agent.inventory import InstanceInventory
-    from mcd_agent.install_type import detect_install_type
-    from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
+    from mcd_agent.mautic_version_cache import read_cached_mautic_version
     from mcd_agent.host_identity import resolve_agent_identity
 
     required = required_fields if required_fields is not None else {"source_version", "health_url"}
     instance_uid = canonical_instance_uid(instance_uid)
 
     from mcd_agent.instance_identity import read_instance_identity, read_instance_state
-    inventory = InstanceInventory(str(config.state_db_path))
+    inventory = InstanceInventory(str(config.state_db_path), read_only=True)
     try:
         cached = inventory.list_all_instances() if include_retired else inventory.list_instances()
         databases = {}
@@ -91,8 +90,15 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
         raise ScenarioRulesError("scenario_context_instance_not_current")
     install = matches[0]
     root = str(getattr(install, "root", "") or "")
-    evidence = read_mautic_version_evidence_read_only(root)
-    source_version = str(evidence.get("version") or "").strip()
+    from mcd_agent.mautic_local_context import cached_local_context
+    local = None
+    layout_fields = {"project_root", "mautic_application_root", "console_relative_path", "table_prefix"}
+    if required & layout_fields:
+        try:
+            local = cached_local_context(install)
+        except ValueError as exc:
+            raise ScenarioRulesError(str(exc)) from exc
+    source_version = str(read_cached_mautic_version(root) or (getattr(install, "mautic_context", None) or {}).get("source_version") or "").strip()
     if not source_version and "source_version" in required:
         raise ScenarioRulesError("scenario_context_version_unavailable")
     raw_php_bin = getattr(install, "runtime_php_bin", "") or getattr(config, "php_bin", "") or "php"
@@ -126,8 +132,12 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     return {
         "instance_uid": instance_uid,
         "application_root": root,
+        "project_root": local["layout"]["project_root"] if local else None,
+        "mautic_application_root": local["context"]["application_root"] if local else None,
+        "console_relative_path": local["layout"]["console_relative_path"] if local else None,
+        "table_prefix": local["context"]["table_prefix"] if local else None,
         "source_version": source_version,
-        "install_type": str(getattr(install, "install_type", "") or (detect_install_type(root) if "install_type" in required else "")),
+        "install_type": str(getattr(install, "install_type", "") or ""),
         "run_as_user": run_as_user,
         "php_bin": php_bin,
         "health_url": health_url,

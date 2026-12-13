@@ -872,7 +872,6 @@ def _iter_instances_with_root_dispatch_gate(
 _MCC_RUNTIME_METADATA_KEY = "mcc_runtime_metadata"
 _RUNTIME_METADATA_SCHEMA = "mcd-runtime-sync-metadata-v1"
 _PLUGIN_OPERATIONS_RUNTIME_KEY = "plugin_operations"
-_PATCH_INVENTORY_CATALOG_RUNTIME_KEY = "patch_inventory_catalog"
 
 
 def _runtime_sync_v3_state(store: object) -> dict[str, Any]:
@@ -1216,30 +1215,6 @@ def _normalize_runtime_delta_response(store: object, response: Mapping[str, Any]
     return normalized
 
 
-def _runtime_authoritative_derived_paths(
-    response: Mapping[str, Any],
-) -> set[tuple[str, str, str]]:
-    """Return explicitly delivered MCC-derived fields that own their value.
-
-    A derived catalog can change while the operator-owned host revision stays
-    unchanged.  Such a sparse delivery is selected by its independently
-    acknowledged digest, so replaying the old host LWW stamp must not keep the
-    previously persisted catalog.  Keep this authority narrow: only the
-    dedicated patch inventory lane is covered here.
-    """
-
-    runtime = response.get("runtime_overrides")
-    derived = response.get("derived_runtime_sha256")
-    if not isinstance(runtime, Mapping) or not isinstance(derived, Mapping):
-        return set()
-    digest = derived.get(_PATCH_INVENTORY_CATALOG_RUNTIME_KEY)
-    if (
-        _PATCH_INVENTORY_CATALOG_RUNTIME_KEY in runtime
-        and isinstance(digest, str)
-        and bool(digest.strip())
-    ):
-        return {("host", _PATCH_INVENTORY_CATALOG_RUNTIME_KEY, "")}
-    return set()
 
 
 def _runtime_delta_pull_context(
@@ -3191,7 +3166,7 @@ def _accept_runtime_after_state_reset(config: AgentConfig, store: object,
     recovered = _state_reset_fill_missing(valid_local, valid_remote)
     # These are MCC-derived catalogs, not operator settings. A fresh digest
     # must describe the bytes actually accepted into the runtime config.
-    derived = {_PLUGIN_OPERATIONS_RUNTIME_KEY, _PATCH_INVENTORY_CATALOG_RUNTIME_KEY}
+    derived = {_PLUGIN_OPERATIONS_RUNTIME_KEY}
     for key in derived & valid_remote.keys():
         recovered[key] = deepcopy(valid_remote[key])
     updates = {key: value for key, value in recovered.items()
@@ -3330,7 +3305,7 @@ def _bootstrap_remote_runtime_before_local_baseline(
         remote_runtime,
         local_metadata,
         remote_metadata,
-        authoritative_remote_paths=_runtime_authoritative_derived_paths(response),
+        authoritative_remote_paths=set(),
     )
     _store_runtime_fetch_snapshot(store, response, remote_runtime, remote_metadata)
     resolved_runtime = resolution["runtime"]
@@ -25190,7 +25165,7 @@ def run_loop(
                         remote_runtime,
                         local_metadata,
                         remote_metadata,
-                        authoritative_remote_paths=_runtime_authoritative_derived_paths(ro),
+                        authoritative_remote_paths=set(),
                     )
                     local_runtime_push_pending = _reconcile_pending_local_runtime_after_remote(
                         store,
