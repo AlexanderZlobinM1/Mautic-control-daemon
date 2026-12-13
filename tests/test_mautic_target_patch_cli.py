@@ -1,17 +1,20 @@
-import json
+import importlib.util
 import sys
 
+import pytest
 from mcd_agent import cli
 
 
-def test_cli_nonroot_is_single_bounded_json_error(monkeypatch, capsys):
-    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
-    argv = ["mcd-cli", "mautic-target-patch-verify", "--root", "/var/www/fixture",
-            "--prepared-target-id", "p" * 32, "--catalog-file", "/missing/catalog",
-            "--catalog-sha256", "a" * 64, "--json"]
-    for name in ("verification-plan", "authorization-context", "patch-plan"):
-        argv += ["--" + name + "-file", "/missing/" + name, "--" + name + "-sha256", "a" * 64]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert cli.main() == 2
-    assert json.loads(capsys.readouterr().out) == dict(
-        schema="mcd-mautic-target-patch-verification-error-v1", status="rejected", code="input_invalid")
+@pytest.mark.parametrize("command", ["mautic-patch-plan", "mautic-patch-backup-authorize",
+    "mautic-target-patch-verify", "mautic-target-patch-verification-capability"])
+def test_retired_builtin_plan_transports_are_rejected_before_dispatch(monkeypatch, command):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("retired command must not fetch"))
+    with pytest.raises(SystemExit) as error:
+        cli._build_parser().parse_args([command, "--plan-file", "/not-read"])
+    assert error.value.code == 2
+
+
+def test_retired_online_collector_modules_are_not_runtime_dependencies():
+    for module in ("mautic_target_patch_collector", "mautic_target_verification_authorization",
+                   "mautic_target_verification_capability"):
+        assert importlib.util.find_spec("mcd_agent." + module) is None

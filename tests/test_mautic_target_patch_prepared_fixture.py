@@ -5,9 +5,6 @@ from types import SimpleNamespace
 import time
 import zipfile
 import copy
-import os
-import sys
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -96,73 +93,7 @@ def test_real_prepared_archive_catalog_and_drift(tmp_path, monkeypatch, capsys):
     forged["records"][0]["gates"][1]["actual"] = True
     with pytest.raises(ValueError):
         validate_result(forged, snapshot=snapshot)
-    from mcd_agent.mautic_prepared_registry import PreparedRegistry
-    from mcd_agent.mautic_patch_context import load_readonly_discovery_config
-    from mcd_agent.mautic_target_patch_collector import verify_registered_target
-    from mcd_agent.mautic_target_verification_authorization import PURPOSE
-    from mcd_agent.instance_uid import build_domain_uid
-    uid = build_domain_uid(domain=None, root=str(live), name=live.name)
-    association["local_instance_uid"] = uid
-    # Receipt and snapshot share the independently established association.
-    config_file = base / "config.toml"
-    config_file.write_text("[discovery]\nroots = " + json.dumps([str(live)]) + "\n")
-    config = load_readonly_discovery_config(str(config_file))
-    config.mautic_scenario_registry_file = str(base / "registry.sqlite3")
-    config.mcc_url, config.mcc_token = "https://mcc.example", "private-fixture-token"
-    monkeypatch.setattr("mcd_agent.discovery._web_vhosts_from_server_configs", lambda: {})
-    monkeypatch.setattr("mcd_agent.discovery.discover_runtime_instances", lambda **kw: [])
-    metadata = dict(plan_sha256=original_hash, target_version="7.2.0", hashes=original_files,
-        original_hashes=original_files, original_composer_hashes={name: hashlib.sha256((live / name).read_bytes()).hexdigest()
-            for name in ("composer.json", "composer.lock")}, application_root_relative=".",
-        target_source_sha256=anchor["target_source_sha256"],
-        target_package_sha256=receipt["target_artifact"]["manifest"]["composer_lock_sha256"], facts_receipt=None)
-    registry = PreparedRegistry(config.mautic_scenario_registry_file)
-    registry.register(receipt, stage_directory=str(prepared.parent), prepared_root=str(prepared),
-        archive_paths=archives, stage_metadata=metadata)
-    from mcd_agent.mautic_prepared_restore import restore_stage
-    restore_stage(registry.load("p" * 32, expected_binding=binding, now=now),
-                  plan=original_plan, config=config, live_root=str(live))
-    claims = {key: snapshot[key] for key in BINDINGS}
-    claims.update(schema="mcc-mautic-target-patch-verification-authorization-v1", purpose=PURPOSE,
-        verification_plan_sha256=canonical_json_sha256(snapshot), issued_at=now, expires_at=now + 180,
-        nonce="a" * 32, signature="b" * 64)
-    admitted = {key: snapshot[key] for key in BINDINGS}
-    admitted.update(schema="mcc-mautic-target-patch-verification-admission-v1", status="accepted", purpose=PURPOSE,
-        verification_plan_sha256=canonical_json_sha256(snapshot), authorization_context_sha256=canonical_json_sha256(claims),
-        issued_at=now, expires_at=now + 180)
-    response = MagicMock()
-    response.__enter__.return_value = response
-    response.status, response.read.return_value = 200, json.dumps(admitted).encode()
-    opener = MagicMock()
-    opener.open.return_value = response
-    cli_arguments = None
-    if os.geteuid() == 0:
-        config_file.write_text("[discovery]\nroots = " + json.dumps([str(live)]) +
-            "\n[mcc]\nurl = 'https://mcc.example'\ntoken = 'private-fixture-token'\n[runtime]\nmautic_scenario_registry_file = " +
-            json.dumps(config.mautic_scenario_registry_file) + "\n")
-        cli_arguments = ["mcd-cli", "mautic-target-patch-verify", "--config", str(config_file),
-            "--root", str(live), "--prepared-target-id", "p" * 32, "--json"]
-        for name, value in (("verification-plan", snapshot), ("authorization-context", claims), ("patch-plan", original_plan)):
-            path = base / (name + ".json")
-            path.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() + b"\n")
-            path.chmod(0o600)
-            cli_arguments += ["--" + name + "-file", str(path), "--" + name + "-sha256", canonical_json_sha256(value)]
-        catalog_path = base / "effective-records.json"
-        catalog_path.write_bytes(catalog)
-        catalog_path.chmod(0o600)
-        cli_arguments += ["--catalog-file", str(catalog_path), "--catalog-sha256", hashlib.sha256(catalog).hexdigest()]
-    before_registered = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in base.rglob("*") if p.is_file()}
-    with patch("urllib.request.build_opener", return_value=opener):
-        collected = verify_registered_target(config, root=str(live), prepared_target_id="p" * 32,
-            snapshot=snapshot, catalog_bytes=catalog, original_plan=original_plan, authorization_context=claims)
-    assert collected["status"] == "verified", collected
-    if cli_arguments is not None:
-        from mcd_agent import cli
-        monkeypatch.setattr(sys, "argv", cli_arguments)
-        with patch("urllib.request.build_opener", return_value=opener):
-            assert cli.main() == 0
-        assert json.loads(capsys.readouterr().out)["status"] == "verified"
-    assert before_registered == {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in base.rglob("*") if p.is_file()}
+    assert before == {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in base.rglob("*") if p.is_file()}
     archive.write_bytes(b"replaced")
     with pytest.raises(ValueError):
         collect_snapshot(stage, snapshot, expected_binding=expected, catalog_bytes=catalog, original_patch_ids=set())
