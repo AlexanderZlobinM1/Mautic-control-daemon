@@ -101,9 +101,14 @@ def render_mautic_command(
     template: str,
     run_as_user: str | None = None,
     command_env: dict[str, str] | None = None,
+    console_path: str | None = None,
     **params: object,
 ) -> list[str]:
-    console = _resolve_console_path(root)
+    console = console_path if console_path is not None else _resolve_console_path(root)
+    if console_path is not None:
+        path = Path(console_path)
+        if not path.is_absolute() or str(path.resolve()) != console_path or not path.is_file() or not path.is_relative_to(Path(root)):
+            raise ValueError("cached_console_path_invalid")
     if not console:
         raise FileNotFoundError(f"Console not found in root: {root}")
     render_params = dict(params)
@@ -125,7 +130,7 @@ def render_mautic_command(
     parts = shlex.split(rendered)
     if has_campaign_limit_param and _is_disabled_limit(campaign_limit):
         parts = _strip_option(parts, "--campaign-limit")
-    runtime = descriptor_for_root(root)
+    runtime = descriptor_for_root(root) if console_path is None else None
     env_args = [f"{key}={value}" for key, value in sorted((command_env or {}).items())]
     if runtime is not None:
         if not runtime.has_capability("console"):
@@ -159,6 +164,7 @@ def build_mautic_exec_args(
     instance_id: int | None,
     run_as_user: str | None = None,
     console_args: list[str] | None = None,
+    console_path: str | None = None,
 ) -> list[str]:
     if command not in SUPPORTED_COMMANDS:
         raise ValueError(f"Unsupported command: {command}")
@@ -171,6 +177,7 @@ def build_mautic_exec_args(
         root=root,
         template=template,
         run_as_user=run_as_user,
+        **({"console_path": console_path} if console_path is not None else {}),
     )
     for arg in console_args or []:
         if not isinstance(arg, str) or "\x00" in arg:
@@ -187,6 +194,7 @@ def execute_mautic_command(
     timeout_sec: int,
     run_as_user: str | None = None,
     console_args: list[str] | None = None,
+    console_path: str | None = None,
 ) -> tuple[int, str]:
     try:
         cmd = build_mautic_exec_args(
@@ -196,6 +204,7 @@ def execute_mautic_command(
             instance_id=instance_id,
             run_as_user=run_as_user,
             **({"console_args": console_args} if console_args else {}),
+            **({"console_path": console_path} if console_path is not None else {}),
         )
     except ValueError as e:
         return 2, str(e)
@@ -238,6 +247,7 @@ def execute_mautic_command_template(
     timeout_sec: int,
     run_as_user: str | None = None,
     command_env: dict[str, str] | None = None,
+    console_path: str | None = None,
     **params: object,
 ) -> tuple[int, str]:
     rendered = str(template).format(**{key: shlex.quote(str(value)) for key, value in params.items()})
@@ -249,8 +259,11 @@ def execute_mautic_command_template(
             template=template,
             run_as_user=run_as_user,
             command_env=command_env,
+            **({"console_path": console_path} if console_path is not None else {}),
             **params,
         )
+    except ValueError as e:
+        return 2, str(e)
     except FileNotFoundError as e:
         return 3, str(e)
 

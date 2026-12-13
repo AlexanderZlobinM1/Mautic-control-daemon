@@ -75,7 +75,7 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
     if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
         raise ValueError("operation_support_instance_invalid")
     return {**layout, "instance_uid": requested, "application_root": root, "primary_domain": domain,
-            "health_url": "https://" + domain + "/s/login" if domain else "",
+            "health_url": str((local or {}).get("health_url") or ""),
             "php_bin": row.get("runtime_php_bin") or getattr(config,"php_bin","/usr/bin/php"),
             "run_as_user": row.get("runtime_user") or getattr(config,"mautic_run_as_user","www-data"),
             "source_version": str(version), "install_type": str(row["install_type"] or ""),

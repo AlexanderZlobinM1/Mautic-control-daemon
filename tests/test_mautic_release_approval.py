@@ -9,12 +9,24 @@ from urllib.error import HTTPError, URLError
 from mcd_agent import mautic_upgrade as upgrade
 
 
+def cached_install(version, install_type):
+    root = str(Path("/var/www/test").resolve())
+    return SimpleNamespace(root=root, console_path=root + "/bin/console", runtime="host",
+        instance_uid="fixture", db=None, install_type=install_type, mautic_context={
+            "schema": "mcd-mautic-local-context-v2", "source_version": version,
+            "context": {"local_instance_uid": "fixture", "application_root": root, "table_prefix": ""},
+            "layout": {"project_root": root, "application_root_relative": ".", "console_relative_path": "bin/console"}})
+
+
 class ReleaseApprovalTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.config = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="test", php_bin="php", mautic_run_as_user="www-data",
                                       state_db_path=str(Path(directory.name) / "state.db"))
+        catalog = patch("mcd_agent.mautic_patch_public_catalog.resolve_catalog", return_value={"status": "noop"})
+        catalog.start()
+        self.addCleanup(catalog.stop)
 
     def test_exact_live_approval(self):
         response = MagicMock()
@@ -41,7 +53,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             self.assertEqual(upgrade._release_targets(self.config), {})
 
     def test_denial_precedes_maintenance_and_package_changes(self):
-        install = SimpleNamespace(root="/var/www/test", console_path="/var/www/test/bin/console", runtime="host")
+        install = cached_install("7.1.3", "zip")
         with (
             patch.object(upgrade, "_pick_install_record", return_value=install),
             patch.object(upgrade, "_read_current_version", return_value="7.1.3"),
@@ -55,7 +67,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             apply_zip.assert_not_called()
 
     def test_major_flag_does_not_automatically_choose_another_release_line(self):
-        install = SimpleNamespace(root="/var/www/test", console_path="/var/www/test/bin/console", runtime="host")
+        install = cached_install("6.0.9", "composer")
         with (
             patch.object(upgrade, "_pick_install_record", return_value=install),
             patch.object(upgrade, "_read_current_version", return_value="6.0.9"),

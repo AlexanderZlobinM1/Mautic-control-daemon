@@ -354,7 +354,7 @@ def test_unused_host_provider_is_not_resolved_for_existing_context(tmp_path,monk
     monkeypatch.setattr(mautic_version_cache,'read_cached_mautic_version',lambda _: '6.0.10')
     monkeypatch.setattr(mautic_version_cache,'read_mautic_version_evidence_read_only',lambda _: pytest.fail('must use cached version'))
     monkeypatch.setattr(host_identity,'resolve_agent_identity',lambda _:pytest.fail('unselected provider must not create a template marker'))
-    assert provide(SimpleNamespace(state_db_path=str(tmp_path/'state.db')),'fixture-1')['source_version']=='6.0.10'
+    assert provide(SimpleNamespace(state_db_path=str(tmp_path/'state.db')),'fixture-1', required_fields={'source_version'})['source_version']=='6.0.10'
 
 
 def test_new_active_revision_supersedes_cached_history_without_duplicate_cli_tokens(tmp_path,monkeypatch):

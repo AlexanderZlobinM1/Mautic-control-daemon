@@ -59,8 +59,14 @@ class PluginConflictPathTests(unittest.TestCase):
             return {"status": "error", "reason": "unsupported_test_operation"}
         self._external_patch = patch("mcd_agent.plugins._configured_plugin_filesystem_operation", side_effect=external)
         self._external_patch.start()
+        # These fixtures isolate plugin reload behavior. The catalog integration
+        # tests below override this with their explicit success/error outcomes;
+        # the real cached catalog executor is tested in test_unified_patch_catalog.
+        self._catalog_patch = patch("mcd_agent.mautic_patch_runtime.run", return_value={"status": "success", "selected": []})
+        self._catalog_patch.start()
 
     def tearDown(self) -> None:
+        self._catalog_patch.stop()
         self._external_patch.stop()
 
     def test_plugin_reload_passes_discovered_table_prefix_to_mautic(self) -> None:

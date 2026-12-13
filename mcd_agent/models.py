@@ -37,6 +37,7 @@ class MauticInstall:
 
     instance_code: str | None = None
     mautic_context: dict[str, object] | None = None
+    site_url: str | None = None
 
     def safe_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {

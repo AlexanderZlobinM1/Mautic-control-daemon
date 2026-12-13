@@ -252,7 +252,8 @@ def _bind_upgrade_context(config, record, value, providers, target):
                     or saved.get("operation_id") != operation_id):
                 raise ScenarioRulesError("scenario_upgrade_execution_intent_mismatch")
             saved["upgrade_context"] = {"source_version": providers["source_version"],
-                "target_version": target, "root": providers["application_root"]}
+                "target_version": target, "root": providers["application_root"],
+                **{name: providers[name] for name in ("project_root", "console_relative_path", "php_bin", "run_as_user") if name in providers}}
             conn.execute("UPDATE runtime_sync SET payload_json=?,updated_at=? WHERE key=?",
                 (json.dumps(saved), time.time(), key))
     finally:

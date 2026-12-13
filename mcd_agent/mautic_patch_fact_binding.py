@@ -138,7 +138,10 @@ def bound_provider(config: Any, selected_root: str):
         from mcd_agent.instance_uid import instance_uid_matches
         validate_context(plan)
         install = load_cached_install(config, root=selected_root)
-        cached = cached_local_context(install)
+        try:
+            cached = cached_local_context(install)
+        except ValueError as exc:
+            raise PatchFactsError("fact_cached_context_invalid") from exc
         requested = cached["context"]["application_root"]
         context = plan["execution_context"]
         db = install.db
@@ -231,6 +234,7 @@ def bound_provider(config: Any, selected_root: str):
         rc, _output = execute_mautic_command_template(
             php_bin=str(install.runtime_php_bin or getattr(config, "php_bin", "php") or "php"),
             root=project_root,
+            console_path=install.console_path,
             template="doctrine:migrations:execute {fqcn} --up",
             timeout_sec=int(getattr(config, "command_timeout_sec", 0) or 0),
             run_as_user=str(install.runtime_user or getattr(config, "mautic_run_as_user", "www-data") or "www-data"),

@@ -34,7 +34,9 @@ def owned_fixture(tmp_path, monkeypatch):
     def job(operation):
         def execute():
             _bind_upgrade_context(config, record, value,
-                {"source_version": "7.2.3", "application_root": installs[0].root}, "7.2.4")
+                {"source_version": "7.2.3", "application_root": installs[0].root,
+                 "project_root": installs[0].root, "console_relative_path": "bin/console",
+                 "php_bin": config.php_bin, "run_as_user": config.mautic_run_as_user}, "7.2.4")
             return operation()
         return _run_once(config, record, value, execute)
     return config, installs, value["run_id"], job
@@ -186,3 +188,22 @@ def test_generic_runner_restores_owned_admission_on_execution_error(tmp_path, mo
     assert result["terminal_receipt"]["error_code"] == "fixture_failed"
     assert result["maintenance"]["admission_restored"] is True
     assert not instance_maintenance(config, selected)["active"]
+
+
+def test_owned_lifecycle_reuses_its_runtime_snapshot_without_cluster_dispatch(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    original_php = config.php_bin
+    calls = []
+    monkeypatch.setattr(cli, "cluster_route_for_command", lambda *a: pytest.fail("local lifecycle must not dispatch neighbors"))
+    monkeypatch.setattr(cli, "execute_mautic_command", lambda **kwargs: calls.append(kwargs) or (0, "7.2.4"))
+    def operation():
+        config.php_bin = "/changed-after-operation-admission"
+        with admission(config, installs[0].instance_uid, run_id):
+            assert cli._run_manual_command_with_scheduler(cfg=config, root=installs[0].root,
+                php_bin=config.php_bin, run_as_user="changed-user", command="version", instance_id=None,
+                timeout_sec=10, operation_id=run_id) == (0, "7.2.4")
+        return {"status": "succeeded"}
+    job(operation)
+    assert calls[0]["php_bin"] == original_php
+    assert calls[0]["run_as_user"] == "www-data"
+    assert calls[0]["console_path"] == str(Path(installs[0].root) / "bin/console")

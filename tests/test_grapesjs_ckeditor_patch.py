@@ -7,7 +7,7 @@ def test_missing_catalog_does_not_change_source(tmp_path):
     source = tmp_path / 'builder.js'
     source.write_bytes(b'operator source')
     result = ensure_grapesjs_ckeditor_gpl_patch(SimpleNamespace(root=str(tmp_path)))
-    assert result['reason'] == 'catalog_resolution_required'
+    assert result['reason'] == 'catalog_configuration_required'
     assert source.read_bytes() == b'operator source'
 
 

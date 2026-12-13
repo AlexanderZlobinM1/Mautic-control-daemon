@@ -107,7 +107,7 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     php_bin = _normalize_runtime_executable(raw_php_bin) if "php_bin" in required else str(raw_php_bin)
     run_as_user = str(getattr(install, "runtime_user", "") or getattr(config, "mautic_run_as_user", "") or "www-data")
     domain = str(getattr(install, "primary_domain", "") or "").strip()
-    health_url = str(getattr(install, "health_url", "") or "").strip() or ("https://" + domain.rstrip("/") + "/s/login" if domain else "")
+    health_url = str((getattr(install, "mautic_context", None) or {}).get("health_url") or "").strip()
     if not health_url and "health_url" in required:
         raise ScenarioRulesError("scenario_context_health_url_unavailable")
     identity = resolve_agent_identity(config) if required & {"host_name", "local_hostname"} else {}

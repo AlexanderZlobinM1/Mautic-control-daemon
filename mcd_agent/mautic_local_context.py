@@ -1,5 +1,6 @@
 """Read-only local identity and independently resolved Composer layout."""
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 import copy
 import re
 
@@ -7,6 +8,25 @@ from mcd_agent.discovery import discover_mautic
 from mcd_agent.mautic_patch_fact_binding import _select_instance, discover_execution_context
 from mcd_agent.mautic_root_mapping import discover_root_mapping
 from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
+
+
+def observed_health_url(install):
+    """Keep the observed app scheme, port and base path in its normal cache."""
+    site_url = getattr(install, "site_url", None)
+    if site_url is None:
+        return (getattr(install, "mautic_context", None) or {}).get("health_url")
+    try:
+        parsed = urlsplit(site_url)
+        domain = str(install.primary_domain or "").lower().rstrip(".")
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment
+                or domain and parsed.hostname.lower().rstrip(".") != domain
+                or ".." in parsed.path.split("/")):
+            return None
+        parsed.port  # Reject a malformed observed port.
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/s/login", "", ""))
+    except (ValueError, TypeError):
+        return None
 
 
 def observe_inventory_context(install):
@@ -25,12 +45,16 @@ def observe_inventory_context(install):
         if (evidence.get("source") != "static_metadata" or not evidence.get("version")
                 or not isinstance(prefix, str) or prefix and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", prefix)):
             return None
-        return dict(schema="mcd-mautic-local-context-v2",
+        value = dict(schema="mcd-mautic-local-context-v2",
             context=dict(local_instance_uid=install.instance_uid,
                 application_root=str(Path(mapping["project_root"]) / mapping["application_root_relative"]),
                 table_prefix=prefix),
             layout={key: mapping[key] for key in ("project_root", "application_root_relative", "console_relative_path")},
             source_version=evidence["version"], version_evidence_source="static_metadata")
+        health_url = observed_health_url(install)
+        if health_url:
+            value["health_url"] = health_url
+        return value
     except (OSError, ValueError, RuntimeError):
         return None
 

@@ -152,6 +152,9 @@ class Install:
     mautic_major: int = 7
     runtime_php_bin: str | None = None
     runtime_user: str | None = None
+    install_type: str = "composer"
+    mautic_context: dict | None = None
+    db: object = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +188,13 @@ def wire_upgrade(
     monkeypatch.setattr("mcd_agent.mautic_patch_plan_v3.verify_applied", lambda *a, **kw: {"status": "success"})
     monkeypatch.setattr(upgrade, "_prepare_patch_target_stage", lambda *a, **kw: events.append("stage") or SimpleNamespace(close=lambda: None, verify_original=lambda *a: None))
     installed = [False]
+    def resolve_catalog(*a, **kwargs):
+        if not invocation["raw_plan"]:
+            return {"status": "noop", "reason": "no_applicable_published_patch"}
+        plan = json.loads(invocation["raw_plan"])
+        plan["run_id"] = kwargs["run_id"]
+        return {"status": "selected", "plan": plan}
+    monkeypatch.setattr("mcd_agent.mautic_patch_public_catalog.resolve_catalog", resolve_catalog)
     cfg = UpgradeConfig(
         php_bin="/usr/bin/php",
         mautic_run_as_user="www-data",
@@ -199,6 +209,11 @@ def wire_upgrade(
             str(root),
             runtime_php_bin=runtime_php_bin,
             runtime_user=runtime_user,
+            install_type=kind,
+            console_path=str(root / "bin/console"),
+            mautic_context={"schema": "mcd-mautic-local-context-v2", "source_version": "7.1.3",
+                "context": {"local_instance_uid": "fixture-instance", "application_root": str(root), "table_prefix": ""},
+                "layout": {"project_root": str(root), "application_root_relative": ".", "console_relative_path": "bin/console"}},
         ),
     )
 
@@ -243,7 +258,7 @@ def wire_upgrade(
     monkeypatch.setattr(upgrade, "_write_upgrade_version_cache", lambda *a: 0)
     args = dict(config=cfg, root=str(root), mode=kind, yes=True, do_backup=False,
                 with_system_upgrade=False, target_override=invocation["target"], allow_minor=True,
-                patch_plan_json=invocation["raw_plan"], patch_run_id=invocation["run_id"])
+                operation_id=invocation["run_id"])
     return args, events
 
 
@@ -343,45 +358,23 @@ def test_invalid_manual_plan_rejected_before_maintenance(invocation, monkeypatch
     with pytest.raises(RuntimeError):
         upgrade.run_upgrade_apply(**args, mcc_preflighted_single_instance=True)
     assert events == []
-    evidence = [
-        json.loads(line.split("=", 1)[1])
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("MCD_PATCH_PLAN_EVIDENCE=")
-    ]
-    assert len(evidence) == 1
-    assert evidence[0]["schema"] == "mcd-mautic-patch-preflight-v1"
-    assert evidence[0]["operation"] == "patch_preflight"
-    assert evidence[0]["run_id"] == invocation["run_id"]
-    assert evidence[0]["status"] == "error"
-    assert evidence[0]["reason"] == "invalid_manual_preflight"
-    assert evidence[0]["upgrade_started"] is False
-    assert evidence[0]["selected"] == evidence[0]["applied"] == evidence[0]["phases"] == []
-    assert evidence[0]["rollback_attempted"] is False
+    assert "MCD_PATCH_PLAN_EVIDENCE=" not in capsys.readouterr().out
 
 
 def test_same_version_manual_job_emits_terminal_rejection_before_maintenance(
     invocation, monkeypatch, capsys
 ):
     args, events = wire_upgrade(invocation, monkeypatch)
-    monkeypatch.setattr(upgrade, "_read_current_version", lambda *a: "7.1.4")
+    pick = upgrade._pick_install_record
+    def cached_target(*a):
+        install = pick(*a)
+        install.mautic_context["source_version"] = "7.1.4"
+        return install
+    monkeypatch.setattr(upgrade, "_pick_install_record", cached_target)
 
-    with pytest.raises(manual.ManualUpgradePreflightError) as caught:
-        upgrade.run_upgrade_apply(**args, mcc_preflighted_single_instance=True)
-
-    assert caught.value.reason == "target_already_installed"
+    assert upgrade.run_upgrade_apply(**args, mcc_preflighted_single_instance=True) == 0
     assert events == []
-    evidence = [
-        json.loads(line.split("=", 1)[1])
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("MCD_PATCH_PLAN_EVIDENCE=")
-    ]
-    assert len(evidence) == 1
-    assert evidence[0]["reason"] == "target_already_installed"
-    assert evidence[0]["status"] == "error"
-    assert evidence[0]["upgrade_started"] is False
-    assert evidence[0]["rollback_attempted"] is False
-    assert evidence[0]["rollback_succeeded"] is False
-    assert evidence[0]["hard_incident"] is False
+    assert "No upgrade target" in capsys.readouterr().out
 
 
 def test_source_change_during_maintenance_aborts_before_first_mutation(invocation, monkeypatch):
@@ -487,9 +480,10 @@ def test_cross_line_never_uses_minor_flag_or_preflight_as_authorization(invocati
 def test_cross_line_live_authorization_repeated_before_mutation(invocation, monkeypatch):
     from mcd_agent import mautic_release_authorization as auth
     args, events = wire_upgrade(invocation, monkeypatch)
-    plan = json.loads(args["patch_plan_json"])
+    plan = json.loads(invocation["raw_plan"])
     plan["target_version"] = "7.2.0"
-    args.update(target_override="7.2.0", patch_plan_json=json.dumps(plan),
+    invocation["raw_plan"] = json.dumps(plan)
+    args.update(target_override="7.2.0",
                 allow_release_transition=True, mcc_release_authorization_context_file="private-file",
                 mcc_release_authorization_context_sha256="a" * 64)
     invocation["target"] = "7.2.0"
@@ -507,5 +501,5 @@ def test_cross_line_live_authorization_repeated_before_mutation(invocation, monk
     assert events.index("transition_authorization") < events.index("maintenance")
     assert events[events.index("permissions") - 1] == "transition_authorization"
     assert events[events.index("install") - 1] == "transition_authorization"
-    assert all(row["phase"] == "upgrade" and row["patch_run_id"] == args["patch_run_id"] for row in expected)
+    assert all(row["phase"] == "upgrade" and row["patch_run_id"] == args["operation_id"] for row in expected)
     assert "global_authorization" not in events

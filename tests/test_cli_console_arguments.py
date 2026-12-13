@@ -53,13 +53,13 @@ def test_scheduler_adapter_forwards_console_flags_without_new_workflow(monkeypat
 @pytest.mark.parametrize('uid,root,php,user', [('one', '/srv/one', '/usr/bin/php8.3', 'one-user'), ('two', '/srv/two', '/usr/bin/php8.4', 'two-user')])
 def test_exact_identity_resolves_its_own_runtime(monkeypatch, uid, root, php, user):
     rows = [SimpleNamespace(instance_uid='one', root='/srv/one', runtime_php_bin='/usr/bin/php8.3', runtime_user='one-user'), SimpleNamespace(instance_uid='two', root='/srv/two', runtime_php_bin='/usr/bin/php8.4', runtime_user='two-user')]
-    monkeypatch.setattr(cli, 'InstanceInventory', lambda path: SimpleNamespace(list_instances=lambda: rows, conn=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(cli, 'InstanceInventory', lambda path, **kwargs: SimpleNamespace(list_instances=lambda: rows, conn=SimpleNamespace(close=lambda: None)))
     assert cli._resolve_registered_command_runtime(SimpleNamespace(state_db_path='fixture'), uid) == (root, php, user)
 
 
 @pytest.mark.parametrize('rows', [[], [SimpleNamespace(instance_uid='one'), SimpleNamespace(instance_uid='one')], [SimpleNamespace(instance_uid='one', root='/srv/one', runtime_php_bin=None, runtime_user='user')]])
 def test_unknown_ambiguous_or_missing_runtime_fails_without_guess(monkeypatch, rows):
-    monkeypatch.setattr(cli, 'InstanceInventory', lambda path: SimpleNamespace(list_instances=lambda: rows, conn=SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(cli, 'InstanceInventory', lambda path, **kwargs: SimpleNamespace(list_instances=lambda: rows, conn=SimpleNamespace(close=lambda: None)))
     with pytest.raises(ValueError):
         cli._resolve_registered_command_runtime(SimpleNamespace(state_db_path='fixture'), 'one')
 
@@ -67,3 +67,27 @@ def test_unknown_ambiguous_or_missing_runtime_fails_without_guess(monkeypatch, r
 def test_exec_identity_selector_does_not_require_paths():
     args = cli._build_parser().parse_args(['exec', '--instance-uid', 'one', '--command', 'cache:warmup', '--console-arg=--env=prod'])
     assert args.root is None and args.instance_uid == 'one'
+
+
+def test_registered_cache_uses_configured_runtime_defaults_without_discovery(tmp_path, monkeypatch):
+    from test_cached_mautic_context import populated
+    config, installs = populated(tmp_path, monkeypatch)
+    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *a, **k: pytest.fail("must read cache"))
+    assert cli._resolve_registered_command_runtime(config, installs[0].instance_uid) == (
+        installs[0].root, config.php_bin, config.mautic_run_as_user)
+
+
+def test_executor_uses_bound_cached_console_without_layout_discovery(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    console = root / "public/bin/console"
+    console.parent.mkdir(parents=True)
+    console.write_text("import sys\nprint('bound-console')\nsys.exit(0)\n")
+    monkeypatch.setattr(executor, "_resolve_console_path", lambda *a: pytest.fail("cached console already supplied"))
+    monkeypatch.setattr(executor, "descriptor_for_root", lambda *a: pytest.fail("host runtime already bound"))
+    assert executor.execute_mautic_command(php_bin=sys.executable, root=str(root), command="version",
+        instance_id=None, timeout_sec=5, console_path=str(console)) == (0, "bound-console")
+    foreign = root.parent / "foreign-console"
+    foreign.write_text("must not execute")
+    rc, reason = executor.execute_mautic_command(php_bin=sys.executable, root=str(root), command="version",
+        instance_id=None, timeout_sec=5, console_path=str(foreign))
+    assert rc == 2 and reason == "cached_console_path_invalid"

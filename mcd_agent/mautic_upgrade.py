@@ -156,7 +156,7 @@ def _emit_maintenance_guard_failure(
 
 def _pick_install_record(config: AgentConfig, root: str | None) -> MauticInstall:
     from mcd_agent.instance_uid import canonical_instance_uid
-    with InstanceInventory(config.state_db_path) as inventory:
+    with InstanceInventory(config.state_db_path, read_only=True) as inventory:
         installs = inventory.list_instances()
     if root:
         installs = [item for item in installs if item.root == root
@@ -2404,12 +2404,38 @@ def run_upgrade_apply(
                 )
                 raise
 
-        validate_manual_invocation(current)
     if not target:
         target = _latest_same_branch(config, current)
     if not target:
         print(f"No upgrade target for current version {current}")
         return 0
+    chosen_mode = str(inst.install_type or "") if mode == "auto" else mode
+    if chosen_mode not in {"composer", "zip"} or inst.install_type and chosen_mode != inst.install_type:
+        raise RuntimeError("cached_instance_install_type_mismatch")
+    if not patch_plan_json and not patch_run_id and getattr(config, "mcc_url", ""):
+        from mcd_agent.mautic_patch_public_catalog import resolve_catalog
+        selected = resolve_catalog(config, inst, trigger="upgrade_lifecycle", phase="dependency_update_preflight",
+                                operation="apply", observed_version=current, observed_major=_parse_semver(current)[0],
+                                target_version=target, install_type=chosen_mode, run_id=upgrade_operation_id)
+        if selected["status"] == "blocked":
+            raise RuntimeError("Mautic catalog upgrade resolution blocked: " + str(selected.get("reason")))
+        if selected["status"] == "selected":
+            if claimed_upgrade_plan:
+                plan = selected.get("plan")
+                _verify_upgrade_plan_claim(
+                    plan,
+                    target_version=target,
+                    mode=chosen_mode,
+                    expected_sha256=upgrade_plan_sha256,
+                )
+                claimed_upgrade_plan_verified = True
+            patch_resolution = selected
+            patch_plan_json = json.dumps(selected["plan"], ensure_ascii=True, separators=(",", ":"))
+            patch_run_id = selected["plan"]["run_id"]
+        elif claimed_upgrade_plan:
+            raise RuntimeError("upgrade_plan_claim_not_selected")
+    if claimed_upgrade_plan and not claimed_upgrade_plan_verified:
+        raise RuntimeError("upgrade_plan_claim_not_resolved")
     cross_line = _branch_key(current) != _branch_key(target)
     manual_system_upgrade = bool(mcc_preflighted_single_instance and not cross_line and with_system_upgrade)
     release_context = None
@@ -2471,9 +2497,6 @@ def run_upgrade_apply(
 
     if not cross_line and not mcc_preflighted_single_instance:
         _require_release_approval(config, target, current)
-    chosen_mode = mode
-    if chosen_mode == "auto":
-        chosen_mode = detect_install_type(install_root)
     prepared_target = _load_prepared_target_input(
         config=config,
         raw_json=prepared_target_json,
@@ -2520,30 +2543,10 @@ def run_upgrade_apply(
             raise RuntimeError("Mautic upgrade preflight rejected")
 
     print(f"Upgrade plan: {current} -> {target} (mode={chosen_mode})")
-    if not mcc_preflighted_single_instance and not patch_plan_json and not patch_run_id and getattr(config, "mcc_url", ""):
-        from mcd_agent.mautic_patch_public_catalog import resolve_catalog
-        selected = resolve_catalog(config, inst, trigger="upgrade_lifecycle", phase="dependency_update_preflight",
-                                operation="apply", observed_version=current, observed_major=_parse_semver(current)[0],
-                                target_version=target, install_type=chosen_mode, run_id=upgrade_operation_id)
-        if selected["status"] == "blocked":
-            raise RuntimeError("Mautic catalog upgrade resolution blocked: " + str(selected.get("reason")))
-        if selected["status"] == "selected":
-            if claimed_upgrade_plan:
-                plan = selected.get("plan")
-                _verify_upgrade_plan_claim(
-                    plan,
-                    target_version=target,
-                    mode=chosen_mode,
-                    expected_sha256=upgrade_plan_sha256,
-                )
-                claimed_upgrade_plan_verified = True
-            patch_resolution = selected
-            patch_plan_json = json.dumps(selected["plan"], ensure_ascii=True, separators=(",", ":"))
-            patch_run_id = selected["plan"]["run_id"]
-        elif claimed_upgrade_plan:
-            raise RuntimeError("upgrade_plan_claim_not_selected")
-    if claimed_upgrade_plan and not claimed_upgrade_plan_verified:
-        raise RuntimeError("upgrade_plan_claim_not_resolved")
+    if mcc_preflighted_single_instance and not cross_line:
+        # A manual invocation uses the same locally selected published catalog;
+        # no caller-issued patch plan is admitted by this entry point.
+        validate_manual_invocation(current)
     patch_hook = None
     target_stage = None
     patch_facts_provider = None

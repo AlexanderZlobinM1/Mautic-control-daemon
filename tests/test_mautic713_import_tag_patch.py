@@ -8,8 +8,8 @@ def test_missing_catalog_has_no_legacy_payload_fallback(tmp_path):
     source = tmp_path / 'Import.php'
     source.write_bytes(b'operator source')
     install = SimpleNamespace(root=str(tmp_path))
-    assert ensure_patch(install)['reason'] == 'catalog_resolution_required'
-    assert patch_status(install)['reason'] == 'catalog_resolution_required'
+    assert ensure_patch(install)['reason'] == 'catalog_configuration_required'
+    assert patch_status(install)['reason'] == 'catalog_configuration_required'
     assert source.read_bytes() == b'operator source'
 
 

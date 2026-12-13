@@ -14,7 +14,7 @@ A runtime fix is complete only after all applicable gates below have evidence:
    continuing; a single host or happy-path unit test is not global acceptance.
 2. Commit and push the owner changes, merge them into canonical release source,
    and verify the remote merge commit. A worktree, feature branch or live-only
-   patch is not delivery. Apply the two-line hotfix policy below.
+   patch is not delivery. Apply the active maintenance scope below.
 3. Publish through Publish MCD from the verified canonical commit. Record the
    immutable package and QA SHA-256, manifest and channel readback. Never
    overwrite or republish different bytes under an existing version.
@@ -99,24 +99,17 @@ original MCD path be tested. Change MCD only when evidence proves that the
 remaining defect is in MCD itself; operational symptoms never justify changing
 the scheduler model.
 
-## Temporary two-line HOTFIX policy
+## Active maintenance scope (2026-12-13)
 
-For every defect, first record applicability to both maintained 1.6 and developing
-1.7. Backport or forward-port the minimal relevant fix only when applicable; an
-unaffected line gets an explicit rationale. Do not copy all commits, recipes,
-profiles or 1.7 architecture into 1.6 as a hotfix.
+The operator has designated MCD 1.6 as legacy without further support. Preserve
+its published artifacts, installed runtimes and history. Do not start new 1.6
+fixes, backports, native upgrade work or a 1.6.206 release. Unpublished owned
+work is parked recoverably; it is not a gate for 1.7 delivery.
 
-Shared-logic fixes are one synchronous hotfix cycle, not a deferred backport.
-Rings, queues, scheduler and shared core Mautic logic require paired source fixes,
-tests and commit/evidence links in stable 1.6 and developing 1.7. Do not close the
-hotfix or publish the stable fix while its Dev source/test counterpart is pending.
-If whole 1.7 is still on HOLD, record its fix and tests in the development branch;
-this does not authorize Approved promotion, production or host assignment. A truly
-branch-specific fix requires concrete not-applicable evidence for the other line,
-not mechanically copying incompatible implementation. Audit existing migration
-hotfixes for paired coverage without interrupting the native QA actor.
-
-Each affected line needs its own exact source commit, tests, artifact hashes,
-channel decision and receipt. A PASS on one line is not acceptance of the other.
+New implementation, regression and publication work applies to MCD 1.7. The
+upgrade composition is an external scenario; MCD owns the internal Mautic and
+patch operations it invokes. The existing channel and rollout gates above still
+apply. This scope does not authorize an Approved promotion, new host assignment,
+forced migration or modification of legacy published bytes.
 Whole-1.7 acceptance remains on HOLD independently of Dev availability and ongoing
 unlisted/native QA. Channel administration must not interrupt those QA actors.

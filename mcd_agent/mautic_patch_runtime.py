@@ -14,6 +14,10 @@ def run(config: Any, install: Any, *, phase: str, operation: str = "apply",
     from mcd_agent.mautic_patch_operation import run as operation_run
     if operation == "rollback" and not run_id:
         return {"status": "error", "reason": "rollback_run_id_required", "root": install.root}
+    if config is None:
+        return {"status": "error", "reason": "catalog_configuration_required", "root": install.root}
+    if not getattr(install, "instance_uid", None):
+        return {"status": "error", "reason": "cached_instance_uid_required", "root": install.root}
     result = operation_run(config, instance_uid=install.instance_uid,
         run_id=run_id or uuid.uuid4().hex, phase=phase, operation=operation, trigger=trigger)
     return dict(result, root=install.root, patches=result.get("records", []))

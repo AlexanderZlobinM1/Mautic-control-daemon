@@ -373,27 +373,27 @@ def test_health_distinguishes_runtime_recovery_pending_from_ready(recovery_confi
         assert json.loads(capsys.readouterr().out)['status'] == 'ok'
 
 
-def test_reset_sync_refreshes_mcc_derived_catalog_before_accepting_digest(recovery_config_path, tmp_path):
+def test_reset_sync_refreshes_supported_plugin_metadata_before_accepting_digest(recovery_config_path, tmp_path):
     path = tmp_path / 'state.db'
-    old = {'schema': 'mcd-patch-inventory-catalog-v1', 'revision': 1, 'sha256': '1'*64, 'patches': []}
+    old = {'schema': 'mcd-plugin-operations-v1', 'revision': 1, 'sha256': '1'*64, 'patches': []}
     new = {**old, 'revision': 2, 'sha256': '2'*64}
     from mcd_agent.config import _toml_literal
     recovery_config_path.write_text(recovery_config_path.read_text() +
-        f'\n[runtime]\nstate_db_path="{path}"\npatch_inventory_catalog={_toml_literal(old)}\nscheduler_host_max_parallel=0\n')
+        f'\n[runtime]\nstate_db_path="{path}"\nplugin_operations={_toml_literal(old)}\nscheduler_host_max_parallel=0\n')
     cfg = replace(load_config(str(recovery_config_path), allow_recover_from_mcc=False),
                   mcc_url='https://mcc.fixture', mcc_token='fixture', mcc_host_name='fixture-host')
     corrupt(path)
     recovery.prepare_state_database(path, daemon._initialize_recovery_state_schema, sleep=lambda _:None)
     store = daemon.TaskStore(str(path))
     response = {'status':'ok','desired_state':{'revision':1,'updated_at':10.0},
-                'runtime_overrides':{'patch_inventory_catalog':new,'scheduler_host_max_parallel':8},
-                'derived_runtime_sha256':{'patch_inventory_catalog':'2'*64}}
+                'runtime_overrides':{'plugin_operations':new,'scheduler_host_max_parallel':8},
+                'derived_runtime_sha256':{'plugin_operations':'2'*64}}
     with patch.object(daemon,'fetch_runtime_overrides',return_value=response):
         assert daemon._bootstrap_reset_runtime_before_admission(cfg,store,[],single_cycle=True) == 'applied'
     loaded = load_config(str(recovery_config_path),allow_recover_from_mcc=False)
-    assert loaded.patch_inventory_catalog == new and loaded.scheduler_host_max_parallel == 0
-    assert store.get_runtime_sync('local_runtime')['patch_inventory_catalog'] == new
-    assert recovery.read_receipt(path)['derived_keys_refreshed'] == ['patch_inventory_catalog']
+    assert loaded.plugin_operations == new and loaded.scheduler_host_max_parallel == 0
+    assert store.get_runtime_sync('local_runtime')['plugin_operations'] == new
+    assert recovery.read_receipt(path)['derived_keys_refreshed'] == ['plugin_operations']
     store.close()
 
 

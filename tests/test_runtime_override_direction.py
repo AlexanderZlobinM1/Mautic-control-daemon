@@ -3354,163 +3354,23 @@ class RuntimeOverrideDirectionTests(unittest.TestCase):
             {"instance_new": 3, "instance_remove": None},
         )
 
-    def test_changed_derived_patch_catalog_wins_same_host_revision(self) -> None:
-        class MemoryStore:
-            def __init__(self):
-                self.values = {
-                    "mcc_runtime_desired_state": {
-                        "revision": 17,
-                        "runtime_overrides": {
-                            "patch_inventory_catalog": {"revision": 1, "sha256": "old"},
-                        },
-                        "instance_desired_states": {},
-                    }
-                }
+    def test_retired_host_patch_catalog_is_not_a_supported_runtime_override(self) -> None:
+        from mcd_agent.config import runtime_remote_allowed_keys
+        result = runtime_key_observation(SimpleNamespace(), {
+            "patch_inventory_catalog": {"revision": 17, "patches": []}}, revision=17)
+        self.assertEqual(result["keys"]["patch_inventory_catalog"]["status"], "rejected")
+        self.assertEqual(result["keys"]["patch_inventory_catalog"]["reason"], "unsupported_key")
+        self.assertNotIn("patch_inventory_catalog", runtime_remote_allowed_keys())
 
-            def get_runtime_sync(self, key):
-                return self.values.get(key)
-
-            def put_runtime_sync(self, key, value):
-                self.values[key] = dict(value)
-
-        old_catalog = {"revision": 1, "sha256": "old"}
-        new_catalog = {"revision": 2, "sha256": "new"}
-        response = daemon._normalize_runtime_delta_response(
-            MemoryStore(),
-            {
-                "status": "ok",
-                "delivery_mode": "delta",
-                "runtime_overrides": {"patch_inventory_catalog": new_catalog},
-                "desired_state": {"revision": 17, "updated_at": 100.0, "scope_key": "alex-personal"},
-                "derived_runtime_sha256": {"patch_inventory_catalog": "b" * 64},
-            },
-        )
-        local_metadata = daemon._runtime_metadata_empty()
-        daemon._runtime_metadata_set(
-            local_metadata,
-            "host",
-            "patch_inventory_catalog",
-            daemon._runtime_metadata_stamp(
-                source="mcc",
-                revision=17,
-                updated_at=100.0,
-                event_id="mcc:host::patch_inventory_catalog:17",
-            ),
-        )
-        remote_metadata = daemon._runtime_metadata_from_response(
-            response,
-            response["runtime_overrides"],
-            {"patch_inventory_catalog": old_catalog},
-        )
-
-        stale = daemon._resolve_runtime_snapshots(
-            {"patch_inventory_catalog": old_catalog},
-            response["runtime_overrides"],
-            local_metadata,
-            remote_metadata,
-        )
-        self.assertEqual(stale["runtime"]["patch_inventory_catalog"], old_catalog)
-
-        resolved = daemon._resolve_runtime_snapshots(
-            {"patch_inventory_catalog": old_catalog},
-            response["runtime_overrides"],
-            local_metadata,
-            remote_metadata,
-            authoritative_remote_paths=daemon._runtime_authoritative_derived_paths(response),
-        )
-        self.assertEqual(resolved["runtime"]["patch_inventory_catalog"], new_catalog)
-        self.assertIn(("host", "patch_inventory_catalog", ""), resolved["remote_wins"])
-
-    def test_changed_derived_patch_catalog_is_persisted_by_bootstrap(self) -> None:
+    def test_legacy_config_cannot_reactivate_a_parallel_patch_catalog(self) -> None:
         from pathlib import Path
         from tempfile import TemporaryDirectory
-
-        class MemoryStore:
-            def __init__(self, values):
-                self.values = dict(values)
-
-            def get_runtime_sync(self, key):
-                return self.values.get(key)
-
-            def put_runtime_sync(self, key, value):
-                self.values[key] = dict(value)
-
-            def delete_runtime_sync(self, keys):
-                for key in keys:
-                    self.values.pop(key, None)
-                return 1
-
-        old_catalog = {"revision": 1, "sha256": "old", "patches": []}
-        new_catalog = {"revision": 2, "sha256": "new", "patches": []}
-        response = {
-            "status": "ok",
-            "delivery_mode": "delta",
-            "runtime_overrides": {"patch_inventory_catalog": new_catalog},
-            "desired_state": {"revision": 17, "updated_at": 100.0, "scope_key": "alex-personal"},
-            "instance_desired_states": {},
-            "derived_runtime_sha256": {"patch_inventory_catalog": "b" * 64},
-        }
-        metadata = daemon._runtime_metadata_empty()
-        daemon._runtime_metadata_set(
-            metadata,
-            "host",
-            "patch_inventory_catalog",
-            daemon._runtime_metadata_stamp(
-                source="mcc",
-                revision=17,
-                updated_at=100.0,
-                event_id="mcc:host::patch_inventory_catalog:17",
-            ),
-        )
         with TemporaryDirectory() as directory:
             path = Path(directory) / "mcd.toml"
-            path.write_text('[profile]\nname = "custom"\n', encoding="utf-8")
-            cfg = replace(
-                load_config(str(path), allow_recover_from_mcc=False),
-                mcc_url="https://mcc.example",
-                mcc_token="token",
-            )
-            daemon._persist_resolved_runtime_to_config(
-                cfg,
-                {},
-                {"patch_inventory_catalog": old_catalog},
-                metadata,
-                full_snapshot=True,
-            )
-            cfg = replace(
-                load_config(str(path), allow_recover_from_mcc=False),
-                mcc_url="https://mcc.example",
-                mcc_token="token",
-            )
-            store = MemoryStore(
-                {
-                    daemon._RUNTIME_DELTA_ACCEPTED_KEY: {
-                        "host_revision": 17,
-                        "instance_revisions": {},
-                        "derived_runtime_sha256": {"patch_inventory_catalog": "a" * 64},
-                    },
-                    daemon._LOCAL_RUNTIME_METADATA_KEY: metadata,
-                    "local_runtime": {"patch_inventory_catalog": old_catalog},
-                    "mcc_runtime": {"patch_inventory_catalog": old_catalog},
-                    "mcc_runtime_desired_state": {
-                        "revision": 17,
-                        "runtime_overrides": {"patch_inventory_catalog": old_catalog},
-                        "instance_desired_states": {},
-                    },
-                }
-            )
-            with patch("mcd_agent.daemon.fetch_runtime_overrides", return_value=response):
-                status = daemon._bootstrap_remote_runtime_before_local_baseline(cfg, store, [])
-
-            self.assertEqual(status, "applied")
-            persisted = local_runtime_overrides(
-                load_config(str(path), allow_recover_from_mcc=False)
-            )
-            self.assertEqual(persisted["patch_inventory_catalog"], new_catalog)
-            self.assertEqual(
-                store.values[daemon._RUNTIME_DELTA_ACCEPTED_KEY]["derived_runtime_sha256"],
-                {"patch_inventory_catalog": "b" * 64},
-            )
+            path.write_text('[profile]\nname="custom"\n[runtime]\npatch_inventory_catalog={revision=17,patches=[]}\n')
+            cfg = load_config(str(path), allow_recover_from_mcc=False)
+            self.assertFalse(hasattr(cfg, "patch_inventory_catalog"))
+            self.assertNotIn("patch_inventory_catalog", local_runtime_overrides(cfg))
 
     def test_delta_ack_does_not_ack_empty_unrelated_scopes(self) -> None:
         class MemoryStore:

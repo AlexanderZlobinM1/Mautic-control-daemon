@@ -17,6 +17,14 @@ def layout(path):
     return path
 
 
+def cached_record(root, db, prefix):
+    return SimpleNamespace(root=str(root), instance_uid="uid", db=db,
+        console_path=str(root / "bin/console"), mautic_context={
+            "schema": "mcd-mautic-local-context-v2", "source_version": "7.2.3",
+            "context": {"local_instance_uid": "uid", "application_root": str(root), "table_prefix": prefix},
+            "layout": {"project_root": str(root), "application_root_relative": ".", "console_relative_path": "bin/console"}})
+
+
 @pytest.mark.parametrize("relative", ["", "docroot", "public"])
 def test_selected_root_ignores_unrelated_legacy_missing_and_malformed_layouts(tmp_path, relative):
     project = tmp_path / "selected"
@@ -106,14 +114,12 @@ def test_db_bound_provider_uses_same_fail_closed_prefix_normalizer(
     db = SimpleNamespace(table_prefix=discovered_prefix, name="fixture_db",
                          host=db_host, port=3306,
                          user="fixture", password="secret")
-    install = SimpleNamespace(root=str(root), instance_uid="uid", db=db, local_php_path="fixture.php")
+    install = cached_record(root, db, discovered_prefix)
     config = SimpleNamespace(discovery_roots=[], exclude_path_contains=[], supported_mautic_majors=[],
                              custom_instances=[], mcc_host_name="")
-    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *args: [install])
-    local = {"db_name": "fixture_db"}
-    if local_prefix != "missing":
-        local["db_table_prefix"] = local_prefix
-    monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda path: local)
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lambda *a, **k: install)
+    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *a: pytest.fail("must read cache"))
+    monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda *a: pytest.fail("must not recollect PHP config"))
     monkeypatch.setattr("mcd_agent.mautic_patch_fact_binding.validate_context", lambda plan: None)
     connections = []
     monkeypatch.setattr(
@@ -145,20 +151,18 @@ def test_db_bound_provider_uses_same_fail_closed_prefix_normalizer(
 
 
 @pytest.mark.parametrize("local_prefix", [None, "", "other_", "invalid-prefix"])
-def test_db_bound_provider_requires_explicit_exact_nonempty_prefix(tmp_path, monkeypatch, local_prefix):
+def test_db_bound_provider_rejects_unknown_or_conflicting_cached_prefix(tmp_path, monkeypatch, local_prefix):
     root = layout(tmp_path / "selected")
     db = SimpleNamespace(table_prefix="ss_", name="fixture_db")
-    install = SimpleNamespace(root=str(root), instance_uid="uid", db=db, local_php_path="fixture.php")
+    install = cached_record(root, db, local_prefix)
     config = SimpleNamespace(discovery_roots=[], exclude_path_contains=[], supported_mautic_majors=[],
                              custom_instances=[], mcc_host_name="")
-    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *args: [install])
-    monkeypatch.setattr(
-        "mcd_agent.localphp.parse_local_php",
-        lambda path: {"db_table_prefix": local_prefix, "db_name": "fixture_db"},
-    )
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lambda *a, **k: install)
+    monkeypatch.setattr("mcd_agent.discovery.discover_mautic", lambda *a: pytest.fail("must read cache"))
+    monkeypatch.setattr("mcd_agent.localphp.parse_local_php", lambda *a: pytest.fail("must not recollect PHP config"))
     monkeypatch.setattr("mcd_agent.mautic_patch_fact_binding.validate_context", lambda plan: None)
     observe = bound_provider(config, str(root))
-    with pytest.raises(PatchFactsError, match="fact_local_database_binding_unknown"):
+    with pytest.raises(PatchFactsError, match="fact_cached_context_invalid"):
         observe({"execution_context": {"instance_uid": "uid", "application_root": str(root),
                                         "table_prefix": "ss_"}, "patches": []},
                 "status", "post_source_install")

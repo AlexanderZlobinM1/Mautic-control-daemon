@@ -88,3 +88,29 @@ def test_missing_inventory_status_read_does_not_initialize_an_empty_cache(tmp_pa
     with pytest.raises(sqlite3.Error):
         InstanceInventory(str(root / "state.db"), read_only=True)
     assert not root.exists()
+
+
+def test_normal_cache_preserves_observed_health_scheme_port_and_base_path(tmp_path, monkeypatch):
+    config, installs = populated(tmp_path, monkeypatch)
+    root = Path(installs[0].root)
+    local = root / "app/config/local.php"
+    local.write_text(local.read_text().replace("'];", "', 'site_url' => 'http://127.0.0.1:8080/base'];"))
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        selected = next(i for i in inventory.list_instances() if i.root == str(root))
+    assert selected.mautic_context["health_url"] == "http://127.0.0.1:8080/base/s/login"
+    local.write_text("must not be read during command admission")
+    result = provide(config, selected.instance_uid, required_fields={"health_url"})
+    assert result["health_url"] == "http://127.0.0.1:8080/base/s/login"
+
+
+def test_domain_without_observed_url_does_not_invent_https_health_endpoint(tmp_path, monkeypatch):
+    config, installs = populated(tmp_path, monkeypatch)
+    selected = installs[0]
+    selected.primary_domain = "fixture.invalid"
+    with InstanceInventory(config.state_db_path) as inventory:
+        with inventory.conn:
+            inventory._upsert_install(selected)
+    from mcd_agent.scenario_rules import ScenarioRulesError
+    with pytest.raises(ScenarioRulesError, match="health_url_unavailable"):
+        provide(config, selected.instance_uid, required_fields={"health_url"})

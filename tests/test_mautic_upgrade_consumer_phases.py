@@ -49,8 +49,12 @@ def six_record_plan(root, mode):
 
 def wire(root, plan, monkeypatch, *, drift=False):
     events = []; installed = [False]
-    inst = SimpleNamespace(root=str(root), console_path="bin/console", runtime="host", instance_uid="fixture")
-    cfg = SimpleNamespace(php_bin="php", mautic_run_as_user="www-data", mcc_url="",
+    inst = SimpleNamespace(root=str(root), console_path=str(root / "bin/console"), runtime="host", instance_uid="fixture",
+        install_type=plan["install_type"], db=None, mautic_context={
+            "schema": "mcd-mautic-local-context-v2", "source_version": "7.2.0",
+            "context": {"local_instance_uid": "fixture", "application_root": str(root), "table_prefix": ""},
+            "layout": {"project_root": str(root), "application_root_relative": ".", "console_relative_path": "bin/console"}})
+    cfg = SimpleNamespace(php_bin="php", mautic_run_as_user="www-data", mcc_url="https://fixture.invalid",
                           state_db_path=str(root / "state.db"))
     stage = SimpleNamespace(close=lambda: events.append("stage_close"),
         verify_original=lambda *a: events.append("original_bound"),
@@ -70,6 +74,8 @@ def wire(root, plan, monkeypatch, *, drift=False):
         monkeypatch.setattr(upgrade, name, lambda *a, **kw: None)
     monkeypatch.setattr("mcd_agent.mautic_patch_stage.application_root", lambda root: root)
     monkeypatch.setattr(patch_plan, "atomic_preflight", lambda *a, **kw: {"status": "success"})
+    monkeypatch.setattr("mcd_agent.mautic_patch_public_catalog.resolve_catalog", lambda *a, **kw: {
+        "status": "selected", "plan": plan})
     real_execute = patch_plan.execute
     def execute(root, raw, phase, run_id, **kwargs):
         events.append(phase)
@@ -94,7 +100,7 @@ def wire(root, plan, monkeypatch, *, drift=False):
     monkeypatch.setattr(upgrade, "_apply_composer", install)
     return dict(config=cfg, root=str(root), mode=plan["install_type"], yes=True,
         do_backup=False, with_system_upgrade=False, target_override="7.2.1",
-        patch_plan_json=json.dumps(plan), patch_run_id=plan["run_id"]), events
+        operation_id=plan["run_id"]), events
 
 
 @pytest.mark.parametrize("mode", ["zip", "composer"])
@@ -110,7 +116,7 @@ def test_upgrade_entrypoint_executes_all_six_record_phases_before_consumers(tmp_
     assert executor.verify_applied(str(tmp_path), plan)["status"] == "success"
 
 
-def test_v3_upgrade_failure_evidence_is_submitted_against_the_issued_plan(capsys):
+def test_v3_upgrade_failure_evidence_keeps_local_binding_without_remote_plan_transport(capsys):
     plan = _plan()
     plan.update(
         trigger="upgrade_lifecycle", phase="dependency_update_preflight",
@@ -127,18 +133,18 @@ def test_v3_upgrade_failure_evidence_is_submitted_against_the_issued_plan(capsys
     install = SimpleNamespace(instance_uid="fixture")
     config = SimpleNamespace(mcc_url="https://mcc.example", mcc_token="token")
     failure = {"failure": {"id": plan["patches"][0]["id"], "gates": []}, "completed": []}
-    with patch("mcd_agent.mautic_patch_resolution._host_identity", return_value=("host", "fixture.example")), \
-         patch("mcd_agent.mautic_patch_resolution.report_evidence", return_value={"status": "accepted"}) as report:
+    with patch("urllib.request.urlopen", side_effect=AssertionError("no separate evidence transport")):
         assert upgrade._report_upgrade_patch_evidence(
             config, install, resolution, plan, started_at="2026-10-27T00:00:00+00:00",
             status="error", failure=failure,
         )
-    evidence = report.call_args.kwargs["evidence"]
+    output = capsys.readouterr().out
+    evidence = json.loads(next(line.split("=", 1)[1] for line in output.splitlines() if line.startswith("MCD_PATCH_PLAN_EVIDENCE=")))
     assert evidence["schema"] == "mcd-mautic-patch-evidence-v1"
     assert evidence["status"] == "error"
     assert evidence["selected"] == [plan["patches"][0]["id"]]
     assert [row["id"] for row in evidence["records"]] == evidence["selected"]
-    assert "MCD_PATCH_PLAN_EVIDENCE=" in capsys.readouterr().out
+    assert evidence["plan_sha256"] == digest
 
 
 @pytest.mark.parametrize("mode", ["zip", "composer"])

@@ -678,7 +678,7 @@ def _select_root_for_ops(cfg, root: str | None, *, allow_missing_absolute: bool 
 
 def _resolve_registered_command_runtime(cfg, instance_uid: str) -> tuple[str, str, str]:
     """Resolve an exact stable identity; never infer a first instance or PHP."""
-    inv = InstanceInventory(cfg.state_db_path)
+    inv = InstanceInventory(cfg.state_db_path, read_only=True)
     try:
         host_name = _mcc_host_name(cfg)
         matches = [inst for inst in inv.list_instances() if instance_uid_matches(instance_uid, inst.instance_uid, host_name)]
@@ -688,8 +688,8 @@ def _resolve_registered_command_runtime(cfg, instance_uid: str) -> tuple[str, st
         raise ValueError("Mautic instance identity is unknown or ambiguous")
     inst = matches[0]
     root = str(inst.root or "")
-    php = str(inst.runtime_php_bin or "")
-    user = str(inst.runtime_user or "")
+    php = str(inst.runtime_php_bin or getattr(cfg, "php_bin", "") or "")
+    user = str(inst.runtime_user or getattr(cfg, "mautic_run_as_user", "") or "")
     if not Path(root).is_absolute() or not Path(php).is_absolute() or not user.strip():
         raise ValueError("Registered Mautic instance runtime is incomplete")
     return root, php, user
@@ -1192,6 +1192,24 @@ def _run_manual_command_with_scheduler(
         if not owned_upgrade or command not in {"version", "cache:clear", "cache:warmup",
                 "doctrine:migrations:migrate", "mautic:update:apply", "mautic:assets:generate", "assets:install"}:
             return 2, "instance_operation_admission_not_owned"
+        from mcd_agent.mautic_local_context import load_cached_install
+        from mcd_agent.mautic_upgrade_runtime import active_context
+        try:
+            install = load_cached_install(cfg, root=root)
+            context = active_context(cfg, install.instance_uid, operation_id)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            return 2, "instance_operation_runtime_unavailable"
+        required = {"project_root", "console_relative_path", "php_bin", "run_as_user"}
+        if not context or any(not isinstance(context.get(name), str) or not context[name] for name in required):
+            return 2, "instance_operation_runtime_unavailable"
+        # A local composition joins its admitted runtime snapshot. Cluster task
+        # routes must not send this selected-instance lifecycle to other nodes.
+        return execute_mautic_command(
+            root=context["project_root"], php_bin=context["php_bin"], run_as_user=context["run_as_user"],
+            console_path=str(Path(context["project_root"]) / context["console_relative_path"]),
+            command=command, instance_id=instance_id, timeout_sec=timeout_sec,
+            **({"console_args": console_args} if console_args else {}),
+        )
     if instance_maintenance_paused(cfg, root) and not owned_upgrade:
         return 2, "instance_maintenance_admission_blocked"
     task_type = command_task_type(command)
