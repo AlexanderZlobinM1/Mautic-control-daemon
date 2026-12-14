@@ -83,6 +83,86 @@ def test_existing_foreign_maintenance_is_never_claimed_or_cleared(tmp_path, monk
     assert instance_maintenance(config, selected)["active"]
 
 
+def test_upgrade_waits_for_transient_scheduler_shared_admission(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    from mcd_agent.maintenance_mode import _instance_maintenance_paths
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    _, lock = _instance_maintenance_paths(config, selected.root)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    inode = lock.stat().st_ino
+    sleeping = threading.Event()
+    real_sleep = __import__('time').sleep
+    def wait(seconds):
+        sleeping.set()
+        real_sleep(seconds)
+    monkeypatch.setattr('mcd_agent.maintenance_mode.time.sleep', wait)
+    def release():
+        assert sleeping.wait(2)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    worker = threading.Thread(target=release)
+    worker.start()
+    try:
+        def operation():
+            with admission(config, selected.instance_uid, run_id) as proof:
+                assert sleeping.is_set()
+                assert instance_maintenance(config, selected)['active']
+                assert not instance_maintenance(config, neighbor)['active']
+            assert proof['admission_restored']
+            return {'status': 'succeeded'}
+        assert job(operation)['status'] == 'succeeded'
+        assert lock.stat().st_ino == inode
+    finally:
+        worker.join(timeout=3)
+        os.close(fd)
+
+
+def test_waiting_upgrade_cannot_take_owner_created_during_status_race(tmp_path, monkeypatch):
+    from mcd_agent import maintenance_mode as maintenance
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected = installs[0]
+    original = maintenance.instance_maintenance
+    def raced(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if kwargs.get('action') == 'status':
+            original(config, selected, action='on', operation_id='operator-race')
+        return result
+    monkeypatch.setattr(maintenance, 'instance_maintenance', raced)
+    def operation():
+        with pytest.raises(UpgradeAdmissionError, match='already_owned'):
+            with admission(config, selected.instance_uid, run_id):
+                pytest.fail('must not execute')
+        return {'status': 'failed'}
+    job(operation)
+    state = maintenance._read_instance_maintenance(config, selected.root)
+    assert state['active'] and state['operation_id'] == 'operator-race'
+
+
+def test_exclusive_wait_timeout_preserves_shared_holder(tmp_path):
+    import fcntl
+    from types import SimpleNamespace
+    from mcd_agent.maintenance_mode import instance_dispatch_fence, InstanceMaintenanceError
+    config = SimpleNamespace(scheduler_pause_flag_path=str(tmp_path/'pause'))
+    root = str(tmp_path/'instance')
+    with instance_dispatch_fence(config, root) as admitted:
+        assert admitted
+        with pytest.raises(InstanceMaintenanceError, match='admission_busy'):
+            with instance_dispatch_fence(config, root, exclusive=True, exclusive_wait_sec=0.05):
+                pytest.fail('must not acquire')
+        # A timed-out waiter neither unlocked nor deleted the existing inode.
+        from mcd_agent.maintenance_mode import _instance_maintenance_paths
+        _, path = _instance_maintenance_paths(config, root)
+        fd = os.open(path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+
 def test_busy_instance_fails_before_algorithm_and_restores_only_owned_fence(tmp_path, monkeypatch):
     config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
     selected = installs[0]

@@ -599,7 +599,7 @@ def _read_instance_maintenance(cfg: Any, root: str) -> dict[str, Any]:
 
 
 @contextmanager
-def instance_dispatch_fence(cfg: Any, root: str, *, exclusive: bool = False):
+def instance_dispatch_fence(cfg: Any, root: str, *, exclusive: bool = False, exclusive_wait_sec: float = 0):
     """Serialize one root's admission against its maintenance transition.
 
     Shared locks cover only admission, never a running process lifetime.
@@ -618,14 +618,27 @@ def instance_dispatch_fence(cfg: Any, root: str, *, exclusive: bool = False):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     locked = False
     try:
-        try:
-            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError:
-            if exclusive:
-                raise InstanceMaintenanceError("instance_maintenance_admission_busy")
-            yield False
-            return
+        # Only an explicitly waiting maintenance transition retries. Scheduler
+        # shared admission remains non-blocking, and the same descriptor/inode
+        # is retained throughout; no lock-file removal or ownership takeover.
+        import math
+        if not math.isfinite(exclusive_wait_sec) or not 0 <= exclusive_wait_sec <= 5:
+            raise InstanceMaintenanceError("instance_maintenance_wait_invalid")
+        deadline = time.monotonic() + (exclusive_wait_sec if exclusive else 0)
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if exclusive and remaining > 0:
+                    time.sleep(min(0.05, remaining))
+                    continue
+                if exclusive:
+                    raise InstanceMaintenanceError("instance_maintenance_admission_busy")
+                yield False
+                return
         if exclusive:
             yield True
         else:
@@ -651,6 +664,7 @@ def instance_maintenance_paused(cfg: Any, root: str) -> bool:
 def instance_maintenance(
     cfg: Any, inst: Any, *, action: str = "status", expected_root: str = "", expected_domain: str = "",
     operation_id: str | None = None, expected_operation_id: str | None = None,
+    exclusive_wait_sec: float = 0,
 ) -> dict[str, Any]:
     """One focused handler shared by interactive/API and migration callers."""
     uid = str(getattr(inst, "instance_uid", "") or "").strip()
@@ -677,7 +691,7 @@ def instance_maintenance(
     if action == "status":
         state = observe()
     else:
-        with instance_dispatch_fence(cfg, root, exclusive=True):
+        with instance_dispatch_fence(cfg, root, exclusive=True, exclusive_wait_sec=exclusive_wait_sec):
             state = observe()
             active = action == "on"
             if expected_operation_id is not None and state.get("operation_id") != expected_operation_id:

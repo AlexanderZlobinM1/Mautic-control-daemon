@@ -99,7 +99,8 @@ def admission(config, instance_uid, run_id):
             before = instance_maintenance(config, install, action="status")
             if before["active"]:
                 raise UpgradeAdmissionError("upgrade_instance_maintenance_already_active", evidence)
-            enabled = instance_maintenance(config, install, action="on", operation_id=run_id)
+            enabled = instance_maintenance(config, install, action="on", operation_id=run_id,
+                                           exclusive_wait_sec=5)
             if not enabled["changed"]:
                 raise UpgradeAdmissionError("upgrade_instance_admission_not_owned", evidence)
             owned = True
@@ -113,7 +114,8 @@ def admission(config, instance_uid, run_id):
         finally:
             if owned:
                 try:
-                    off = instance_maintenance(config, install, action="off", expected_operation_id=run_id)
+                    off = instance_maintenance(config, install, action="off", expected_operation_id=run_id,
+                                               exclusive_wait_sec=5)
                     evidence["admission_restored"] = off["active"] is False
                 except (OSError, InstanceMaintenanceError) as exc:
                     evidence.update(admission_restored=False, restore_error=type(exc).__name__)
