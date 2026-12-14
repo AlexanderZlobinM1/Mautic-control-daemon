@@ -75,7 +75,7 @@ def resume_context(config, instance_uid, previous_run, providers, requested_targ
     # The first checkpoint's existing receipt binds the target and confirms no
     # patch outcome. An engine write intent would mean possible partial source
     # work and is deliberately outside this narrow completion path.
-    directory = Path(providers["application_root"]) / ".mcd" / "patch-plan-v3"
+    directory = Path(providers["mautic_application_root"]) / ".mcd" / "patch-plan-v3"
     phase_path = directory / (previous_run + ".post_source_install.evidence.json")
     if (phase_path.resolve() != phase_path or not phase_path.is_file()
             or phase_path.stat().st_size > 65536):

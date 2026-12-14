@@ -14,7 +14,8 @@ def failed_source_job(tmp_path, monkeypatch):
     config, installs, run, job = owned_fixture(tmp_path, monkeypatch)
     selected = installs[0]
     providers = {"source_version": "7.2.4", "install_type": "composer",
-                 "project_root": selected.root, "application_root": selected.root}
+                 "project_root": selected.root, "application_root": selected.root,
+                 "mautic_application_root": selected.root}
     result = {"status": "failed", "maintenance": {"admission_restored": True, "instance_uid": selected.instance_uid, "run_id": run},
         "terminal_receipt": {"schema": "mcd-self-hosted-terminal-receipt-v2", "status": "failed",
             "run_id": run, "instance_uid": selected.instance_uid,
@@ -101,3 +102,16 @@ def test_completion_requires_exact_prewrite_phase_receipt(tmp_path, monkeypatch,
         (directory / (engine + ".post_source_install.json")).write_text('{}')
     with pytest.raises(ValueError, match="upgrade_resume_"):
         resume_context(config, uid, run, providers, "7.2.4")
+
+
+def test_composer_project_admission_and_application_phase_journal_are_distinct(tmp_path, monkeypatch):
+    config, uid, run, providers = failed_source_job(tmp_path, monkeypatch)
+    project = Path(providers["project_root"])
+    old = project / ".mcd/patch-plan-v3"
+    app = project / "docroot"
+    (app / ".mcd").mkdir(parents=True)
+    old.rename(app / ".mcd/patch-plan-v3")
+    providers["mautic_application_root"] = str(app)
+    assert providers["application_root"] == str(project)  # admission identity
+    assert not old.exists()
+    assert resume_context(config, uid, run, providers, "7.2.4")["resume_after_stage"] == "composer_update"

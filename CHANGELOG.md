@@ -1,3 +1,6 @@
+## 1.7.113 - 2026-12-14
+- Read the recovery phase journal from the cached Mautic application root, independently of the Composer project/admission root. Preserve exact UID/target/operation binding and refuse partial patch write intents.
+
 ## 1.7.112 - 2026-12-14
 - Determine a pending migration independently of unrelated strict namespace-literal history while preserving exact target, alias, duplicate and unknown-data guards. Retain bounded structured migration diagnostics in patch receipts.
 - Support an explicitly declared completion of a recorded successful Composer source step followed by a failed first patch checkpoint, using the existing journal and a new run ID. Preserve the actual cached version, previous receipts and scoped admission; the external scenario owns the remaining lifecycle.
