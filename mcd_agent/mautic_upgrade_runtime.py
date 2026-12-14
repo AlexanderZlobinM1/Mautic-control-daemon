@@ -4,9 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from contextlib import contextmanager
 
 from mcd_agent.state_db import connect_state_db
+
+_INSTANCE_DRAIN_TIMEOUT_SEC = 30
 
 
 def operation_key(run_id):
@@ -104,10 +107,24 @@ def admission(config, instance_uid, run_id):
             if not enabled["changed"]:
                 raise UpgradeAdmissionError("upgrade_instance_admission_not_owned", evidence)
             owned = True
-            observation = focused_running_observation(config, install.root)
-            evidence.update(admission="blocked", **observation)
-            if not observation["running_observation_complete"] or not observation["drained"]:
-                raise UpgradeAdmissionError("upgrade_instance_not_drained", evidence)
+            deadline = time.monotonic() + _INSTANCE_DRAIN_TIMEOUT_SEC
+            attempts = 0
+            while True:
+                if not owns_admission(config, install.root, run_id):
+                    raise UpgradeAdmissionError("upgrade_instance_admission_not_owned", evidence)
+                observation = focused_running_observation(config, install.root)
+                attempts += 1
+                evidence.update(admission="blocked", drain_attempts=attempts,
+                                drain_timed_out=False, **observation)
+                if not observation["running_observation_complete"]:
+                    raise UpgradeAdmissionError("upgrade_instance_not_drained", evidence)
+                if observation["drained"]:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    evidence["drain_timed_out"] = True
+                    raise UpgradeAdmissionError("upgrade_instance_not_drained", evidence)
+                time.sleep(min(0.2, remaining))
             yield evidence
         except InstanceMaintenanceError as exc:
             raise UpgradeAdmissionError(str(exc), evidence) from exc

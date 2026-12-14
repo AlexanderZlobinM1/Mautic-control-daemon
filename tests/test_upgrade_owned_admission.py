@@ -166,6 +166,7 @@ def test_exclusive_wait_timeout_preserves_shared_holder(tmp_path):
 def test_busy_instance_fails_before_algorithm_and_restores_only_owned_fence(tmp_path, monkeypatch):
     config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
     selected = installs[0]
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime._INSTANCE_DRAIN_TIMEOUT_SEC", 0)
     monkeypatch.setattr("mcd_agent.maintenance_mode.focused_running_observation", lambda *a: {
         "running_tasks": {"tracked": 1, "external": 0, "sql": 0},
         "running_observation_complete": True, "drained": False, "observation_error": ""})
@@ -174,9 +175,95 @@ def test_busy_instance_fails_before_algorithm_and_restores_only_owned_fence(tmp_
             with admission(config, selected.instance_uid, run_id):
                 pytest.fail("must not execute")
         assert failure.value.evidence["admission_restored"] is True
+        assert failure.value.evidence["drain_timed_out"] is True
         return {"status": "failed"}
     job(operation)
     assert not instance_maintenance(config, selected)["active"]
+
+
+def test_upgrade_waits_for_existing_task_to_finish_without_reopening_admission(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    observations, sleeps = [], []
+    def observe(*_args):
+        assert instance_maintenance(config, selected)["active"]
+        assert not instance_maintenance(config, neighbor)["active"]
+        tracked = 1 if not observations else 0
+        observations.append(tracked)
+        return {"running_tasks": {"tracked": tracked, "external": 0, "sql": 0},
+                "running_observation_complete": True, "drained": tracked == 0, "observation_error": ""}
+    monkeypatch.setattr("mcd_agent.maintenance_mode.focused_running_observation", observe)
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.time.sleep", sleeps.append)
+    def operation():
+        with admission(config, selected.instance_uid, run_id) as proof:
+            assert observations == [1, 0] and sleeps == [0.2]
+            assert proof["drained"] and proof["drain_attempts"] == 2
+            assert not proof["drain_timed_out"]
+        assert proof["admission_restored"]
+        return {"status": "succeeded"}
+    assert job(operation)["status"] == "succeeded"
+
+
+def test_unknown_running_observation_fails_without_waiting_or_running_algorithm(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr("mcd_agent.maintenance_mode.focused_running_observation", lambda *_args: {
+        "running_tasks": {"tracked": None, "external": None, "sql": None},
+        "running_observation_complete": False, "drained": False, "observation_error": "fixture_unknown"})
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.time.sleep", lambda *_args: pytest.fail("unknown must fail closed"))
+    def operation():
+        with pytest.raises(UpgradeAdmissionError, match="not_drained") as failure:
+            with admission(config, installs[0].instance_uid, run_id):
+                pytest.fail("algorithm must not run")
+        assert failure.value.evidence["admission_restored"]
+        assert failure.value.evidence["observation_error"] == "fixture_unknown"
+        return {"status": "failed"}
+    job(operation)
+
+
+def test_drain_deadline_is_bounded_and_preserves_live_work(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    clock, sleeps = [0.0], []
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime._INSTANCE_DRAIN_TIMEOUT_SEC", 0.3)
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.time.monotonic", lambda: clock[0])
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.time.sleep", sleep)
+    monkeypatch.setattr("mcd_agent.maintenance_mode.focused_running_observation", lambda *_args: {
+        "running_tasks": {"tracked": 1, "external": 0, "sql": 0},
+        "running_observation_complete": True, "drained": False, "observation_error": ""})
+    def operation():
+        with pytest.raises(UpgradeAdmissionError, match="not_drained") as failure:
+            with admission(config, installs[0].instance_uid, run_id):
+                pytest.fail("must not bypass live work")
+        assert sum(sleeps) == pytest.approx(0.3)
+        assert failure.value.evidence["drain_attempts"] == 3
+        assert failure.value.evidence["drain_timed_out"]
+        assert failure.value.evidence["running_tasks"]["tracked"] == 1
+        assert failure.value.evidence["admission_restored"]
+        return {"status": "failed"}
+    job(operation)
+
+
+def test_operator_owner_change_during_drain_is_not_cleared(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected = installs[0]
+    monkeypatch.setattr("mcd_agent.maintenance_mode.focused_running_observation", lambda *_args: {
+        "running_tasks": {"tracked": 1, "external": 0, "sql": 0},
+        "running_observation_complete": True, "drained": False, "observation_error": ""})
+    def operator_change(_seconds):
+        instance_maintenance(config, selected, action="off")
+        instance_maintenance(config, selected, action="on", operation_id="operator")
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.time.sleep", operator_change)
+    def operation():
+        with pytest.raises(UpgradeAdmissionError, match="not_owned"):
+            with admission(config, selected.instance_uid, run_id):
+                pytest.fail("must not run after ownership change")
+        from mcd_agent.maintenance_mode import _read_instance_maintenance
+        state = _read_instance_maintenance(config, selected.root)
+        assert state["active"] and state["operation_id"] == "operator"
+        return {"status": "failed"}
+    job(operation)
 
 
 def test_operator_change_during_operation_is_preserved_and_reported(tmp_path, monkeypatch):
