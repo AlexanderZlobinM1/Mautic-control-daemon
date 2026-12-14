@@ -791,6 +791,16 @@ def delete_instance_artifacts(
             result["deleted"]["files"] = True
             result["deleted"]["parent"] = _remove_empty_instance_parent(plan.root)
 
+        # Older MCD generations keep the verified artifact record in the
+        # sibling parent/.mcd directory.  Once the exact root is gone, remove
+        # that package metadata too; never remove an unverified or active
+        # record and never scan unrelated /var/www entries.
+        try:
+            from mcd_agent.instance_identity import remove_retired_instance_record
+            result["deleted"]["artifact_metadata"] = remove_retired_instance_record(str(plan.root))
+        except Exception as exc:
+            result["warnings"].append(f"artifact metadata cleanup failed: {type(exc).__name__}")
+
     try:
         from mcd_agent.inventory import InstanceInventory
 

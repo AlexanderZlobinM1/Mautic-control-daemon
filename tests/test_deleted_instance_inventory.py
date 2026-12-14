@@ -6,6 +6,7 @@ import time
 import pytest
 from mcd_agent.inventory import InstanceInventory
 from mcd_agent import instance_inventory_reconcile as reconcile
+from mcd_agent.instance_identity import remove_retired_instance_record
 
 UID='adea3633-a71f-4a5b-98f5-719484835574'
 DOMAIN='selected.example.invalid'
@@ -118,6 +119,38 @@ def test_old_receipt_does_not_remove_new_registration_even_when_folder_is_missin
         inventory.conn.execute('UPDATE instances SET updated_at=? WHERE root=?',(terminal_time+1,str(selected)));inventory.conn.commit()
     result=reconcile.reconcile_recorded_deletions(cfg)
     assert result['removed']==0 and str(selected) in roots(cfg)
+
+
+def test_successful_delete_removes_exact_legacy_artifact_package_metadata(tmp_path):
+    root = tmp_path/'agromanija'/'public_html'
+    root.parent.mkdir()
+    metadata = root.parent/'.mcd'
+    metadata.mkdir()
+    (metadata/'instance-state.json').write_text(json.dumps({
+        'schema': 'mcd-instance-fallback-v1', 'role': 'migration_artifact',
+        'instance_uid': UID, 'instance_code': '00007',
+        'canonical_domain': DOMAIN, 'install_type': 'composer',
+        'local': {'root': str(root)}, 'active': {'root': '/var/www/active/public_html'},
+    }))
+    result = remove_retired_instance_record(str(root), instance_uid=UID, primary_domain=DOMAIN)
+    assert result['status'] == 'succeeded' and result['removed'] is True
+    assert not root.parent.exists()
+
+
+def test_delete_preserves_unrelated_sibling_files_with_legacy_metadata(tmp_path):
+    root = tmp_path/'agromanija'/'public_html'
+    root.parent.mkdir()
+    metadata = root.parent/'.mcd'
+    metadata.mkdir()
+    (metadata/'instance-state.json').write_text(json.dumps({
+        'schema': 'mcd-instance-fallback-v1', 'role': 'migration_artifact',
+        'instance_uid': UID, 'canonical_domain': DOMAIN,
+        'local': {'root': str(root)},
+    }))
+    (root.parent/'keep.txt').write_text('neighbor data')
+    result = remove_retired_instance_record(str(root), instance_uid=UID, primary_domain=DOMAIN)
+    assert result['status'] == 'succeeded'
+    assert root.parent.exists() and (root.parent/'keep.txt').exists()
 
 
 def execute_fixture(monkeypatch,cfg,selected,terminal,*,delete_root=True):

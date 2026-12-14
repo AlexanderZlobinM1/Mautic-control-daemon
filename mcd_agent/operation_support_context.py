@@ -10,7 +10,7 @@ from typing import Any
 def selected_instance(config: Any, uid: str, *, expected_root: str | None = None,
                       expected_domain: str | None = None, include_retired: bool = False) -> dict[str, Any]:
     from mcd_agent.instance_uid import canonical_instance_uid
-    from mcd_agent.instance_identity import read_instance_state, read_instance_identity, pending_migration_target
+    from mcd_agent.instance_identity import read_instance_state, read_instance_identity, pending_migration_target, read_retired_instance_record
     from mcd_agent.mautic_version_cache import read_cached_mautic_version
     from mcd_agent.state_db import connect_state_db
 
@@ -35,6 +35,29 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
         rows = connection.execute(query, arguments).fetchall()
     finally:
         connection.close()
+    if include_retired and not rows and expected_root and expected_domain:
+        # A retired artifact can remain intentionally outside the active
+        # inventory table.  Its exact local .mcd record is authoritative for
+        # this explicitly scoped delete operation; do not scan or adopt it.
+        local = read_retired_instance_record(expected_root)
+        if local is not None:
+            if (canonical_instance_uid(str(local.get("instance_uid") or "")) != requested
+                    or str(local.get("primary_domain") or "").lower().rstrip(".") != expected_domain.lower().rstrip(".")):
+                raise ValueError("operation_support_instance_mismatch")
+            rows = [{
+                "instance_uid": local["instance_uid"],
+                "root": local["root"],
+                "primary_domain": local["primary_domain"],
+                "install_type": local.get("install_type"),
+                "runtime": "host",
+                "runtime_capabilities_json": "[]",
+                "runtime_php_bin": None,
+                "runtime_user": None,
+                "instance_code": local.get("instance_code"),
+                "source": local.get("source") or "artifact",
+                "mautic_context_json": None,
+                "console_path": None,
+            }]
     if len(rows) != 1:
         raise ValueError("operation_support_instance_not_current")
     row = dict(rows[0])
@@ -51,12 +74,15 @@ def selected_instance(config: Any, uid: str, *, expected_root: str | None = None
     if observed_uid != requested and (not include_retired or observed_uid != domain):
         raise ValueError('operation_support_instance_mismatch')
     state = read_instance_state(root)
+    local_record = None
+    if include_retired:
+        local_record = read_retired_instance_record(root)
     identity = read_instance_identity(root)
     for evidence in (state, identity):
         if evidence and (evidence.get("instance_uid") and canonical_instance_uid(evidence["instance_uid"]) != requested
                          or evidence.get("primary_domain") and evidence["primary_domain"] != domain):
             raise ValueError("operation_support_instance_mismatch")
-    profile = str((state or {}).get("profile") or "active")
+    profile = str((state or {}).get("profile") or ("artifact" if local_record else "active"))
     local = json.loads(row.get("mautic_context_json") or "null")
     version = read_cached_mautic_version(root) or (local or {}).get("source_version") or ""
     layout = {}

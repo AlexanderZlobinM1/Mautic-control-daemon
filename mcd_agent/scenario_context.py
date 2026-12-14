@@ -56,7 +56,8 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
     required = required_fields if required_fields is not None else {"source_version", "health_url"}
     instance_uid = canonical_instance_uid(instance_uid)
 
-    from mcd_agent.instance_identity import read_instance_identity, read_instance_state
+    from mcd_agent.instance_identity import read_instance_identity, read_instance_state, read_retired_instance_record
+    from types import SimpleNamespace
     inventory = InstanceInventory(str(config.state_db_path), read_only=True)
     try:
         cached = inventory.list_all_instances() if include_retired else inventory.list_instances()
@@ -67,6 +68,22 @@ def provide(config: Any, instance_uid: str, *, required_fields: set[str] | None 
                          for row in inventory.conn.execute("SELECT root,db_host,db_port,db_name,db_user FROM instances")}
     finally:
         inventory.close()
+    if include_retired and expected_root and not any(str(getattr(item, "root", "")) == str(expected_root) for item in cached):
+        local_record = read_retired_instance_record(expected_root)
+        if local_record is not None:
+            cached.append(SimpleNamespace(
+                instance_uid=local_record["instance_uid"],
+                instance_code=local_record.get("instance_code"),
+                name=local_record.get("primary_domain"),
+                root=local_record["root"],
+                primary_domain=local_record.get("primary_domain"),
+                domains=[local_record.get("primary_domain")],
+                install_type=local_record.get("install_type"),
+                runtime_user=None,
+                runtime_php_bin=None,
+                mautic_context=None,
+                db=None,
+            ))
     if include_retired:
         if (not isinstance(expected_root, str) or not Path(expected_root).is_absolute()
                 or Path(expected_root) == Path('/') or '..' in Path(expected_root).parts or Path(expected_root).is_symlink()

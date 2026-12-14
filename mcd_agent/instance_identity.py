@@ -133,6 +133,135 @@ def read_instance_state(root: str | Path) -> dict[str, Any] | None:
     return _validate_state_payload(raw, root)
 
 
+def read_retired_instance_record(root: str | Path) -> dict[str, Any] | None:
+    """Read the exact local record for a retired artifact.
+
+    Retired artifacts exist in two supported MCD generations: newer agents
+    keep the profile under ``root/.mcd/state``; older migration agents keep
+    the sibling ``parent/.mcd/instance-state.json`` fallback record.  This is
+    an exact-path lookup, never a filesystem scan.  The embedded ``active``
+    placement in the fallback record is provenance only and is deliberately
+    not returned as the selected target.
+    """
+    root_path = Path(root).resolve(strict=False)
+    records: list[dict[str, Any]] = []
+
+    state = read_instance_state(root_path)
+    if state is not None:
+        if state["profile"] not in {"artifact", "unknown"}:
+            return None
+        records.append({
+            "instance_uid": state["instance_uid"],
+            "instance_code": state["instance_code"],
+            "primary_domain": state["primary_domain"],
+            "root": state["root"],
+            "install_type": None,
+            "source": "local-state",
+        })
+
+    sibling_path = root_path.parent / ".mcd" / "instance-state.json"
+    if sibling_path.exists() and not sibling_path.is_symlink():
+        try:
+            sibling_raw = json.loads(sibling_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            raise ValueError("retired instance sibling state unreadable") from exc
+        if isinstance(sibling_raw, dict) and sibling_raw.get("schema") == INSTANCE_STATE_SCHEMA:
+            sibling_state = _validate_state_payload(sibling_raw, root_path)
+            if sibling_state["profile"] in {"artifact", "unknown"}:
+                records.append({
+                    "instance_uid": sibling_state["instance_uid"],
+                    "instance_code": sibling_state["instance_code"],
+                    "primary_domain": sibling_state["primary_domain"],
+                    "root": sibling_state["root"],
+                    "install_type": None,
+                    "source": "sibling-state",
+                })
+
+    # Import lazily: instance_fallback is an optional recovery-format reader
+    # and must not become part of ordinary inventory discovery.
+    from mcd_agent.instance_fallback import read_fallback
+    if sibling_path.parent.is_symlink():
+        raise ValueError("retired instance sibling state directory is symlink")
+    fallback = read_fallback(root_path)
+    if fallback is not None:
+        local = fallback.get("local")
+        if (not isinstance(local, dict)
+                or not str(local.get("root") or "").strip()
+                or Path(str(local.get("root"))).resolve(strict=False) != root_path):
+            raise ValueError("retired instance fallback root mismatch")
+        domain = str(fallback.get("canonical_domain") or "").strip().lower().rstrip(".")
+        uid = str(fallback.get("instance_uid") or "").strip()
+        if not uid or not domain:
+            raise ValueError("retired instance fallback identity incomplete")
+        records.append({
+            "instance_uid": uid,
+            "instance_code": str(fallback.get("instance_code") or ""),
+            "primary_domain": domain,
+            "root": str(root_path),
+            "install_type": str(fallback.get("install_type") or "") or None,
+            "source": "local-fallback",
+        })
+
+    if not records:
+        return None
+    first = records[0]
+    for candidate in records[1:]:
+        for field in ("instance_uid", "instance_code", "primary_domain", "root"):
+            left = str(first.get(field) or "").lower().rstrip(".") if field == "primary_domain" else str(first.get(field) or "")
+            right = str(candidate.get(field) or "").lower().rstrip(".") if field == "primary_domain" else str(candidate.get(field) or "")
+            if left != right:
+                raise ValueError("retired instance local records conflict")
+        if not first.get("install_type") and candidate.get("install_type"):
+            first["install_type"] = candidate["install_type"]
+    return first
+
+
+def remove_retired_instance_record(root: str | Path, *, instance_uid: str | None = None,
+                                   primary_domain: str | None = None) -> dict[str, Any]:
+    """Remove only an exact, already-deleted artifact's sibling metadata.
+
+    Older migration artifacts keep ``parent/.mcd/instance-state.json`` after
+    the application root is removed.  That file is part of the artifact
+    package, not a live registration.  It is removed only after the selected
+    root is absent and its verified local identity matches; unrelated files or
+    active-placement metadata are never traversed or deleted.
+    """
+    root_path = Path(root).resolve(strict=False)
+    if root_path.exists():
+        return {"status": "preserved", "reason": "selected_root_still_present"}
+    from mcd_agent.instance_fallback import fallback_path
+    path = fallback_path(root_path)
+    if not path.exists() and not path.is_symlink():
+        return {"status": "already_absent", "removed": False}
+    if path.is_symlink() or path.parent.is_symlink():
+        return {"status": "preserved", "reason": "artifact_metadata_symlink"}
+    record = read_retired_instance_record(root_path)
+    if record is None:
+        return {"status": "preserved", "reason": "artifact_metadata_unverified"}
+    domain = str(record.get("primary_domain") or "").strip().lower().rstrip(".")
+    uid = str(record.get("instance_uid") or "").strip()
+    if instance_uid is not None and uid != str(instance_uid):
+        return {"status": "preserved", "reason": "artifact_metadata_uid_mismatch"}
+    if primary_domain is not None and domain != str(primary_domain).strip().lower().rstrip("."):
+        return {"status": "preserved", "reason": "artifact_metadata_domain_mismatch"}
+    path.unlink()
+    removed_parent_metadata = False
+    try:
+        path.parent.rmdir()
+        removed_parent_metadata = True
+    except OSError:
+        pass
+    removed_package_parent = False
+    try:
+        root_path.parent.rmdir()
+        removed_package_parent = True
+    except OSError:
+        pass
+    return {"status": "succeeded", "removed": True,
+            "removed_parent_metadata": removed_parent_metadata,
+            "removed_package_parent": removed_package_parent}
+
+
 def write_instance_state(
     root: str | Path,
     *,

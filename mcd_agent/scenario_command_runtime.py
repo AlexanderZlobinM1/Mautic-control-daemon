@@ -332,6 +332,15 @@ def execute(job: Mapping[str, Any], *, config: Any, scenario_downloader: Any = N
                     and isinstance(inventory_before, list)):
                 from mcd_agent.instance_inventory_reconcile import reconcile_deleted_root
                 try:
+                    from mcd_agent.instance_identity import remove_retired_instance_record
+                    envelope["artifact_metadata_cleanup"] = remove_retired_instance_record(
+                        str(scope["root"]), instance_uid=str(value["instance_uid"]),
+                        primary_domain=str(scope.get("domain") or ""))
+                except Exception as exc:
+                    envelope["artifact_metadata_cleanup"] = {
+                        "status": "pending", "reason": "artifact_metadata_cleanup_failed",
+                        "error_type": type(exc).__name__}
+                try:
                     envelope["reconciliation"] = reconcile_deleted_root(
                         config, before=inventory_before, root=scope["root"],
                         instance_uid=str(value["instance_uid"]), domain=str(scope.get("domain") or ""))

@@ -34,6 +34,27 @@ def test_missing_folder_uses_actual_cached_db_without_password_or_target_name_gu
     assert consumers['consumers'][0]['database_name']=='baza_source'
 
 
+def test_missing_inventory_row_uses_exact_sibling_mcd_artifact_record(tmp_path):
+    cfg = SimpleNamespace(state_db_path=str(tmp_path/'state.sqlite'))
+    root = tmp_path/'artifact'/'public_html'
+    root.parent.mkdir()
+    with InstanceInventory(cfg.state_db_path):
+        pass
+    metadata = root.parent/'.mcd'
+    metadata.mkdir()
+    metadata.joinpath('instance-state.json').write_text(json.dumps({
+        'schema': 'mcd-instance-fallback-v1', 'role': 'migration_artifact',
+        'instance_uid': UID, 'instance_code': '00007',
+        'canonical_domain': DOMAIN, 'install_type': 'composer',
+        'local': {'root': str(root)}, 'active': {'root': '/var/www/other/public_html'},
+    }))
+    result = provide(cfg, UID, required_fields={'application_root', 'primary_domain', 'domains_json', 'instance_code'},
+                     include_retired=True, expected_root=str(root), expected_domain=DOMAIN)
+    assert result['application_root'] == str(root)
+    assert result['primary_domain'] == DOMAIN
+    assert result['instance_code'] == '00007'
+
+
 @pytest.mark.parametrize('bad',['root','domain','uid'])
 def test_context_never_rebinds_foreign_root_domain_or_uuid(context,bad):
     cfg,root=context;expected_root=str(root);expected_domain=DOMAIN
