@@ -149,7 +149,7 @@ def _transition_candidate_ok(candidate: Mapping[str, Any], *, source_version: st
     return True
 
 
-def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], source_version: str, install_type: str, requested: str) -> str | None:
+def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], source_version: str, install_type: str, requested: str, *, allow_current: bool = False) -> str | None:
     source = _semver(source_version)
     if source is None:
         raise ScenarioRulesError("scenario_rules_source_version_invalid")
@@ -161,7 +161,7 @@ def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], 
             continue
         target = str(item.get("target_version") or item.get("version") or "").strip()
         parsed = _semver(target)
-        if parsed is None or parsed <= source:
+        if parsed is None or parsed < source or parsed == source and not allow_current:
             continue
         source_line = str(item.get("source_line") or "").strip()
         if source_line and source_line != f"{source[0]}.{source[1]}":
@@ -230,6 +230,13 @@ def _run_once(config: Any, record: Mapping[str, Any], value: Mapping[str, Any], 
         conn.execute("INSERT INTO runtime_sync(key,payload_json,updated_at) VALUES(?,?,?)", (key, json.dumps(started), time.time()))
         conn.commit()
         result = dict(operation())
+        # Execution adds scoped upgrade facts to this existing intent. Retain
+        # them at terminalization instead of overwriting them with its pre-exec
+        # snapshot; a later explicit recovery must be able to verify the scope.
+        current = conn.execute("SELECT payload_json FROM runtime_sync WHERE key=?", (key,)).fetchone()
+        current = json.loads(current[0]) if current else {}
+        if current.get("binding_sha256") == binding and isinstance(current.get("upgrade_context"), dict):
+            started["upgrade_context"] = current["upgrade_context"]
         conn.execute("UPDATE runtime_sync SET payload_json=?,updated_at=? WHERE key=?", (
             json.dumps({**started, "phase": "terminal", "result": result}), time.time(), key))
         conn.commit()
@@ -363,10 +370,17 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         providers = provide(config, str(value["instance_uid"]), required_fields=fields, **scope_options) if fields else {}
         _check_applicability(record["rules"], providers)
         requested_target = str(value.get("target") or "")
+        resume = {}
+        if value.get("resume_from_run"):
+            if (record["rules"]["module"]["id"] != "mautic-upgrade"
+                    or value["resume_from_run"] == value.get("run_id")):
+                raise ScenarioRulesError("upgrade_resume_run_invalid")
+            from mcd_agent.mautic_upgrade_runtime import resume_context
+            resume = resume_context(config, str(value["instance_uid"]), value["resume_from_run"], providers, requested_target)
         catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))
         if not isinstance(catalog_manifest, Mapping):
             raise ScenarioRulesError("scenario_rules_bundle_invalid")
-        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target) if uses_target else None
+        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target, allow_current=bool(resume)) if uses_target else None
         if uses_target and not target:
             reason = "downgrade_forbidden" if requested_target and (_semver(requested_target) is not None and _semver(requested_target) <= (_semver(providers["source_version"]) or (0, 0, 0))) else "no_eligible_published_scenario"
             return {"status": "no_update_available", "current_version": providers["source_version"], "requested_target": requested_target or None, "resolved_target": None, "reason": reason, "no_op": True}
@@ -375,6 +389,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         stage, bundle, entrypoint, _rules_path, patch_catalog, zip_catalog = _materialize(record)
         try:
             providers.update({
+                **resume,
                 "target_version": target,
                 "scenario_catalog": str(stage.name) + "/standalone-manifest.json",
                 "patch_catalog": str(patch_catalog) if patch_catalog is not None else None,
@@ -391,6 +406,9 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             from mcd_agent.mautic_upgrade_runtime import admission
             guard = admission(config, value["instance_uid"], providers["run_id"]) if uses_target and record["rules"]["module"]["id"] == "mautic-upgrade" else nullcontext(maintenance)
             with guard as maintenance:
+                if resume:
+                    if resume_context(config, str(value["instance_uid"]), value["resume_from_run"], providers, requested_target) != resume:
+                        raise ScenarioRulesError("upgrade_resume_source_binding_invalid")
                 result = launch(
                     rules=record["rules"], entrypoint=entrypoint, command_inputs=value,
                     providers={"selected_instance": providers, "published_scenario_closure": providers,

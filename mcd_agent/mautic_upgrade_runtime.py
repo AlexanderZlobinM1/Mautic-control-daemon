@@ -18,6 +18,85 @@ def operation_key(run_id):
         ["mautic-upgrade", run_id], separators=(",", ":")).encode()).hexdigest()
 
 
+def resume_context(config, instance_uid, previous_run, providers, requested_target):
+    """Admit finishing an installed target after a recorded source-only success.
+
+    The old operation remains immutable and is never replayed. This deliberately
+    supports the first post-Composer checkpoint only; a partial patch or later
+    lifecycle failure is not inferred safe from a version number.
+    """
+    from mcd_agent.instance_uid import canonical_instance_uid
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(previous_run or "")):
+        raise UpgradeAdmissionError("upgrade_resume_run_invalid")
+    target = requested_target or providers.get("source_version")
+    if (not isinstance(target, str) or not re.fullmatch(r"\d+\.\d+\.\d+", target)
+            or providers.get("source_version") != target or providers.get("install_type") != "composer"):
+        raise UpgradeAdmissionError("upgrade_resume_cached_target_mismatch")
+    conn = connect_state_db(config.state_db_path)
+    try:
+        row = conn.execute("SELECT payload_json FROM runtime_sync WHERE key=?", (operation_key(previous_run),)).fetchone()
+        old = json.loads(row[0]) if row else {}
+    finally:
+        conn.close()
+    if not isinstance(old, dict) or not isinstance(old.get("result"), dict):
+        raise UpgradeAdmissionError("upgrade_resume_previous_operation_invalid")
+    result = old["result"]
+    terminal = result.get("terminal_receipt") or {}
+    maintenance = result.get("maintenance") or {}
+    if not isinstance(terminal, dict) or not isinstance(maintenance, dict):
+        raise UpgradeAdmissionError("upgrade_resume_previous_operation_invalid")
+    uid = canonical_instance_uid(instance_uid)
+    if (old.get("phase") != "terminal" or old.get("operation_id") != previous_run
+            or canonical_instance_uid(old.get("instance_uid", "")) != uid
+            or result.get("status") != "failed" or terminal.get("status") != "failed"
+            or terminal.get("schema") != "mcd-self-hosted-terminal-receipt-v2"
+            or terminal.get("run_id") != previous_run or canonical_instance_uid(terminal.get("instance_uid", "")) != uid
+            or terminal.get("failed_stage") != "catalog_after_source"
+            or terminal.get("error_code") != "mcd_domain_operation_failed"
+            or maintenance.get("admission_restored") is not True
+            or canonical_instance_uid(maintenance.get("instance_uid", "")) != uid
+            or maintenance.get("run_id") != previous_run):
+        raise UpgradeAdmissionError("upgrade_resume_previous_operation_invalid")
+    steps = terminal.get("steps")
+    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict) or steps[0].get("id") != "composer_update":
+        raise UpgradeAdmissionError("upgrade_resume_source_not_complete")
+    source = steps[0].get("result") or {}
+    from pathlib import Path
+    expected_backup = str(Path(providers["project_root"]) / ".mcd" / "upgrade" / previous_run)
+    if (not isinstance(source, dict) or not isinstance(source.get("backup"), dict)
+            or type(source.get("exit_code")) is not int or source["exit_code"] != 0
+            or source["backup"].get("directory") != expected_backup):
+        raise UpgradeAdmissionError("upgrade_resume_source_binding_invalid")
+    context = old.get("upgrade_context")
+    if context is not None and (not isinstance(context, dict) or context.get("target_version") != target
+            or context.get("root") != providers.get("application_root")
+            or context.get("project_root") != providers.get("project_root")):
+        raise UpgradeAdmissionError("upgrade_resume_source_binding_invalid")
+    # The first checkpoint's existing receipt binds the target and confirms no
+    # patch outcome. An engine write intent would mean possible partial source
+    # work and is deliberately outside this narrow completion path.
+    directory = Path(providers["application_root"]) / ".mcd" / "patch-plan-v3"
+    phase_path = directory / (previous_run + ".post_source_install.evidence.json")
+    if (phase_path.resolve() != phase_path or not phase_path.is_file()
+            or phase_path.stat().st_size > 65536):
+        raise UpgradeAdmissionError("upgrade_resume_phase_evidence_unavailable")
+    phase_raw = phase_path.read_bytes()
+    phase = json.loads(phase_raw)
+    if (not isinstance(phase, dict) or phase.get("schema") != "mcd-mautic-patch-operation-v1"
+            or phase.get("status") != "error" or phase.get("operation") != "apply"
+            or phase.get("phase") != "post_source_install" or phase.get("run_id") != previous_run
+            or canonical_instance_uid(phase.get("instance_uid", "")) != uid
+            or phase.get("target_version") != target or phase.get("records") != []
+            or not isinstance(phase.get("selected"), list) or not phase["selected"]
+            or any(not isinstance(item, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{2,95}", item) for item in phase["selected"])
+            or len(set(phase["selected"])) != len(phase["selected"])):
+        raise UpgradeAdmissionError("upgrade_resume_phase_evidence_invalid")
+    engine_run = hashlib.sha256(json.dumps([previous_run, "post_source_install", phase["selected"]], separators=(",", ":")).encode()).hexdigest()
+    if (directory / (engine_run + ".post_source_install.json")).exists():
+        raise UpgradeAdmissionError("upgrade_resume_patch_intent_exists")
+    return {"resume_from_run": previous_run, "resume_after_stage": "composer_update", "target_version": target}
+
+
 def active_context(config, instance_uid, run_id):
     from mcd_agent.instance_uid import canonical_instance_uid
     conn = connect_state_db(config.state_db_path)

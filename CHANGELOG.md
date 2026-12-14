@@ -1,3 +1,7 @@
+## 1.7.112 - 2026-12-14
+- Determine a pending migration independently of unrelated strict namespace-literal history while preserving exact target, alias, duplicate and unknown-data guards. Retain bounded structured migration diagnostics in patch receipts.
+- Support an explicitly declared completion of a recorded successful Composer source step followed by a failed first patch checkpoint, using the existing journal and a new run ID. Preserve the actual cached version, previous receipts and scoped admission; the external scenario owns the remaining lifecycle.
+
 ## 1.7.101 - 2026-12-11
 - Add UID-scoped maintenance through the existing maintenance CLI and scheduler admission boundary. Preserve running tasks, durable queues and neighbors; expose bounded scoped drain observation and ordinary cached state. Clean migration orchestration remains gated on its separate combined acceptance.
 

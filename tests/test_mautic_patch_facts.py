@@ -100,6 +100,26 @@ def test_case_folded_near_match_blocks_instead_of_claiming_pending():
         migration_state([MIGRATION.lower()], MIGRATION)
 
 
+@pytest.mark.parametrize("executed", [False, True])
+def test_unrelated_namespace_literals_do_not_block_exact_target_state(executed):
+    # Original failure shape: 118 exact FQCN rows and two raw-distinct literal
+    # rows duplicating unrelated identities. No row can alias the target.
+    values = [f"Mautic\\Migrations\\Version20240101{index:06d}" for index in range(118)]
+    values += [values[index].replace("\\", "\\\\") for index in range(2)]
+    if executed:
+        values.append(MIGRATION)
+    before, raw_hash = copy.deepcopy(values), digest(values)
+    assert migration_state(values, MIGRATION) == (("executed", 1) if executed else ("pending", 0))
+    assert values == before and digest(values) == raw_hash
+
+
+@pytest.mark.parametrize("exact_present", [False, True])
+def test_namespace_literal_of_target_remains_ambiguous(exact_present):
+    values = ([MIGRATION] if exact_present else []) + [MIGRATION.replace("\\", "\\\\")]
+    with pytest.raises(PatchFactsError, match="target_alias_ambiguous"):
+        migration_state(values, MIGRATION)
+
+
 @pytest.mark.parametrize("field,value", [("table_suffix", "roles;DROP TABLE roles"), ("table_suffix", "../roles")])
 def test_catalog_cannot_supply_sql_or_path_expressions(field, value):
     rows = predicates()

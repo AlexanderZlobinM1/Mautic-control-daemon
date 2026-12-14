@@ -163,3 +163,29 @@ def test_verify_failure_does_not_save_a_mutating_operation_receipt(tmp_path, mon
     result = run(config, instance_uid=installs[0].instance_uid, run_id="verify-failure", operation="verify", reconcile=False)
     assert result["status"] == "error" and result["reason"] == "patch_source_state_ambiguous"
     assert "receipt_persistence" not in result
+
+
+def test_fact_diagnostic_survives_facade_without_exposing_raw_rows(tmp_path, monkeypatch):
+    from mcd_agent.mautic_patch_facts import migration_state, PatchFactsError
+    config, installs = populated(tmp_path, monkeypatch)
+    config.mcc_url = "https://example.invalid"
+    value = catalog_fixture()
+    monkeypatch.setattr("mcd_agent.plugins._fetch_json", lambda *a, **k: value)
+    def fail(*a, **k):
+        migration_state([None], "Mautic\\Migrations\\Version20211209022550")
+    monkeypatch.setattr("mcd_agent.mautic_patch_operation.execute", fail)
+    result = run(config, instance_uid=installs[0].instance_uid, run_id="fact-error", reconcile=False)
+    assert result["reason"] == "fact_migration_encoding_unknown"
+    assert result["diagnostic"]["category"] == "null"
+    assert result["diagnostic"]["rows"] == 1
+    assert "Version20211209022550" not in json.dumps(result)
+    saved = json.loads(Path(result["receipt_path"]).read_bytes())
+    assert saved["diagnostic"] == result["diagnostic"]
+
+
+@pytest.mark.parametrize("raw", ["password=secret", '{"v":2,"secret":"password"}',
+    '{"v":2,"category":"repo.invalid/private?token=secret"}', '[]'])
+def test_fact_diagnostic_rejects_unknown_or_sensitive_fields(raw):
+    from mcd_agent.mautic_patch_operation import _failure_diagnostic
+    reason, diagnostic = _failure_diagnostic(ValueError("fact_migration_encoding_unknown;diagnostic=" + raw))
+    assert reason == "fact_migration_encoding_unknown" and diagnostic is None

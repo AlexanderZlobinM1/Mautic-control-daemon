@@ -15,6 +15,32 @@ from mcd_agent.mautic_patch_plan_v3 import execute
 SCHEMA = "mcd-mautic-patch-operation-v1"
 
 
+def _failure_diagnostic(error):
+    """Forward only the already sanitized migration-observer aggregate."""
+    reason, separator, raw = str(error).partition(";diagnostic=")
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason):
+        return "patch_operation_failed", None
+    if not separator or not reason.startswith("fact_migration_") or len(raw) > 2048:
+        return reason, None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return reason, None
+    counts = {"v", "length", "rows", "same", "fqcn", "legacy", "unknown", "exact",
+              "alias", "literal", "raw_dup", "logical_dup", "unsafe"}
+    categories = {"null", "non_string", "empty", "oversize", "invalid_utf8", "non_ascii",
+                  "whitespace", "legacy_timestamp", "invalid_calendar", "numeric_other", "fqcn",
+                  "repeated_separator", "leading_namespace", "trailing_namespace", "slash_separator",
+                  "unqualified_identifier", "other"}
+    if (not isinstance(value, dict) or set(value) != counts | {"category", "type"}
+            or value.get("v") != 2 or value.get("category") not in categories
+            or value.get("type") not in {"null", "str", "bytes", "bool", "int", "float", "other"}
+            or any(not (type(value[key]) is int and 0 <= value[key] <= 10001
+                        or key == "length" and value[key] is None) for key in counts)):
+        return reason, None
+    return reason, value
+
+
 def _persist_operation_receipt(context, receipt):
     run_id, phase = receipt.get("run_id"), receipt.get("phase")
     if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id)
@@ -51,9 +77,10 @@ def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                     catalog_sha256=catalog_sha256, trigger=trigger, reconcile=reconcile)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             reason = str(exc)
+            code, _diagnostic = _failure_diagnostic(exc)
             return dict(schema=SCHEMA, status="error", operation=operation,
                 instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[],
-                reason=reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason) else "patch_operation_failed")
+                reason=code, error_code=code)
 
 
 def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
@@ -156,8 +183,10 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                 receipt["inventory_reconciliation"] = dict(status="pending", reason=type(exc).__name__)
         return receipt
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error) as exc:
-        reason = str(exc)
-        receipt["reason"] = reason if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason) else "patch_operation_failed"
+        receipt["reason"], diagnostic = _failure_diagnostic(exc)
+        receipt["error_code"] = receipt["reason"]
+        if diagnostic is not None:
+            receipt["diagnostic"] = diagnostic
         evidence = getattr(exc, "evidence", None)
         if isinstance(evidence, dict):
             failure = evidence.get("failure")

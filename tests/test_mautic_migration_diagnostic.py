@@ -11,7 +11,7 @@ TARGET = "Fixture\\Migrations\\Version20211209022550"
     (None, "null"), (42, "non_string"), (True, "non_string"), (b"private", "non_string"),
     ("", "empty"), ("x" * 1025, "oversize"), ("\udcff", "invalid_utf8"), ("privat\u00e9", "non_ascii"),
     (" private", "whitespace"), ("20230229000000", "invalid_calendar"), ("12345", "numeric_other"),
-    ("Secret\\\\Identifier", "repeated_separator"), ("\\Secret\\Identifier", "leading_namespace"),
+    ("Secret" + "\\" * 3 + "Identifier", "repeated_separator"), ("\\Secret\\Identifier", "leading_namespace"),
     ("Secret\\Identifier\\", "trailing_namespace"), ("Secret/Identifier", "slash_separator"),
     ("PrivateIdentifier", "unqualified_identifier"), ("private-value", "other"),
 ])

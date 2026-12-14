@@ -210,7 +210,6 @@ def migration_state(values: list[Any], migration: str) -> tuple[str, int]:
     if len(values) > 10000:
         raise PatchFactsError("fact_migration_storage_limit")
     seen = set()
-    uninterpreted = []
     count = 0
     for value in values:
         if not isinstance(value, str) or not value or len(value) > 1024:
@@ -231,16 +230,14 @@ def migration_state(values: list[Any], migration: str) -> tuple[str, int]:
         tokens = _migration_identity_tokens(value)
         if tokens is None:
             raise _migration_storage_error("fact_migration_encoding_unknown", values, value, migration)
-        # Tokens identify target aliases above, not an unrelated stored-row
-        # identity. Raw-distinct history must not invalidate an exact target.
+        # Tokens only exclude an unrelated target; they never decode a stored
+        # execution identity. Doctrine Version::equals compares exact strings.
+        # A strict namespace literal whose basename cannot alias this target
+        # therefore cannot make that target executed or its absence ambiguous.
+        # Keep the original rows/hash and all target-alias checks above.
         if _NAMESPACE_LITERAL.fullmatch(value):
-            # This is NOT a valid-FQCN/storage-codec assertion. A literal can
-            # establish no execution identity, especially no pending target.
-            uninterpreted.append(value)
             continue
         count += int(value.encode("utf-8") == migration.encode("utf-8"))
-    if uninterpreted and count == 0:
-        raise _migration_storage_error("fact_migration_encoding_unknown", values, uninterpreted[0], migration)
     return ("executed" if count == 1 else "pending"), count
 
 
