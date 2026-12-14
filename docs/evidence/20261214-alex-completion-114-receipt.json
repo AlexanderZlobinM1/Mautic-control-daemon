@@ -1,0 +1,463 @@
+{
+  "binding": {
+    "input_sha256": "3777dc3ac0ea7f4666650875eff34376d23e6329d62a406cf279b6706fd56419",
+    "instance_uid": "alex-personal.sales-snap.ru",
+    "operation_id": "alex-completion-114-20261214"
+  },
+  "maintenance": {
+    "admission": "blocked",
+    "admission_restored": true,
+    "cron_stopped": false,
+    "drain_attempts": 1,
+    "drain_timed_out": false,
+    "drained": true,
+    "instance_uid": "alex-personal.sales-snap.ru",
+    "neighbors_affected": false,
+    "observation_error": "",
+    "processes_killed": false,
+    "run_id": "alex-completion-114-20261214",
+    "running_observation_complete": true,
+    "running_tasks": {
+      "external": 0,
+      "sql": 0,
+      "tracked": 0
+    },
+    "scope": "instance"
+  },
+  "reconciliation": {
+    "plugin_inventory": {
+      "inventory_sha256": "sha256:232d4f551fc46b36657d01690f21d01c6f3b94e5c745504e1abe6713a1c45e0c",
+      "inventory_sync_status": "ok",
+      "last_attempt_at_utc": "2026-12-14T19:30:00Z",
+      "last_error": "",
+      "observed_at_utc": "2026-12-14T19:29:52Z",
+      "retry_count": 0,
+      "scan_error": null,
+      "schema": "mcd-plugin-inventory-sync-v1",
+      "status": "ok"
+    },
+    "status": "ok",
+    "version_cache": {
+      "instances": [
+        {
+          "cache_path": "/opt/mcd/generated/mautic-version/4ba3621bc1b10be7880189a466abb99019c7cdfc453ce8288e5670af292621da.version",
+          "cached": true,
+          "instance_uid": "alex-personal.sales-snap.ru",
+          "name": "alex-personal.sales-snap.ru",
+          "root": "/var/www/alex_personal/public_html",
+          "version": "7.2.4"
+        }
+      ],
+      "status": "ok",
+      "updated": 1
+    }
+  },
+  "requested_target": "7.2.4",
+  "resolved_target": "7.2.4",
+  "runner": {
+    "runner": {
+      "application_root": "/var/www/alex_personal/public_html/docroot",
+      "cache_clear": {
+        "status": "succeeded"
+      },
+      "catalog_revision": "a8619e855c5dc652d64ba2a1f66ce9e60382170a",
+      "catalog_sha256": "16f56284efd069ec1251c5f5535abe9be48ae3cd8981f7dd2e872c1df1e55e9a",
+      "final_version": "7.2.4",
+      "instance_uid": "alex-personal.sales-snap.ru",
+      "inventory_reconciliation": {
+        "status": "pending_mcd"
+      },
+      "mutation_started": true,
+      "patch_outcomes": [
+        {
+          "decision": "applied",
+          "id": "M7-CONTACT-EMAIL-SEARCH-INDEX"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-USER-PREFERENCES-NULL-NORMALIZATION"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-CAMPAIGN-DATE-LOCAL-COMPARISON"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-CONTACT-SEARCH-WILDCARDS"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE"
+        },
+        {
+          "decision": "already",
+          "id": "M7-IMPORT-TAG-DETACH"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-UNSUBSCRIBE-EMAIL-VALIDATION"
+        },
+        {
+          "decision": "applied",
+          "id": "M7-API-MAILER-KEY-NORMALIZATION"
+        },
+        {
+          "decision": "already",
+          "id": "M7-GRAPESJS-COMPOSER-723-724-DIST"
+        }
+      ],
+      "project_root": "/var/www/alex_personal/public_html",
+      "run_id": "alex-completion-114-20261214",
+      "schema": "mcd-self-hosted-terminal-receipt-v2",
+      "selected_patches": [
+        "M7-CONTACT-EMAIL-SEARCH-INDEX",
+        "M7-USER-PREFERENCES-NULL-NORMALIZATION",
+        "M7-CAMPAIGN-DATE-LOCAL-COMPARISON",
+        "M7-CONTACT-SEARCH-WILDCARDS",
+        "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE",
+        "M7-IMPORT-TAG-DETACH",
+        "M7-UNSUBSCRIBE-EMAIL-VALIDATION",
+        "M7-API-MAILER-KEY-NORMALIZATION",
+        "M7-GRAPESJS-COMPOSER-723-724-DIST"
+      ],
+      "source_version": "7.2.4",
+      "status": "succeeded",
+      "steps": [
+        {
+          "id": "composer_update",
+          "result": {
+            "from_run": "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+            "status": "already_completed"
+          }
+        },
+        {
+          "id": "catalog_after_source",
+          "result": {
+            "phases": [
+              "post_source_install"
+            ],
+            "selected_count": 8,
+            "status": "succeeded"
+          }
+        },
+        {
+          "id": "frontend_dependencies",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "29208502de317719857a6a5634379a96986f39012078dc15a670c472a6f1cca2"
+          }
+        },
+        {
+          "id": "catalog_before_assets",
+          "result": {
+            "phases": [
+              "before_asset_generation",
+              "preflight_frontend_assets"
+            ],
+            "selected_count": 9,
+            "status": "succeeded"
+          }
+        },
+        {
+          "id": "frontend_package_patches",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "cc18df6133eb1fcfcc148497c21b47bf3d8793600aaba9fec6014b95987d8895"
+          }
+        },
+        {
+          "id": "mautic_assets_generate",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "b6a8b62501f144dc6aaf50c812c3a0193c27517d46ef4429a9b6dcf30f2e85ba"
+          }
+        },
+        {
+          "id": "assets_install",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "e7a8570d113e9c4f454bceeb06a95a0ad7fb78ce03019a2c5a954a454ffeb1c2"
+          }
+        },
+        {
+          "id": "catalog_before_migrations",
+          "result": {
+            "phases": [
+              "before_doctrine_migrations"
+            ],
+            "selected_count": 9,
+            "status": "succeeded"
+          }
+        },
+        {
+          "id": "mautic_update_finish",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "5db06d8b8cd9a2faf406094d4de1885a51b737fec059ecf2d8e61e3140ea4214"
+          }
+        },
+        {
+          "id": "doctrine_migrations",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "60bdaa556ddf6695f82112373ca3e4c9328afddd51ce16aebeb4cd63938543f1"
+          }
+        },
+        {
+          "id": "catalog_before_background",
+          "result": {
+            "phases": [
+              "before_background_imports",
+              "before_campaign_execution"
+            ],
+            "selected_count": 9,
+            "status": "succeeded"
+          }
+        },
+        {
+          "id": "catalog_before_cache",
+          "result": {
+            "phases": [
+              "before_cache_warmup"
+            ],
+            "selected_count": 9,
+            "status": "succeeded"
+          }
+        },
+        {
+          "id": "cache_clear_final",
+          "result": {
+            "exit_code": 0,
+            "stdout_sha256": "7931a9a7356b949ebd90b0f4a20965237c2120eed20e61b5518ce0d26c38b9e1"
+          }
+        },
+        {
+          "id": "http_health",
+          "result": {
+            "body_sha256": "16b62bc5c56827eb47953c1862f58700f5c7f67ea9747e534725ef62c88d8743",
+            "status": 200
+          }
+        },
+        {
+          "id": "final_version",
+          "result": "7.2.4"
+        }
+      ],
+      "target_version": "7.2.4"
+    },
+    "runner_evidence": {
+      "admission_stage": "typed_cli_completed",
+      "exit_code": 0,
+      "schema": "mcd-self-hosted-runner-evidence-v1",
+      "signal": null,
+      "stderr_bytes": 0,
+      "stderr_preview": "",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_truncated": false,
+      "stdout_bytes": 3599,
+      "stdout_sha256": "2170124299c8dac668d494dd9b5ee08d8935aff7b0d65b749c6b6f479a8c2c0a",
+      "stdout_truncated": false,
+      "timed_out": false
+    },
+    "status": "succeeded"
+  },
+  "scenario": {
+    "catalog_sha256": "23f7c8974eab4a69328614596248155d461ba4c71a0ef4bbc5f21a6f9f099ac2",
+    "entrypoint_sha256": "34bb103da6e39ada203469e89cd82863913b886f67ad432699918d3714236a65",
+    "id": "mautic-upgrade",
+    "manifest_sha256": "38778b6c4d1c6c36ac0e6129cdf84ae58dd33675f149d82818f585d13d8f601f",
+    "revision": "1.0.10",
+    "rules_sha256": "89412c808215ea5a988a1f96499b4d133547a50a18716737a56a9634d491a4f5"
+  },
+  "status": "succeeded",
+  "terminal_receipt": {
+    "application_root": "/var/www/alex_personal/public_html/docroot",
+    "cache_clear": {
+      "status": "succeeded"
+    },
+    "catalog_revision": "a8619e855c5dc652d64ba2a1f66ce9e60382170a",
+    "catalog_sha256": "16f56284efd069ec1251c5f5535abe9be48ae3cd8981f7dd2e872c1df1e55e9a",
+    "final_version": "7.2.4",
+    "instance_uid": "alex-personal.sales-snap.ru",
+    "inventory_reconciliation": {
+      "status": "pending_mcd"
+    },
+    "mutation_started": true,
+    "patch_outcomes": [
+      {
+        "decision": "applied",
+        "id": "M7-CONTACT-EMAIL-SEARCH-INDEX"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-USER-PREFERENCES-NULL-NORMALIZATION"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CAMPAIGN-DATE-LOCAL-COMPARISON"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CONTACT-SEARCH-WILDCARDS"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE"
+      },
+      {
+        "decision": "already",
+        "id": "M7-IMPORT-TAG-DETACH"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-UNSUBSCRIBE-EMAIL-VALIDATION"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-API-MAILER-KEY-NORMALIZATION"
+      },
+      {
+        "decision": "already",
+        "id": "M7-GRAPESJS-COMPOSER-723-724-DIST"
+      }
+    ],
+    "project_root": "/var/www/alex_personal/public_html",
+    "run_id": "alex-completion-114-20261214",
+    "schema": "mcd-self-hosted-terminal-receipt-v2",
+    "selected_patches": [
+      "M7-CONTACT-EMAIL-SEARCH-INDEX",
+      "M7-USER-PREFERENCES-NULL-NORMALIZATION",
+      "M7-CAMPAIGN-DATE-LOCAL-COMPARISON",
+      "M7-CONTACT-SEARCH-WILDCARDS",
+      "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE",
+      "M7-IMPORT-TAG-DETACH",
+      "M7-UNSUBSCRIBE-EMAIL-VALIDATION",
+      "M7-API-MAILER-KEY-NORMALIZATION",
+      "M7-GRAPESJS-COMPOSER-723-724-DIST"
+    ],
+    "source_version": "7.2.4",
+    "status": "succeeded",
+    "steps": [
+      {
+        "id": "composer_update",
+        "result": {
+          "from_run": "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+          "status": "already_completed"
+        }
+      },
+      {
+        "id": "catalog_after_source",
+        "result": {
+          "phases": [
+            "post_source_install"
+          ],
+          "selected_count": 8,
+          "status": "succeeded"
+        }
+      },
+      {
+        "id": "frontend_dependencies",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "29208502de317719857a6a5634379a96986f39012078dc15a670c472a6f1cca2"
+        }
+      },
+      {
+        "id": "catalog_before_assets",
+        "result": {
+          "phases": [
+            "before_asset_generation",
+            "preflight_frontend_assets"
+          ],
+          "selected_count": 9,
+          "status": "succeeded"
+        }
+      },
+      {
+        "id": "frontend_package_patches",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "cc18df6133eb1fcfcc148497c21b47bf3d8793600aaba9fec6014b95987d8895"
+        }
+      },
+      {
+        "id": "mautic_assets_generate",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "b6a8b62501f144dc6aaf50c812c3a0193c27517d46ef4429a9b6dcf30f2e85ba"
+        }
+      },
+      {
+        "id": "assets_install",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "e7a8570d113e9c4f454bceeb06a95a0ad7fb78ce03019a2c5a954a454ffeb1c2"
+        }
+      },
+      {
+        "id": "catalog_before_migrations",
+        "result": {
+          "phases": [
+            "before_doctrine_migrations"
+          ],
+          "selected_count": 9,
+          "status": "succeeded"
+        }
+      },
+      {
+        "id": "mautic_update_finish",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "5db06d8b8cd9a2faf406094d4de1885a51b737fec059ecf2d8e61e3140ea4214"
+        }
+      },
+      {
+        "id": "doctrine_migrations",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "60bdaa556ddf6695f82112373ca3e4c9328afddd51ce16aebeb4cd63938543f1"
+        }
+      },
+      {
+        "id": "catalog_before_background",
+        "result": {
+          "phases": [
+            "before_background_imports",
+            "before_campaign_execution"
+          ],
+          "selected_count": 9,
+          "status": "succeeded"
+        }
+      },
+      {
+        "id": "catalog_before_cache",
+        "result": {
+          "phases": [
+            "before_cache_warmup"
+          ],
+          "selected_count": 9,
+          "status": "succeeded"
+        }
+      },
+      {
+        "id": "cache_clear_final",
+        "result": {
+          "exit_code": 0,
+          "stdout_sha256": "7931a9a7356b949ebd90b0f4a20965237c2120eed20e61b5518ce0d26c38b9e1"
+        }
+      },
+      {
+        "id": "http_health",
+        "result": {
+          "body_sha256": "16b62bc5c56827eb47953c1862f58700f5c7f67ea9747e534725ef62c88d8743",
+          "status": 200
+        }
+      },
+      {
+        "id": "final_version",
+        "result": "7.2.4"
+      }
+    ],
+    "target_version": "7.2.4"
+  }
+}

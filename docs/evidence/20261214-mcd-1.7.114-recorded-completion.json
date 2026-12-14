@@ -1,0 +1,375 @@
+{
+  "schema": "mcd-release-acceptance-evidence-v1",
+  "date": "2026-12-14",
+  "version": "1.7.114",
+  "source_commit": "a05db7b06b8ce1596640206046086b45d0d49604",
+  "canonical_ref": "refs/heads/codex/mcd-1.7.17-plugin-config",
+  "source_remote_readback": "PASS",
+  "scope": "MCD1.7 only; no1.6 modification/release",
+  "problem": "Recorded Composer success was followed by a prewrite patch failure. Completion must retain the original lifecycle source identity while the active cache reports the installed target.",
+  "changes": [
+    "Use exact old phase receipt source_version for the internal active transition; preserve cached_source_version and resume_from_run provenance.",
+    "Reject unknown/conflicting/non-advancing old source versions; keep strict patch engine source-before-target validation.",
+    "External scenario1.0.10 and patch catalog/payloads unchanged."
+  ],
+  "tests": {
+    "full": "3136 passed,72 skipped,150 subtests passed",
+    "focused": "57 passed",
+    "release_regression": "PASS",
+    "linux": {
+      "status": "PASS",
+      "container_id": "24079c4a9841725b3c6f81cd3177916c95f386b9bd5d6153eabe76ecda7feb6a",
+      "private_stage": "/tmp/mcd114-a05db7b0-component-qa",
+      "customer_actions": false,
+      "mautic_db_site_mutation": false,
+      "installed_identity": {
+        "version": "1.7.114",
+        "site_packages": true
+      },
+      "regression": "147 passed in 3.65s",
+      "scenario": "60 passed in 4.29s",
+      "bridge_archive_sha256": "227c25cd312928f96ae92cb0ead888537e48d3abbb902c26add58818be9d6367",
+      "bridge_sha256": "8f92174dda5c5d47874f63f82ff2eb56268eadc2f7fd7ec391196bc1ce1e4cbc"
+    }
+  },
+  "package_proof": {
+    "status": "PASS",
+    "source_commit": "a05db7b06b8ce1596640206046086b45d0d49604",
+    "archive_sha256": "227c25cd312928f96ae92cb0ead888537e48d3abbb902c26add58818be9d6367",
+    "manifest_sha256": "3a2a44ce13c91d6ac772972fd08f962a3f7b93035adcca33cd6ae07b1276a5b2",
+    "wheel_sha256": "9cc399fb7f2c6c29ff0877e1755188c7667c2539bce12465fa0ed15ac504494e",
+    "source_runtime_wheel_files": 224,
+    "all_payload_hashes_verified": true,
+    "source_imports_not_installed": true
+  },
+  "publication": {
+    "actor": "mcd-inbox",
+    "after_hash": "5872a686bde987222dd7c5ee402bae6a40983860af761d2c53310b1c0c908797",
+    "after_revision": 277,
+    "before_hash": "2fd5eec0d2d0f75ba4046a4621d7c174a39ea38fbde281f97960803a955a5b3c",
+    "before_revision": 276,
+    "dry_run": false,
+    "flags": [
+      "dev"
+    ],
+    "host_apply": false,
+    "idempotency_key": "mcd-1.7.114-a05db7b0-original-transition-recovery",
+    "jobs_started": false,
+    "mcd_runtime_unchanged": true,
+    "mutation": true,
+    "noop": false,
+    "package": "mcd-agent-1.7.114.tar.gz",
+    "package_gc": {
+      "errors": 0,
+      "removed": 1
+    },
+    "reason": "user_authorized_migration_identity_and_recorded_completion_fix_20261214",
+    "release_qa": {
+      "package": "mcd-runtime-1.7.114.bridge-qa.json",
+      "sha256": "8f92174dda5c5d47874f63f82ff2eb56268eadc2f7fd7ec391196bc1ce1e4cbc"
+    },
+    "replayed": false,
+    "schema": "mcc-mcd-release-publish-v1",
+    "status": "applied",
+    "version": "1.7.114"
+  },
+  "https": [
+    {
+      "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-agent-1.7.114.tar.gz",
+      "http": 200,
+      "sha256": "227c25cd312928f96ae92cb0ead888537e48d3abbb902c26add58818be9d6367",
+      "size": 2363134
+    },
+    {
+      "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-runtime-1.7.114.bridge-qa.json",
+      "http": 200,
+      "sha256": "8f92174dda5c5d47874f63f82ff2eb56268eadc2f7fd7ec391196bc1ce1e4cbc",
+      "size": 5879
+    }
+  ],
+  "installed_readiness": {
+    "version": "1.7.114",
+    "service": "active",
+    "scenario": {
+      "scenario_id": "mautic-upgrade",
+      "scenario_revision": "1.0.10",
+      "package_path": "/opt/mcd/runtime/scenario/mautic-upgrade/1.0.10/bundle/scenarios/mautic-upgrade.sh",
+      "catalog_path": "/opt/mcd/runtime/scenario/mautic-upgrade/1.0.10/bundle/standalone-manifest.json",
+      "bundle_manifest_path": "/opt/mcd/runtime/scenario/mautic-upgrade/1.0.10/bundle/manifest.json",
+      "catalog_sha256": "23f7c8974eab4a69328614596248155d461ba4c71a0ef4bbc5f21a6f9f099ac2",
+      "bundle_manifest_sha256": "38778b6c4d1c6c36ac0e6129cdf84ae58dd33675f149d82818f585d13d8f601f",
+      "rules_sha256": "89412c808215ea5a988a1f96499b4d133547a50a18716737a56a9634d491a4f5",
+      "runtime_selected": true
+    },
+    "cache": {
+      "source_version": "7.2.4",
+      "install_type": "composer",
+      "application_root": "/var/www/alex_personal/public_html",
+      "mautic_application_root": "/var/www/alex_personal/public_html/docroot",
+      "project_root": "/var/www/alex_personal/public_html"
+    },
+    "resume_context": {
+      "resume_from_run": "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+      "resume_after_stage": "composer_update",
+      "resume_source_version": "7.2.3",
+      "target_version": "7.2.4"
+    }
+  },
+  "linux_cleanup": {
+    "container_id": "24079c4a9841725b3c6f81cd3177916c95f386b9bd5d6153eabe76ecda7feb6a",
+    "private_stage": "/tmp/mcd114-a05db7b0-component-qa",
+    "removed": true,
+    "claim_released": true,
+    "mautic_db_site_changes": false
+  },
+  "previous_failed_control": {
+    "version": "1.7.113",
+    "run_id": "alex-completion-113-20261214",
+    "reason": "upgrade_plan_version_relation_invalid",
+    "source_not_replayed": true,
+    "maintenance_restored": true,
+    "stdout_sha256": "80425dfb5e0e477dd8716b9dd54718d0f19c7aa7b3cbeafb29ec89e1e43692c4"
+  },
+  "acceptance": {
+    "status": "succeeded",
+    "run_id": "alex-completion-114-20261214",
+    "resume_from_run": "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+    "ssh_return_code": 0,
+    "terminal_receipt_file": "20261214-alex-completion-114-receipt.json",
+    "stdout_sha256": "079d2c7cf66e13adec8cf58f45b5603e5e3d0509475bde136e3077b97700b4c0",
+    "stdout_bytes": 9091,
+    "stderr_bytes": 0,
+    "selected": [
+      "M7-CONTACT-EMAIL-SEARCH-INDEX",
+      "M7-USER-PREFERENCES-NULL-NORMALIZATION",
+      "M7-CAMPAIGN-DATE-LOCAL-COMPARISON",
+      "M7-CONTACT-SEARCH-WILDCARDS",
+      "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE",
+      "M7-IMPORT-TAG-DETACH",
+      "M7-UNSUBSCRIBE-EMAIL-VALIDATION",
+      "M7-API-MAILER-KEY-NORMALIZATION",
+      "M7-GRAPESJS-COMPOSER-723-724-DIST"
+    ],
+    "patch_outcomes": [
+      {
+        "decision": "applied",
+        "id": "M7-CONTACT-EMAIL-SEARCH-INDEX"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-USER-PREFERENCES-NULL-NORMALIZATION"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CAMPAIGN-DATE-LOCAL-COMPARISON"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CONTACT-SEARCH-WILDCARDS"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-CAMPAIGN-UPDATE-IMPORT-FAILURE"
+      },
+      {
+        "decision": "already",
+        "id": "M7-IMPORT-TAG-DETACH"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-UNSUBSCRIBE-EMAIL-VALIDATION"
+      },
+      {
+        "decision": "applied",
+        "id": "M7-API-MAILER-KEY-NORMALIZATION"
+      },
+      {
+        "decision": "already",
+        "id": "M7-GRAPESJS-COMPOSER-723-724-DIST"
+      }
+    ],
+    "http_status": 200,
+    "cache_clear": "succeeded",
+    "final_version": "7.2.4",
+    "maintenance_restored": true,
+    "neighbors_affected": false,
+    "composer_replayed": false,
+    "reconciliation": {
+      "plugin_inventory": {
+        "inventory_sha256": "sha256:232d4f551fc46b36657d01690f21d01c6f3b94e5c745504e1abe6713a1c45e0c",
+        "inventory_sync_status": "ok",
+        "last_attempt_at_utc": "2026-12-14T19:30:00Z",
+        "last_error": "",
+        "observed_at_utc": "2026-12-14T19:29:52Z",
+        "retry_count": 0,
+        "scan_error": null,
+        "schema": "mcd-plugin-inventory-sync-v1",
+        "status": "ok"
+      },
+      "status": "ok",
+      "version_cache": {
+        "instances": [
+          {
+            "cache_path": "/opt/mcd/generated/mautic-version/4ba3621bc1b10be7880189a466abb99019c7cdfc453ce8288e5670af292621da.version",
+            "cached": true,
+            "instance_uid": "alex-personal.sales-snap.ru",
+            "name": "alex-personal.sales-snap.ru",
+            "root": "/var/www/alex_personal/public_html",
+            "version": "7.2.4"
+          }
+        ],
+        "status": "ok",
+        "updated": 1
+      }
+    },
+    "runner_evidence": {
+      "admission_stage": "typed_cli_completed",
+      "exit_code": 0,
+      "schema": "mcd-self-hosted-runner-evidence-v1",
+      "signal": null,
+      "stderr_bytes": 0,
+      "stderr_preview": "",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_truncated": false,
+      "stdout_bytes": 3599,
+      "stdout_sha256": "2170124299c8dac668d494dd9b5ee08d8935aff7b0d65b749c6b6f479a8c2c0a",
+      "stdout_truncated": false,
+      "timed_out": false
+    },
+    "argv": [
+      "mcd-cli",
+      "mautic-upgrade",
+      "apply",
+      "--instance-uid",
+      "alex-personal.sales-snap.ru",
+      "--target",
+      "7.2.4",
+      "--resume-from-run",
+      "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+      "--run-id",
+      "alex-completion-114-20261214",
+      "--json",
+      "--config",
+      "/opt/mcd/etc/mcd.toml"
+    ]
+  },
+  "limits": [
+    "Not whole1.7 architectural acceptance or stable/Approved promotion.",
+    "Only the selected customer operation is tested; no fleet acceptance inferred."
+  ],
+  "original_failure": {
+    "job": "2f77a1ce-8767-4e7a-927d-e558bf9cd871",
+    "source": "7.2.3",
+    "target": "7.2.4",
+    "composer_exit_code": 0,
+    "failed_stage": "catalog_after_source",
+    "inner_reason": "fact_migration_encoding_unknown",
+    "phase_sha256": "357aeb363a8fb9e0765287bc909726dbb6c0a89c7288f4d5d17c1a191c979052",
+    "migration_history_modified": false,
+    "patch_payloads_modified": false
+  },
+  "external_scenario": {
+    "version": "1.0.10",
+    "source_commit": "3f84d9a35004c2a1f17c8d8fc7ce2f4ee2bb7ce3",
+    "closure_sha256": "23f7c8974eab4a69328614596248155d461ba4c71a0ef4bbc5f21a6f9f099ac2",
+    "source_owner_notified": true,
+    "owner_thread": "01a17e89-e39e-7ab0-9bd7-e001d44b8d48",
+    "new_revision_for_114": false
+  },
+  "prior_releases": {
+    "1.7.112": {
+      "publication": {
+        "actor": "mcd-inbox",
+        "after_hash": "027efa1a90a57475af0d9207bd3aabda94a51f274ad82d1429e089a1bf9fc645",
+        "after_revision": 275,
+        "before_hash": "2d173a2fdea298f7cdde363ffe8f2564bf38043029d50a9ed7381b3004cb7866",
+        "before_revision": 274,
+        "dry_run": false,
+        "flags": [
+          "dev"
+        ],
+        "host_apply": false,
+        "idempotency_key": "mcd-1.7.112-9941bce1-migration-identity-completion",
+        "jobs_started": false,
+        "mcd_runtime_unchanged": true,
+        "mutation": true,
+        "noop": false,
+        "package": "mcd-agent-1.7.112.tar.gz",
+        "package_gc": {
+          "errors": 0,
+          "removed": 18
+        },
+        "reason": "user_authorized_migration_identity_and_recorded_completion_fix_20261214",
+        "release_qa": {
+          "package": "mcd-runtime-1.7.112.bridge-qa.json",
+          "sha256": "2cf561258746496d3ca838556b263309833d0d78c01b2da8a850946ae0f47a6e"
+        },
+        "replayed": false,
+        "schema": "mcc-mcd-release-publish-v1",
+        "status": "applied",
+        "version": "1.7.112"
+      },
+      "https": [
+        {
+          "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-agent-1.7.112.tar.gz",
+          "http": 200,
+          "sha256": "f8588ce51f8789d674cc94f957dfc0be8e2bcd31a108dc82e9b236335e3b71a2",
+          "size": 2362892
+        },
+        {
+          "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-runtime-1.7.112.bridge-qa.json",
+          "http": 200,
+          "sha256": "2cf561258746496d3ca838556b263309833d0d78c01b2da8a850946ae0f47a6e",
+          "size": 5882
+        }
+      ]
+    },
+    "1.7.113": {
+      "publication": {
+        "actor": "mcd-inbox",
+        "after_hash": "2fd5eec0d2d0f75ba4046a4621d7c174a39ea38fbde281f97960803a955a5b3c",
+        "after_revision": 276,
+        "before_hash": "027efa1a90a57475af0d9207bd3aabda94a51f274ad82d1429e089a1bf9fc645",
+        "before_revision": 275,
+        "dry_run": false,
+        "flags": [
+          "dev"
+        ],
+        "host_apply": false,
+        "idempotency_key": "mcd-1.7.113-e4c420da-cached-application-recovery",
+        "jobs_started": false,
+        "mcd_runtime_unchanged": true,
+        "mutation": true,
+        "noop": false,
+        "package": "mcd-agent-1.7.113.tar.gz",
+        "package_gc": {
+          "errors": 0,
+          "removed": 1
+        },
+        "reason": "user_authorized_migration_identity_and_recorded_completion_fix_20261214",
+        "release_qa": {
+          "package": "mcd-runtime-1.7.113.bridge-qa.json",
+          "sha256": "057fb551ea9b42bf91bf7a24787f461c2ec39e8ef08dfa9f981ddbd6c27d4521"
+        },
+        "replayed": false,
+        "schema": "mcc-mcd-release-publish-v1",
+        "status": "applied",
+        "version": "1.7.113"
+      },
+      "https": [
+        {
+          "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-agent-1.7.113.tar.gz",
+          "http": 200,
+          "sha256": "1675d4c813f39e2a4928337e2cb05db5ce05cf7ec14a1c9ac786ebb92650e50b",
+          "size": 2362879
+        },
+        {
+          "url": "https://servercontrol.sales-snap.com/mauticctl/mcd/mcd-runtime-1.7.113.bridge-qa.json",
+          "http": 200,
+          "sha256": "057fb551ea9b42bf91bf7a24787f461c2ec39e8ef08dfa9f981ddbd6c27d4521",
+          "size": 5879
+        }
+      ]
+    }
+  }
+}
