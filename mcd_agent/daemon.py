@@ -16326,6 +16326,7 @@ class _PriorityTaskExecutor:
         with self._guard:
             return float(self._last_started.get(key, 0.0) or 0.0)
 
+    @_scheduler_runtime_serialized
     @instance_admission_gate(blocked=lambda: False)
     def launch(
         self,
@@ -18836,6 +18837,7 @@ def _running_entities_stuck_for(
     return count
 
 
+@_scheduler_runtime_serialized
 def _submit_if_slot(
     *,
     config: AgentConfig,
@@ -18856,6 +18858,9 @@ def _submit_if_slot(
     stdout_path: str = "",
     stderr_path: str = "",
 ) -> bool:
+    # Wait for the host runtime queue before taking the instance fence.
+    # Otherwise another root's queue work can keep this root's maintenance
+    # admission busy even though no selected-root work has been admitted.
     # The shared fence closes the check-then-spawn window with an upgrade
     # process holding the exclusive maintenance fence. A daemon restart or a
     # late scheduler tick therefore skips admission instead of racing the

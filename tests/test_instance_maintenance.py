@@ -68,6 +68,57 @@ def test_running_process_continues_during_focused_pause(scope):
         process.terminate();process.wait(timeout=5)
 
 
+@pytest.mark.parametrize('lane', ['ordinary', 'priority'])
+def test_scheduler_waiting_for_runtime_queue_does_not_hold_instance_admission(scope, monkeypatch, lane):
+    import threading
+    cfg, (selected, neighbor) = scope
+    waiting = threading.Event()
+    queue_lock = threading.RLock()
+    main_thread = threading.get_ident()
+
+    class ObservedQueueLock:
+        def __enter__(self):
+            if threading.get_ident() != main_thread:
+                waiting.set()
+            return queue_lock.__enter__()
+
+        def __exit__(self, *args):
+            return queue_lock.__exit__(*args)
+
+    monkeypatch.setattr(daemon, '_SCHEDULER_RUNTIME_LOCK', ObservedQueueLock())
+    outcomes, errors = [], []
+    def dispatch():
+        try:
+            if lane == 'ordinary':
+                result = daemon._submit_if_slot(config=cfg, store=object(), running={},
+                    root=selected.root, task_type='segment', entity_id=1, args=['fixture'],
+                    timeout_sec=60, max_parallel_for_type=1)
+            else:
+                result = daemon._PriorityTaskExecutor().launch(cfg, root=selected.root,
+                    task_type='segment_priority', entity_id=1, args=['fixture'],
+                    interval_sec=1, max_parallel=1)
+            outcomes.append(result)
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=dispatch)
+    try:
+        with queue_lock:
+            worker.start()
+            assert waiting.wait(2), 'scheduler did not reach runtime queue'
+            # Work for another root can hold the host queue. It must not
+            # prevent this root's maintenance transition before any spawn.
+            enabled = instance_maintenance(cfg, selected, action='on', operation_id='upgrade')
+            assert enabled['active']
+            assert not instance_maintenance(cfg, neighbor)['active']
+    finally:
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert errors == []
+    assert outcomes == [False]  # Recheck the selected root after the queue wait.
+    instance_maintenance(cfg, selected, action='off', expected_operation_id='upgrade')
+
+
 def test_binding_and_corrupt_state_fail_closed_before_other_scope_changes(scope):
     cfg,(selected,neighbor)=scope
     with pytest.raises(InstanceMaintenanceError,match='binding_mismatch'):
