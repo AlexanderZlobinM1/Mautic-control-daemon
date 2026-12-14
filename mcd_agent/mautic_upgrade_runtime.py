@@ -94,7 +94,13 @@ def resume_context(config, instance_uid, previous_run, providers, requested_targ
     engine_run = hashlib.sha256(json.dumps([previous_run, "post_source_install", phase["selected"]], separators=(",", ":")).encode()).hexdigest()
     if (directory / (engine_run + ".post_source_install.json")).exists():
         raise UpgradeAdmissionError("upgrade_resume_patch_intent_exists")
-    return {"resume_from_run": previous_run, "resume_after_stage": "composer_update", "target_version": target}
+    original = phase.get("source_version")
+    if (not isinstance(original, str) or not re.fullmatch(r"\d+\.\d+\.\d+", original)
+            or tuple(map(int, original.split("."))) >= tuple(map(int, target.split(".")))
+            or context is not None and context.get("source_version") != original):
+        raise UpgradeAdmissionError("upgrade_resume_source_version_unproven")
+    return {"resume_from_run": previous_run, "resume_after_stage": "composer_update",
+            "resume_source_version": original, "target_version": target}
 
 
 def active_context(config, instance_uid, run_id):

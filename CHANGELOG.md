@@ -1,3 +1,6 @@
+## 1.7.114 - 2026-12-14
+- Bind the original source version from the verified failed checkpoint to the internal patch lifecycle when completing an installed target. Preserve actual cached version, strict transition validation and previous operation evidence.
+
 ## 1.7.113 - 2026-12-14
 - Read the recovery phase journal from the cached Mautic application root, independently of the Composer project/admission root. Preserve exact UID/target/operation binding and refuse partial patch write intents.
 

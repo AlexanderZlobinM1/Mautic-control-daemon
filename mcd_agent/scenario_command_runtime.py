@@ -245,7 +245,7 @@ def _run_once(config: Any, record: Mapping[str, Any], value: Mapping[str, Any], 
         conn.close()
 
 
-def _bind_upgrade_context(config, record, value, providers, target):
+def _bind_upgrade_context(config, record, value, providers, target, *, resume=None):
     """Enrich the existing execution intent; do not create another registry."""
     policy = record["rules"].get("execution")
     if record["rules"]["module"]["id"] != "mautic-upgrade" or policy is None:
@@ -262,9 +262,12 @@ def _bind_upgrade_context(config, record, value, providers, target):
             if (saved.get("phase") != "started" or saved.get("instance_uid") != value["instance_uid"]
                     or saved.get("operation_id") != operation_id):
                 raise ScenarioRulesError("scenario_upgrade_execution_intent_mismatch")
-            saved["upgrade_context"] = {"source_version": providers["source_version"],
+            saved["upgrade_context"] = {"source_version": resume["resume_source_version"] if resume else providers["source_version"],
                 "target_version": target, "root": providers["application_root"],
                 **{name: providers[name] for name in ("project_root", "console_relative_path", "php_bin", "run_as_user") if name in providers}}
+            if resume:
+                saved["upgrade_context"].update(resume_from_run=resume["resume_from_run"],
+                    cached_source_version=providers["source_version"])
             conn.execute("UPDATE runtime_sync SET payload_json=?,updated_at=? WHERE key=?",
                 (json.dumps(saved), time.time(), key))
     finally:
@@ -385,7 +388,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             reason = "downgrade_forbidden" if requested_target and (_semver(requested_target) is not None and _semver(requested_target) <= (_semver(providers["source_version"]) or (0, 0, 0))) else "no_eligible_published_scenario"
             return {"status": "no_update_available", "current_version": providers["source_version"], "requested_target": requested_target or None, "resolved_target": None, "reason": reason, "no_op": True}
         if uses_target and record["rules"]["module"]["id"] == "mautic-upgrade":
-            _bind_upgrade_context(config, record, value, providers, target)
+            _bind_upgrade_context(config, record, value, providers, target, resume=resume)
         stage, bundle, entrypoint, _rules_path, patch_catalog, zip_catalog = _materialize(record)
         try:
             providers.update({

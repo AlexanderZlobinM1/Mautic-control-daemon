@@ -19,6 +19,11 @@ MCD's `resume_after_stage=composer_update` fact, skips that completed source ste
 and runs the unchanged patch/lifecycle/cache-clear/health/version stages through
 MCD. It preserves the current cached source version; no version is fabricated.
 Existing patch gates determine already/pending state and remain mandatory.
+The bound old phase receipt also proves the original source version. MCD retains
+that version only as the lifecycle transition identity for the internal patch
+engine; the active inventory and scenario still report the installed target.
+A missing, conflicting or non-advancing original transition is rejected. The
+patch engine's normal strict source-before-target validation is unchanged.
 
 This is a narrow completion route over the existing operation journal, not a
 general rollback/replay mechanism or a new runner. Default Composer/ZIP upgrade
