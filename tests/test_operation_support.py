@@ -207,6 +207,66 @@ def test_local_defaults_and_receipt_follow_verified_local_cache_without_central_
     assert collect_operation_support(cfg)["operations"] == []
 
 
+def test_executable_path_default_resolves_alternatives_symlink(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from test_scenario_generic_execution import _bundle
+
+    cfg, directory, _root, _count, _job = _bundle(tmp_path, monkeypatch)
+    real = tmp_path / "real-runner"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o700)
+    linked = tmp_path / "runner-bin"
+    linked.symlink_to(real)
+
+    row = record(tmp_path)
+    row["rules"]["command"]["inputs"]["optional"] = [
+        {"name": "runner_bin", "flag": "--runner-bin", "type": "path"},
+    ]
+    policy_path = __import__("pathlib").Path(row["catalog_path"]).parent / "runtime-policy.json"
+    policy_path.write_text(json.dumps({
+        "schema": "mcc-scenario-input-defaults-v1",
+        "values": {"runner_bin": str(linked)},
+    }), encoding="utf-8")
+    policy_ref = {"path": policy_path.name, "sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
+                  "size": policy_path.stat().st_size}
+    catalog = __import__("pathlib").Path(row["catalog_path"])
+    catalog.write_text(json.dumps({"files": [policy_ref], "publication": {"input_defaults": policy_ref}}))
+    row["catalog_sha256"] = hashlib.sha256(catalog.read_bytes()).hexdigest()
+
+    result = collect_operation_support(cfg, native=[], scenarios=[row])
+    assert result["errors"] == [], result
+    assert result["operations"][0]["context"]["input_defaults"] == {"runner_bin": str(real)}
+
+
+def test_non_executable_path_default_is_rejected(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from test_scenario_generic_execution import _bundle
+
+    cfg, directory, _root, _count, _job = _bundle(tmp_path, monkeypatch)
+    not_executable = tmp_path / "not-executable"
+    not_executable.write_text("data\n", encoding="utf-8")
+    row = record(tmp_path)
+    row["rules"]["command"]["inputs"]["optional"] = [
+        {"name": "runner_bin", "flag": "--runner-bin", "type": "path"},
+    ]
+    policy_path = __import__("pathlib").Path(row["catalog_path"]).parent / "runtime-policy.json"
+    policy_path.write_text(json.dumps({
+        "schema": "mcc-scenario-input-defaults-v1",
+        "values": {"runner_bin": str(not_executable)},
+    }), encoding="utf-8")
+    policy_ref = {"path": policy_path.name, "sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
+                  "size": policy_path.stat().st_size}
+    catalog = __import__("pathlib").Path(row["catalog_path"])
+    catalog.write_text(json.dumps({"files": [policy_ref], "publication": {"input_defaults": policy_ref}}))
+    row["catalog_sha256"] = hashlib.sha256(catalog.read_bytes()).hexdigest()
+
+    result = collect_operation_support(cfg, native=[], scenarios=[row])
+    assert result["operations"] == []
+    assert result["errors"] == ["operation_support_scenario_handler_invalid"]
+
+
 def test_package_defaults_cannot_override_instance_or_job_identity(tmp_path):
     import hashlib
     import json

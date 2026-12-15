@@ -174,7 +174,16 @@ def _local_context(record: Mapping[str, Any]) -> dict[str, Any]:
         for name, value in policy["values"].items():
             if name not in declarations or name in reserved or re.search(r"(?:password|secret|token|private_key)", name, re.I):
                 raise ValueError("operation_support_context_invalid")
-            defaults[name] = _typed(value, declarations[name]["type"])
+            declared_type = declarations[name]["type"]
+            # Published scenario defaults may point at an alternatives-managed
+            # executable (for example /usr/bin/mysql -> /usr/bin/mariadb).
+            # Normalize only executable path inputs before the final typed
+            # binding.  Directory/socket paths retain the strict no-symlink
+            # contract, and missing/non-executable targets fail closed.
+            if declared_type == "path" and name.endswith("_bin"):
+                from mcd_agent.scenario_context import _normalize_runtime_executable
+                value = _normalize_runtime_executable(value)
+            defaults[name] = _typed(value, declared_type)
     receipt = rules.get("receipt") or {}
     if len(json.dumps(receipt)) > 16384:
         raise ValueError("operation_support_context_invalid")
