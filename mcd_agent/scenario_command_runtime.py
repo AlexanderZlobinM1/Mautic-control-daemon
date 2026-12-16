@@ -379,7 +379,9 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             scope_options = {"include_retired": True,
                 "expected_root": value[inventory_scope["expected_root"].removeprefix("command.inputs.")],
                 "expected_domain": value[inventory_scope["expected_domain"].removeprefix("command.inputs.")]}
-        providers = provide(config, str(value["instance_uid"]), required_fields=fields, **scope_options) if fields else {}
+        providers = {}
+        if fields or inventory_scope is not None:
+            providers = provide(config, str(value["instance_uid"]), required_fields=fields, **scope_options)
         _check_applicability(record["rules"], providers)
         requested_target = str(value.get("target") or "")
         resume = {}

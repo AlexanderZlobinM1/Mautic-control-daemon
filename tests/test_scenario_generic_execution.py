@@ -447,11 +447,14 @@ def test_legacy_unpinned_url_does_not_hide_existing_preinstalled_command(tmp_pat
     assert runtime.execute(job,config=cfg)['status']=='succeeded'
 
 
-def test_caller_only_rules_do_not_require_a_current_inventory_instance(tmp_path, monkeypatch):
+@pytest.mark.parametrize('label_source', ['command.inputs.label', 'runtime.config_file'])
+def test_pre_registration_rules_do_not_require_a_current_inventory_instance(tmp_path, monkeypatch, label_source):
     cfg, directory, root, count, job = _bundle(tmp_path, monkeypatch)
+    cfg.config_file_path = str(tmp_path / 'mcd.toml')
     rules_path = directory / 'rules.json'
     rules = json.loads(rules_path.read_bytes())
     rules['context']['bindings']['application_root'] = 'command.inputs.expected_root'
+    rules['context']['bindings']['label'] = label_source
     raw = json.dumps(rules).encode()
     rules_path.write_bytes(raw)
     reference = dict(file='rules.json', sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
@@ -469,6 +472,8 @@ def test_caller_only_rules_do_not_require_a_current_inventory_instance(tmp_path,
     result = runtime.execute(job, config=cfg)
     assert result['status'] == 'succeeded', result
     assert result['binding']['instance_uid'] == job['input']['instance_uid']
+    expected_label = cfg.config_file_path if label_source == 'runtime.config_file' else job['input']['label']
+    assert result['terminal_receipt']['scope']['label'] == expected_label
     assert count.read_text() == '1'
     assert runtime.execute(job, config=cfg)['no_replay']
     assert count.read_text() == '1'

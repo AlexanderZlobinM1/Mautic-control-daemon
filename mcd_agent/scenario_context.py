@@ -13,8 +13,9 @@ from mcd_agent.scenario_rules import ScenarioRulesError
 
 def required_provider_fields(rules: Any) -> set[str]:
     expressions = rules.get("context", {}).get("bindings", {}).values()
+    # The command runtime supplies its own config path before registration.
     fields = {part.split(".")[-1] for expression in expressions for part in expression.split("|")
-              if part.split(".")[0] in {"selected_instance", "runtime"}}
+              if part.split(".")[0] in {"selected_instance", "runtime"} and part != "runtime.config_file"}
     fields.update(condition["from"].split(".")[-1]
                   for condition in (rules.get("applicability") or {}).get("conditions", []))
     if any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|")):
