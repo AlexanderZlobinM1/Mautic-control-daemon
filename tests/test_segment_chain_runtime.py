@@ -49,6 +49,7 @@ class SegmentChainRuntimeTests(unittest.TestCase):
     def _run_ordinary_static_overlap(
         self,
         *,
+        mautic_major: int = 7,
         static_state: dict[str, object],
         candidate_ids: list[int],
         parents: dict[str, list[int]],
@@ -74,7 +75,7 @@ class SegmentChainRuntimeTests(unittest.TestCase):
                 {
                     "schema": "mcd-segment-dispatch-context-v1",
                     "root": root,
-                    "mautic_major": 7,
+                    "mautic_major": int(mautic_major),
                     "updated_at": now,
                     "parents_by_child": parents,
                     "children_by_parent": children,
@@ -498,8 +499,9 @@ class SegmentChainRuntimeTests(unittest.TestCase):
             children={"57": [69]},
         )
         self.assertEqual(launched, 1)
-        self.assertEqual(captured[0][captured[0].index("-i") + 1], "70")
-        self.assertEqual(list(ring), [69])
+        # A pending super-priority worker does not block ordinary work.
+        self.assertEqual(captured[0][captured[0].index("-i") + 1], "69")
+        self.assertEqual(list(ring), [70])
 
         done_static, _added, _started = reconcile_state(
             None,
@@ -514,7 +516,7 @@ class SegmentChainRuntimeTests(unittest.TestCase):
             children={"57": [69]},
         )
         self.assertEqual(launched, 1)
-        self.assertIn("--exclude=57", captured[0])
+        self.assertNotIn("--exclude=57", captured[0])
 
         failed_static, _added, _started = reconcile_state(
             None,
@@ -528,10 +530,71 @@ class SegmentChainRuntimeTests(unittest.TestCase):
             parents={"69": [57]},
             children={"57": [69]},
         )
-        self.assertEqual(launched, 0)
-        self.assertEqual(captured, [])
-        self.assertEqual(ordinary["errors"], [69])
+        self.assertEqual(launched, 1)
+        self.assertEqual(captured[0][captured[0].index("-i") + 1], "69")
+        self.assertEqual(ordinary["errors"], [])
         self.assertEqual(list(ring), [])
+
+    def test_m6_ordinary_lane_is_independent_from_super_priority(self) -> None:
+        """A Mautic 6 ordinary claim ignores the separate super lane."""
+
+        pending_static, _added, _started = reconcile_state(
+            None,
+            plans={SUPER_PRIORITY: [57], PRIORITY: []},
+            now_ts=100.0,
+        )
+        pending_static["lanes"][SUPER_PRIORITY]["claimed"] = [57]
+        pending_static["lanes"][SUPER_PRIORITY]["running"] = [57]
+
+        launched, captured, _ordinary, ring = self._run_ordinary_static_overlap(
+            mautic_major=6,
+            static_state=pending_static,
+            candidate_ids=[69],
+            parents={"69": [57]},
+            children={"57": [69]},
+        )
+
+        self.assertEqual(launched, 1)
+        self.assertEqual(captured[0][captured[0].index("-i") + 1], "69")
+        self.assertEqual(list(ring), [])
+
+    def test_super_round_finishes_with_an_ordinary_claim_lost(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mcd-super-independent-") as temp_dir:
+            root = str(Path(temp_dir) / "root")
+            Path(root).mkdir()
+            store = TaskStore(str(Path(temp_dir) / "state.db"))
+            self.addCleanup(store.close)
+            now = time.time()
+            ordinary = daemon.RunningTask(
+                row_id=0, root=root, task_key=daemon._task_key(root, "segment", 69),
+                task_type="segment", entity_id=69, command_str="ordinary-worker",
+                timeout_sec=60, attempts=1, started_at=now - 300, pid=49001,
+            )
+            ordinary.row_id = store.add_running(ordinary)
+            running = {ordinary.task_key: ordinary}
+            popens = {}
+            with patch.object(daemon, "_segment_super_priority_args", return_value=["/bin/sh", "-c", "exit 0"]):
+                launched = daemon._dispatch_segment_super_priority_lane(
+                    config=self._config(), store=store, running=running, popens=popens,
+                    root=root, super_ring=deque(), candidates_by_root={root: [57]},
+                    next_tick_by_root={}, cycle_id_by_root={}, cluster_cron_allowed=True, now_ts=now,
+                )
+            self.assertEqual(launched, 1)
+            super_key = daemon._task_key(root, "segment_super_priority", 57)
+            self.assertEqual(popens[super_key].wait(timeout=5), 0)
+            with patch.object(daemon, "_is_pid_alive", return_value=False):
+                stats = daemon._reconcile_running_state(store=store, running=running, popens=popens)
+                self.assertEqual(stats["lost_pid"], 1)
+                self.assertEqual(stats["kept"], 1)
+                self.assertIn(super_key, popens)
+                daemon._monitor_running(config=self._config(), store=store, running=running, popens=popens)
+            self.assertEqual(running, {})
+            self.assertEqual(store.running_rows(), [])
+            result = store.get_runtime_sync(daemon._segment_super_priority_cycle_key(root))
+            self.assertEqual(result["completed_ids"], [57])
+            self.assertEqual(result["failed_ids"], [])
+            self.assertEqual(daemon._segment_runtime_marker_load(store, root, 57), {})
+            self.assertEqual(daemon._segment_native_covered_ids(store, root), set())
 
 
 if __name__ == "__main__":

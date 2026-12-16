@@ -101,6 +101,36 @@ class ExternalTaskAdmissionTests(unittest.TestCase):
         self.assertEqual(len(observed), 2)
         self.assertEqual([row["entity_id"] for row in observed], [92, 93])
 
+    def test_super_child_is_not_adopted_as_ordinary_work(self) -> None:
+        root = "/var/www/client"
+        task_type = "segment_super_priority"
+        ownership = {
+            "MCD_TASK_ROOT": root,
+            "MCD_TASK_TYPE": task_type,
+            "MCD_TASK_ENTITY_ID": "92",
+            "MCD_TASK_KEY": daemon._task_key(root, task_type, 92),
+        }
+        tracked = [{"pid": 4200, "root": root, "task_type": task_type, "entity_id": 92}]
+        command = f"php {root}/bin/console mautic:segments:update -i"
+        ps = SimpleNamespace(returncode=0, stdout=f"4201 3 {command} 92\n4202 2 {command} 93\n")
+        with patch.object(subprocess, "run", return_value=ps), patch.object(
+            daemon, "_pid_cmdline_args", return_value=[]
+        ), patch.object(
+            daemon, "_pid_process_identity",
+            side_effect=lambda pid: {"pid": pid, "session_id": 4200 if pid == 4201 else 4202},
+        ), patch.object(daemon, "_pid_mcd_ownership", return_value={}):
+            rows = daemon.list_external_runtime_task_summaries(
+                [root], tracked_tasks=tracked, tracked_pids={4200},
+            )
+        self.assertEqual([(row["task_type"], row["entity_id"]) for row in rows], [("segment", 93)])
+        with patch.object(subprocess, "run", return_value=ps), patch.object(
+            daemon, "_pid_cmdline_args", return_value=[]
+        ), patch.object(daemon, "_pid_process_identity", side_effect=lambda pid: {"pid": pid}), patch.object(
+            daemon, "_pid_mcd_ownership", side_effect=lambda pid: ownership if pid == 4201 else {},
+        ):
+            rows = daemon.list_external_runtime_task_summaries([root])
+        self.assertEqual({(row["task_type"], row["entity_id"]) for row in rows}, {(task_type, 92), ("segment", 93)})
+
     def test_sequential_batch_child_is_discovered_under_tracked_parent(self) -> None:
         root = "/var/www/client"
         parent = RunningTask(

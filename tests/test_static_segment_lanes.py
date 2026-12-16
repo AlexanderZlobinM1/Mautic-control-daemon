@@ -502,7 +502,7 @@ class StaticSegmentLaneTests(unittest.TestCase):
         self.assertEqual(pending, {57})
         store.close()
 
-    def test_ordinary_lane_inherits_only_successful_static_coverage_and_bounded_outcome(self) -> None:
+    def test_ordinary_lane_is_independent_from_super_priority_coverage_and_outcome(self) -> None:
         store = daemon.TaskStore(":memory:")
         root = "/var/www/m7/three-lanes"
         static_state, _added, _started = reconcile_state(
@@ -521,7 +521,7 @@ class StaticSegmentLaneTests(unittest.TestCase):
                 static_state=static_state,
                 lane_name="ordinary",
             ),
-            {57, 58},
+            {58},
         )
         failed, pending = _segment_static_dependency_outcome(
             static_state,
@@ -543,7 +543,7 @@ class StaticSegmentLaneTests(unittest.TestCase):
             parents_by_child=parents,
         )
         self.assertEqual(failed, set())
-        self.assertEqual(pending, {57})
+        self.assertEqual(pending, set())
 
         static_state["lanes"][SUPER_PRIORITY]["claimed"] = []
         static_state["lanes"][SUPER_PRIORITY]["running"] = []
@@ -554,8 +554,94 @@ class StaticSegmentLaneTests(unittest.TestCase):
             entity_id=69,
             parents_by_child=parents,
         )
-        self.assertEqual(failed, {57})
+        self.assertEqual(failed, set())
         self.assertEqual(pending, set())
+        store.close()
+
+    def test_super_priority_terminal_receipt_does_not_close_ordinary_cycle(self) -> None:
+        store = daemon.TaskStore(":memory:")
+        root = "/var/www/m7/independent-contours"
+        cycle, _added, _started = daemon._segment_cycle_sync(
+            store,
+            root=root,
+            planned_ids=[57],
+            never_built_ids=[],
+            running_ids=[],
+            excluded_ids=[],
+            now_ts=100.0,
+        )
+        self.assertIn(57, daemon._segment_cycle_pending_order(cycle))
+        static_state, _added, _started = reconcile_state(
+            None,
+            plans={SUPER_PRIORITY: [57, 58], PRIORITY: []},
+            now_ts=100.0,
+        )
+        store.put_runtime_sync(daemon._static_lane_state_key(root), static_state)
+        _on_start, on_complete = daemon._make_static_segment_callbacks(
+            store=store,
+            root=root,
+            task_type="segment_super_priority",
+            lane_name=SUPER_PRIORITY,
+            segment_id=58,
+            chain_ids=(58, 57),
+            started_at=100.0,
+            command_str="native-super-closure",
+            timeout_sec=60,
+            segment_dispatch_wakeup=threading.Event(),
+            max_attempts=3,
+        )
+        on_complete(0)
+        current = store.get_runtime_sync(daemon._segment_cycle_key(root))
+        self.assertIn(57, daemon._segment_cycle_pending_order(current))
+        self.assertNotIn(57, current.get("done", []))
+        self.assertEqual(
+            daemon._segment_native_covered_ids(store, root),
+            set(),
+        )
+        store.close()
+
+    def test_lost_super_priority_worker_closes_only_its_static_claim(self) -> None:
+        store = daemon.TaskStore(":memory:")
+        root = "/var/www/m7/lost-super"
+        static_state, _added, _started = reconcile_state(
+            None,
+            plans={SUPER_PRIORITY: [57], PRIORITY: []},
+            now_ts=100.0,
+        )
+        static_state, claimed = claim_item(
+            static_state,
+            lane=SUPER_PRIORITY,
+            entity_id=57,
+            blocked_ids=set(),
+            globally_running_ids=set(),
+            now_ts=100.1,
+        )
+        self.assertTrue(claimed)
+        static_state = mark_running(static_state, lane=SUPER_PRIORITY, entity_id=57, now_ts=100.2)
+        store.put_runtime_sync(daemon._static_lane_state_key(root), static_state)
+        task = daemon.RunningTask(
+            row_id=0,
+            root=root,
+            task_key=f"{root}|segment_super_priority|57",
+            task_type="segment_super_priority",
+            entity_id=57,
+            command_str="mautic:segments:update -i 57",
+            timeout_sec=60,
+            attempts=1,
+            started_at=100.0,
+            pid=1234,
+        )
+        daemon._static_lane_terminal_for_task(
+            store,
+            task,
+            success=False,
+            note="external_process_lost",
+            now_ts=101.0,
+        )
+        lane = store.get_runtime_sync(daemon._static_lane_state_key(root))["lanes"][SUPER_PRIORITY]
+        self.assertEqual(lane["claimed"], [])
+        self.assertEqual(lane["running"], [])
+        self.assertEqual(lane["errors"], [57])
         store.close()
 
     def test_static_success_reconciles_preexisting_frozen_ordinary_parent(self) -> None:
@@ -586,7 +672,8 @@ class StaticSegmentLaneTests(unittest.TestCase):
         )
         on_complete(0)
         reconciled = store.get_runtime_sync(daemon._segment_cycle_key(root))
-        self.assertIn(57, reconciled["done"])
+        # Super-priority does not terminalize the independent ordinary cycle.
+        self.assertNotIn(57, reconciled["done"])
         self.assertNotIn(58, reconciled["done"])
         self.assertNotIn(59, reconciled["done"])
         self.assertNotIn(57, daemon._segment_cycle_pending_order(reconciled, excluded_ids=[57]))
@@ -717,7 +804,8 @@ class StaticSegmentLaneTests(unittest.TestCase):
         self.assertIn(57, daemon._segment_cycle_pending_order(retry_two))
         on_complete(0)
         succeeded = store.get_runtime_sync(daemon._segment_cycle_key(root))
-        self.assertIn(57, succeeded.get("done", []))
+        # A successful super closure is not ordinary-cycle coverage.
+        self.assertNotIn(57, succeeded.get("done", []))
         self.assertNotIn(57, succeeded.get("errors", []))
         store.close()
 
@@ -756,7 +844,8 @@ class StaticSegmentLaneTests(unittest.TestCase):
         on_complete(1)
         on_complete(1)
         failed_cycle = store.get_runtime_sync(daemon._segment_cycle_key(root))
-        self.assertIn(57, failed_cycle.get("errors", []))
+        # Super-priority failure is local to the static lane.
+        self.assertNotIn(57, failed_cycle.get("errors", []))
         self.assertNotIn(57, failed_cycle.get("done", []))
         failed_static = store.get_runtime_sync(daemon._static_lane_state_key(root))
         self.assertIn(57, failed_static["lanes"][SUPER_PRIORITY]["errors"])

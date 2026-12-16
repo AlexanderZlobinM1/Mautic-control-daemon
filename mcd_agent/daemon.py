@@ -4022,8 +4022,10 @@ def _mark_segment_finished(root: str, segment_id: int | None, now_ts: float | No
     _SEGMENT_FINISHED_AT[(str(root), sid)] = float(now_ts or time.time())
 
 
-def _segment_runtime_marker_key(root: str, entity_id: int) -> str:
+def _segment_runtime_marker_key(root: str, entity_id: int, task_type: str = "segment") -> str:
     digest = hashlib.sha1(str(root or "").encode("utf-8")).hexdigest()[:24]
+    if task_type == "segment_super_priority":
+        return f"{_SEGMENT_RUNTIME_MARKER_PREFIX}{digest}:super:{int(entity_id)}"
     return f"{_SEGMENT_RUNTIME_MARKER_PREFIX}{digest}:{int(entity_id)}"
 
 
@@ -4031,6 +4033,7 @@ def _segment_runtime_marker_load(
     store: "TaskStore",
     root: str,
     entity_id: int | None,
+    task_type: str = "segment",
 ) -> dict[str, object]:
     if entity_id is None:
         return {}
@@ -4040,8 +4043,13 @@ def _segment_runtime_marker_load(
         return {}
     if sid <= 0 or not hasattr(store, "get_runtime_sync"):
         return {}
-    raw = store.get_runtime_sync(_segment_runtime_marker_key(root, sid))
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    raw = store.get_runtime_sync(_segment_runtime_marker_key(root, sid, task_type))
+    if not isinstance(raw, Mapping):
+        return {}
+    # Old agents wrote their super marker under the ordinary key.
+    if raw.get("task_type") == "segment_super_priority" and task_type != "segment_super_priority":
+        return {}
+    return dict(raw)
 
 
 def _segment_runtime_marker_write(
@@ -4066,8 +4074,12 @@ def _segment_runtime_marker_write(
         return
     if not hasattr(store, "get_runtime_sync") or not hasattr(store, "put_runtime_sync"):
         return
-    marker = _segment_runtime_marker_load(store, task.root, task.entity_id)
-    cycle_state = store.get_runtime_sync(_segment_cycle_key(task.root))
+    marker = _segment_runtime_marker_load(store, task.root, task.entity_id, task.task_type)
+    cycle_state = (
+        store.get_runtime_sync(_segment_cycle_key(task.root))
+        if task.task_type != "segment_super_priority"
+        else None
+    )
     marker.update(
         {
             "schema": _SEGMENT_RUNTIME_MARKER_SCHEMA,
@@ -4102,7 +4114,7 @@ def _segment_runtime_marker_write(
         marker["terminal_at"] = float(now_ts)
         if note:
             marker["terminal_note"] = str(note)[:500]
-    store.put_runtime_sync(_segment_runtime_marker_key(task.root, int(task.entity_id)), marker)
+    store.put_runtime_sync(_segment_runtime_marker_key(task.root, int(task.entity_id), task.task_type), marker)
 
 
 def _segment_runtime_marker_orphan_active(
@@ -4121,7 +4133,7 @@ def _segment_runtime_marker_orphan_active(
 
     if task.task_type not in _SEGMENT_RUNTIME_TASK_TYPES or task.entity_id is None:
         return False
-    marker = _segment_runtime_marker_load(store, task.root, task.entity_id)
+    marker = _segment_runtime_marker_load(store, task.root, task.entity_id, task.task_type)
     if str(marker.get("status") or "").strip().lower() != "running":
         return False
     try:
@@ -4140,7 +4152,7 @@ def _segment_runtime_marker_orphan_active(
     if not marker.get("lost_at"):
         marker["lost_at"] = float(lost_at)
         marker["updated_at"] = float(now_ts)
-        store.put_runtime_sync(_segment_runtime_marker_key(task.root, int(task.entity_id)), marker)
+        store.put_runtime_sync(_segment_runtime_marker_key(task.root, int(task.entity_id), task.task_type), marker)
     return float(now_ts) - lost_at <= max(1, int(grace_sec or 1))
 
 
@@ -5423,6 +5435,7 @@ def _segment_cycle_active_evidence(
             or task.entity_id is None
             or int(task.entity_id) not in active_ids
             or task.task_type not in _SEGMENT_RUNTIME_TASK_TYPES
+            or task.task_type == "segment_super_priority"
         ):
             continue
         marker = _segment_runtime_marker_load(store, root, int(task.entity_id))
@@ -5443,7 +5456,7 @@ def _segment_cycle_active_evidence(
         if str(row.get("root") or "") != root:
             continue
         task_type = str(row.get("task_type") or "")
-        if task_type not in _SEGMENT_RUNTIME_TASK_TYPES:
+        if task_type not in _SEGMENT_RUNTIME_TASK_TYPES or task_type == "segment_super_priority":
             continue
         try:
             sid = int(row.get("entity_id") or 0)
@@ -6373,16 +6386,19 @@ def _static_lane_runtime_evidence(
                     pass
             if (int(sid), task_type) in store_candidates:
                 evidence["taskstore_active"] = True
-            if any((int(sid), candidate_type) in store_candidates for candidate_type in ("segment", "segment_sql")):
+            if lane_name == _SEGMENT_PRIORITY_LANE and any(
+                (int(sid), candidate_type) in store_candidates for candidate_type in ("segment", "segment_sql")
+            ):
                 evidence["taskstore_active"] = True
 
             candidate = running_candidates.get((int(sid), task_type))
-            if candidate is None:
+            if candidate is None and lane_name == _SEGMENT_PRIORITY_LANE:
                 candidate = running_candidates.get((int(sid), "segment"))
-            marker = _segment_runtime_marker_load(store, root, int(sid))
+            marker = _segment_runtime_marker_load(store, root, int(sid), task_type)
             chain_payload = _segment_chain_runtime_load(store, root, int(sid))
             if (
-                chain_payload.get("schema") == _SEGMENT_CHAIN_RUNTIME_SCHEMA
+                lane_name == _SEGMENT_PRIORITY_LANE
+                and chain_payload.get("schema") == _SEGMENT_CHAIN_RUNTIME_SCHEMA
                 and str(chain_payload.get("status") or "").strip().lower()
                 in {"admitting", "running"}
                 and _segment_cycle_marker_process_live(chain_payload)
@@ -6513,6 +6529,13 @@ def _static_lane_successful_coverage_ids(
     )
 
 
+def _ordinary_priority_lane(static_state: Mapping[str, object] | None) -> Mapping[str, object]:
+    """Return the static settings and claims that participate in the ordinary ring."""
+    lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else None
+    priority = lanes.get(_SEGMENT_PRIORITY_LANE) if isinstance(lanes, Mapping) else None
+    return priority if isinstance(priority, Mapping) else {}
+
+
 def _segment_successful_coverage_ids(
     store: "TaskStore",
     *,
@@ -6522,16 +6545,9 @@ def _segment_successful_coverage_ids(
 ) -> set[int]:
     """Return successful native coverage inherited by the current lane.
 
-    Ownership is ordered: super-priority is stronger than priority, and both
-    static lanes are stronger than the ordinary segment ring.  The ordinary
-    ring may use its current ordinary-cycle native receipt, while a static
-    lane must not inherit that receipt: static lanes intentionally start a
-    fresh independent cycle on every tick.  Reusing an ordinary-cycle
-    ``native_coverage`` receipt there would turn every later super-priority
-    tick into a no-op after the first successful run.  Static lanes therefore
-    use only successful receipts from the current static cycle (their own
-    lane and stronger static lanes); the ordinary ring still receives the
-    cross-lane native coverage below.
+    Ordinary work can reuse its own cycle's coverage and the existing
+    priority handoff. Super-priority does not use or contribute to ordinary
+    coverage. A fresh super-priority round needs its own execution evidence.
     """
 
     lane_text = str(lane_name)
@@ -6555,7 +6571,12 @@ def _segment_successful_coverage_ids(
     if lane_text == _SEGMENT_PRIORITY_LANE:
         stronger_names = (_SEGMENT_SUPER_PRIORITY_LANE,)
     elif lane_text == "ordinary":
-        stronger_names = (_SEGMENT_SUPER_PRIORITY_LANE, _SEGMENT_PRIORITY_LANE)
+        # The ordinary lane is an independent execution contour.  A static
+        # super-priority receipt must never close or suppress ordinary work;
+        # otherwise a successful (or stale) static worker becomes a hidden
+        # ordinary-cycle terminal transition.  The legacy priority lane still
+        # owns its explicit stronger-lane handoff below.
+        stronger_names = (_SEGMENT_PRIORITY_LANE,)
     else:
         stronger_names = ()
     for stronger_name in stronger_names:
@@ -6579,7 +6600,10 @@ def _segment_static_dependency_outcome(
     if lane_text == _SEGMENT_PRIORITY_LANE:
         stronger_names = (_SEGMENT_SUPER_PRIORITY_LANE,)
     elif lane_text == "ordinary":
-        stronger_names = (_SEGMENT_SUPER_PRIORITY_LANE, _SEGMENT_PRIORITY_LANE)
+        # Ordinary and super-priority are independent lanes.  In particular,
+        # a pending/lost/failed super worker cannot block an ordinary item.
+        # Ordinary native dependency ordering is handled by its own cycle.
+        stronger_names = (_SEGMENT_PRIORITY_LANE,)
     else:
         return set(), set()
     lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
@@ -6654,28 +6678,8 @@ def _static_lane_mark_dependency_failed(
             note=note,
             now_ts=time.time(),
         )
-    cycle_state = store.get_runtime_sync(_segment_cycle_key(root)) or {}
-    if not isinstance(cycle_state, Mapping):
-        return
-    cycle_id = str(cycle_state.get("cycle_id") or "").strip()
-    ordinary_ids = set(
-        _normalize_segment_ids(
-            [*(cycle_state.get("items") or []), *(cycle_state.get("follow_up") or [])]
-        )
-    )
-    for entity_id in normalized:
-        if int(entity_id) not in ordinary_ids:
-            continue
-        _segment_cycle_terminal(
-            store,
-            root=root,
-            entity_id=int(entity_id),
-            success=False,
-            note=note,
-            now_ts=time.time(),
-            expected_cycle_id=cycle_id,
-        )
-        _mark_segment_finished(root, int(entity_id), now_ts=time.time())
+    # A static dependency failure is terminal only for the static lane that
+    # owns it.  It must not poison an ordinary cycle with the same segment ID.
 
 
 def _static_lane_terminal(
@@ -6705,6 +6709,51 @@ def _static_lane_terminal(
         _ORDINARY_REFILL_WAKEUP.set()
 
 
+def _static_lane_terminal_for_task(
+    store: "TaskStore",
+    task: "RunningTask",
+    *,
+    success: bool,
+    note: str | None,
+    now_ts: float,
+) -> None:
+    """Reconcile a static worker without touching the ordinary contour.
+
+    Static workers are tracked in a separate durable lane.  The generic
+    process monitor also sees them, so every loss/timeout/identity mismatch
+    must close that lane claim explicitly.  In particular, an
+    ``external_released`` worker is not success, but leaving its static claim
+    in ``running`` makes the super lane appear permanently pending and lets
+    old cross-lane dependency logic block ordinary work.
+    """
+
+    if task.task_type != "segment_super_priority" or task.entity_id is None or task.child_process:
+        return
+    _segment_super_priority_cycle_update(
+        store,
+        task.root,
+        task.entity_id,
+        outcome="success" if success else "failure",
+        note=note or "",
+        task_started_at=task.started_at,
+    )
+    key = _static_lane_state_key(task.root)
+    with _SEGMENT_STATIC_LANE_LOCK:
+        state = store.get_runtime_sync(key) or {}
+        lane = (state.get("lanes") or {}).get(_SEGMENT_SUPER_PRIORITY_LANE, {})
+        active = set(_normalize_segment_ids(lane.get("claimed"))) | set(_normalize_segment_ids(lane.get("running")))
+        if task.entity_id in active:
+            _static_lane_terminal(
+                store,
+                root=task.root,
+                lane=_SEGMENT_SUPER_PRIORITY_LANE,
+                entity_id=task.entity_id,
+                success=success,
+                note=note,
+                now_ts=now_ts,
+            )
+
+
 def _static_lane_terminalize_native_covered(
     store: "TaskStore",
     *,
@@ -6725,17 +6774,6 @@ def _static_lane_terminalize_native_covered(
     if not normalized:
         return
     now_ts = time.time()
-    cycle_state = store.get_runtime_sync(_segment_cycle_key(str(root))) or {}
-    cycle_id = str(cycle_state.get("cycle_id") or "").strip() if isinstance(cycle_state, Mapping) else ""
-    ordinary_ids = (
-        set(
-            _normalize_segment_ids(
-                [*(cycle_state.get("items") or []), *(cycle_state.get("follow_up") or [])]
-            )
-        )
-        if isinstance(cycle_state, Mapping)
-        else set()
-    )
     for entity_id in normalized:
         _static_lane_terminal(
             store,
@@ -6746,17 +6784,9 @@ def _static_lane_terminalize_native_covered(
             note=note,
             now_ts=now_ts,
         )
-        if int(entity_id) in ordinary_ids:
-            _segment_cycle_terminal(
-                store,
-                root=root,
-                entity_id=int(entity_id),
-                success=True,
-                note=note,
-                now_ts=now_ts,
-                expected_cycle_id=cycle_id,
-            )
-        _mark_segment_finished(root, int(entity_id), now_ts=now_ts)
+        # Static lane completion is intentionally private to that lane.  The
+        # ordinary cycle has its own receipt and must not be synthetic-done by
+        # a static no-op/coverage transition.
 
 
 def _make_static_segment_callbacks(
@@ -6924,12 +6954,11 @@ def _make_static_segment_callbacks(
                     note=note,
                     now_ts=terminal_at,
                 )
-                # A static closure can own a parent that was already admitted
-                # in the frozen ordinary cycle before the ownership graph was
-                # refreshed. Reconcile that durable assignment from the
-                # actual success/error receipt; never synthetic-done it during
-                # planning and never leave the excluded parent pending.
-                if int(chain_id) in callback_ordinary_ids:
+                # The legacy priority lane may reconcile a parent admitted
+                # before its ownership graph was refreshed.  Super-priority
+                # is deliberately independent from ordinary work: its
+                # terminal receipt must never close an ordinary-cycle item.
+                if callback_lane != _SEGMENT_SUPER_PRIORITY_LANE and int(chain_id) in callback_ordinary_ids:
                     _segment_cycle_terminal(
                         store,
                         root=callback_root,
@@ -6939,20 +6968,22 @@ def _make_static_segment_callbacks(
                         now_ts=terminal_at,
                         expected_cycle_id=callback_cycle_id,
                     )
-                _mark_segment_finished(callback_root, int(chain_id), now_ts=terminal_at)
+                if callback_lane != _SEGMENT_SUPER_PRIORITY_LANE:
+                    _mark_segment_finished(callback_root, int(chain_id), now_ts=terminal_at)
         if success:
-            # Static Mautic 7 closures are also native traversal receipts.
-            # Persist the successful owner coverage so a later ordinary or
-            # weaker static root can reuse the same parent with --exclude
-            # instead of rebuilding it.  The helper is a no-op for Mautic 6.
-            _segment_native_coverage_record(
-                store,
-                root=callback_root,
-                entity_id=callback_owner_id,
-                success=True,
-                now_ts=terminal_at,
-                executed_ids=callback_native_command_ids,
-            )
+            # Only the legacy priority lane participates in the existing
+            # stronger-lane handoff.  Super-priority coverage is private to
+            # its own lane and must not be written into ordinary-cycle
+            # native coverage.
+            if callback_lane != _SEGMENT_SUPER_PRIORITY_LANE:
+                _segment_native_coverage_record(
+                    store,
+                    root=callback_root,
+                    entity_id=callback_owner_id,
+                    success=True,
+                    now_ts=terminal_at,
+                    executed_ids=callback_native_command_ids,
+                )
         _segment_chain_runtime_write(
             store,
             root=callback_root,
@@ -9958,18 +9989,13 @@ def _scheduler_important_root_has_launchable_work(
     blocked_ids = set(_normalize_segment_ids(context.get("blocked_ids")))
     static_ids = set(_normalize_segment_ids(context.get("static_configured_ids")))
     static_ids.update(_normalize_segment_ids(context.get("static_owned_ids")))
-    static_ids.update(_normalize_segment_ids(context.get("static_active_ids")))
     try:
         static_state = store.get_runtime_sync(_static_lane_state_key(str(root))) or {}
     except Exception:
         static_state = {}
-    lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
-    if isinstance(lanes, Mapping):
-        for lane_payload in lanes.values():
-            if isinstance(lane_payload, Mapping):
-                static_ids.update(_normalize_segment_ids(lane_payload.get("items")))
-                static_ids.update(_normalize_segment_ids(lane_payload.get("claimed")))
-                static_ids.update(_normalize_segment_ids(lane_payload.get("running")))
+    priority_lane = _ordinary_priority_lane(static_state)
+    for field in ("items", "claimed", "running"):
+        static_ids.update(_normalize_segment_ids(priority_lane.get(field)))
 
     pending_order = _segment_cycle_pending_order(cycle)
     for candidate in pending_order:
@@ -15249,6 +15275,11 @@ def list_external_runtime_task_summaries(
         return []
 
     tracked = {int(x) for x in (tracked_pids or set()) if int(x) > 0}
+    tracked_super = {
+        int(row["pid"])
+        for row in tracked_tasks or []
+        if row.get("task_type") == "segment_super_priority" and row.get("pid") in tracked
+    }
     tracked_keys: set[tuple[str, str, int | None]] = set()
     for row in tracked_tasks or []:
         tracked_root = str(row.get("root") or "").strip()
@@ -15331,6 +15362,23 @@ def list_external_runtime_task_summaries(
             continue
 
         entity_id = _extract_mautic_task_entity_id(cmdline_args, command_idx + 1)
+        ownership = _pid_mcd_ownership(pid)
+        identity = _pid_process_identity(pid)
+        if task_type == "segment":
+            # A sudo wrapper can strip the ownership environment from PHP.
+            # Its supervised super child still belongs to the same process
+            # tree and must not be re-admitted as an ordinary segment.
+            if identity.get("session_id") in tracked_super or identity.get("parent_process_id") in tracked_super:
+                continue
+            super_type = "segment_super_priority"
+            if (
+                entity_id is not None
+                and ownership.get("MCD_TASK_ROOT") == root
+                and ownership.get("MCD_TASK_TYPE") == super_type
+                and ownership.get("MCD_TASK_ENTITY_ID") == str(entity_id)
+                and ownership.get("MCD_TASK_KEY") == _task_key(root, super_type, entity_id)
+            ):
+                task_type = super_type
         if (root, task_type, entity_id) in tracked_keys:
             continue
         logical_key = (root, task_type, entity_id)
@@ -15349,9 +15397,9 @@ def list_external_runtime_task_summaries(
             "started_at": float(now_ts - max(0, elapsed_sec)),
             "command_str": _CMD_SEP.join(str(x) for x in cmdline_args if str(x or "").strip()),
             "external": True,
-            "mcd_ownership": _pid_mcd_ownership(pid),
+            "mcd_ownership": ownership,
         }
-        candidate.update(_pid_process_identity(pid))
+        candidate.update(identity)
         previous = rows_by_logical_key.get(logical_key)
         # A sudo/flock/php tree can expose multiple matching console processes.
         # They are one logical Mautic task; retain the oldest observed process
@@ -15544,6 +15592,7 @@ def _sync_external_running_tasks_unfenced(
             "root": t.root,
             "task_type": t.task_type,
             "entity_id": t.entity_id,
+            "pid": t.pid,
         }
         for t in running.values()
         if not bool(getattr(t, "external", False))
@@ -16622,12 +16671,19 @@ def _segment_super_priority_cycle_update(
     *,
     outcome: str,
     note: str = "",
+    task_started_at: float | None = None,
 ) -> None:
     """Persist a terminal receipt for one member of the current minute ring."""
 
     try:
         current = store.get_runtime_sync(_segment_super_priority_cycle_key(root)) or {}
         if not isinstance(current, Mapping):
+            return
+        if task_started_at is not None and (
+            current.get("status") != "active"
+            or int(segment_id) not in _normalize_segment_ids(current.get("planned_ids"))
+            or float(current.get("started_at") or 0) > task_started_at
+        ):
             return
         payload = dict(current)
         field = "completed_ids" if str(outcome) == "success" else "failed_ids"
@@ -19677,6 +19733,13 @@ def _monitor_running(
             _segment_runtime_marker_write(store, task, status="stale", now_ts=now, note=note)
             if int(getattr(task, "row_id", 0) or 0) > 0:
                 store.finish(task.row_id, state="lost", rc=None, note=note)
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note=note,
+                now_ts=now,
+            )
             external_watchdog.pop(key, None)
             running.pop(key, None)
             popens.pop(key, None)
@@ -19770,6 +19833,13 @@ def _monitor_running(
 
         if int(getattr(task, "row_id", 0) or 0) > 0:
             store.finish(task.row_id, state="lost", rc=None, note=note)
+        _static_lane_terminal_for_task(
+            store,
+            task,
+            success=False,
+            note=note,
+            now_ts=now,
+        )
         if task.manual_request_id is not None:
             store.finish_manual_request(task.manual_request_id, "lost", note)
         external_watchdog.pop(key, None)
@@ -20012,6 +20082,13 @@ def _monitor_running(
         recovery_note = "recovered_stale:completed_evidence"
         _segment_runtime_marker_write(store, task, status="terminal", now_ts=now, note=recovery_note)
         store.finish(task.row_id, state="done", rc=0, note=recovery_note)
+        _static_lane_terminal_for_task(
+            store,
+            task,
+            success=True,
+            note=recovery_note,
+            now_ts=now,
+        )
         _scheduler_reconciliation_receipt(
             store,
             task,
@@ -20149,6 +20226,13 @@ def _monitor_running(
                             now_ts=now,
                             note="recovered:external_completed",
                         )
+                        if int(getattr(task, "row_id", 0) or 0) > 0:
+                            store.finish(
+                                task.row_id,
+                                state="done",
+                                rc=0,
+                                note="recovered:external_completed",
+                            )
                         _scheduler_reconciliation_receipt(
                             store,
                             task,
@@ -20157,7 +20241,16 @@ def _monitor_running(
                             note="recovered:external_completed",
                             evidence={**evidence, "pid_alive": True},
                         )
-                        _mark_segment_finished(task.root, task.entity_id, now_ts=now)
+                        if task.task_type == "segment_super_priority":
+                            _static_lane_terminal_for_task(
+                                store,
+                                task,
+                                success=True,
+                                note="recovered:external_completed",
+                                now_ts=now,
+                            )
+                        elif task.task_type not in _STATIC_SEGMENT_TASK_TYPES:
+                            _mark_segment_finished(task.root, task.entity_id, now_ts=now)
                         segment_watchdog.pop(key, None)
                         super_watchdog.pop(key, None)
                         running.pop(key, None)
@@ -20177,6 +20270,13 @@ def _monitor_running(
                         now_ts=now,
                         note="recovered:external_completed",
                     )
+                    if int(getattr(task, "row_id", 0) or 0) > 0:
+                        store.finish(
+                            task.row_id,
+                            state="done",
+                            rc=0,
+                            note="recovered:external_completed",
+                        )
                     _scheduler_reconciliation_receipt(
                         store,
                         task,
@@ -20185,8 +20285,31 @@ def _monitor_running(
                         note="recovered:external_completed",
                         evidence={**evidence, "pid_alive": alive},
                     )
-                    _mark_segment_finished(task.root, task.entity_id, now_ts=now)
+                    if task.task_type in _STATIC_SEGMENT_TASK_TYPES:
+                        _static_lane_terminal_for_task(
+                            store,
+                            task,
+                            success=True,
+                            note="recovered:external_completed",
+                            now_ts=now,
+                        )
+                    else:
+                        _mark_segment_finished(task.root, task.entity_id, now_ts=now)
                 else:
+                    if int(getattr(task, "row_id", 0) or 0) > 0:
+                        store.finish(
+                            task.row_id,
+                            state="lost",
+                            rc=None,
+                            note="external_process_lost",
+                        )
+                    _static_lane_terminal_for_task(
+                        store,
+                        task,
+                        success=False,
+                        note="external_process_lost",
+                        now_ts=now,
+                    )
                     _scheduler_reconciliation_receipt(
                         store,
                         task,
@@ -20267,24 +20390,12 @@ def _monitor_running(
                         outcome="success" if rc == 0 else "failure",
                         note="" if rc == 0 else (f"exit_{rc}" if rc is not None else "spawn_or_exit"),
                     )
-                if task.task_type == "segment_super_priority" and task.entity_id is not None:
-                    _segment_super_priority_cycle_update(
+                if task.task_type == "segment_super_priority":
+                    _static_lane_terminal_for_task(
                         store,
-                        task.root,
-                        int(task.entity_id),
-                        outcome="success" if rc == 0 else "failure",
-                        note="" if rc == 0 else (f"exit_{rc}" if rc is not None else "spawn_or_exit"),
-                    )
-                    # Retire any durable claim left by the pre-1.6.74 static
-                    # scheduler.  New rounds are owned by the dedicated
-                    # minute worker and no longer use this legacy lane state.
-                    _static_lane_terminal(
-                        store,
-                        root=task.root,
-                        lane=_SEGMENT_SUPER_PRIORITY_LANE,
-                        entity_id=int(task.entity_id),
-                        success=bool(rc == 0),
-                        note=None if rc == 0 else "segment_super_priority_failed",
+                        task,
+                        success=rc == 0,
+                        note=None if rc == 0 else f"exit_{rc}",
                         now_ts=now,
                     )
                 if rc == 0 and task.task_type == "import":
@@ -20356,6 +20467,13 @@ def _monitor_running(
                 note="scheduler_error" if task.task_type in _SEGMENT_RUNTIME_TASK_TYPES else loss_note,
             )
             store.finish(task.row_id, state="lost", rc=None, note=loss_note)
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note=loss_note,
+                now_ts=now,
+            )
             _scheduler_reconciliation_receipt(
                 store,
                 task,
@@ -20485,20 +20603,19 @@ def _monitor_running(
             _kill_pid(task.pid, config.segment_kill_grace_sec)
             _segment_runtime_marker_write(store, task, status="terminal", now_ts=now, note="killed_by_timeout")
             store.finish(task.row_id, state="timeout", rc=None, note="killed_by_timeout")
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note="killed_by_timeout",
+                now_ts=now,
+            )
             if task.task_type == "campaign_super_priority" and task.entity_id is not None:
                 _campaign_super_priority_cycle_update(
                     store,
                     task.root,
                     int(task.entity_id),
                     outcome="watchdog",
-                    note="killed_by_timeout",
-                )
-            if task.task_type == "segment_super_priority" and task.entity_id is not None:
-                _segment_super_priority_cycle_update(
-                    store,
-                    task.root,
-                    int(task.entity_id),
-                    outcome="failure",
                     note="killed_by_timeout",
                 )
             progress_watchdog.pop(key, None)
@@ -20558,6 +20675,13 @@ def _monitor_running(
                     max(0.0, elapsed),
                 )
             store.finish(task.row_id, state="lost", rc=None, note=loss_note)
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note=loss_note,
+                now_ts=now,
+            )
             _scheduler_reconciliation_receipt(
                 store,
                 task,
@@ -20705,6 +20829,15 @@ def _reconcile_running_state(
         stats["shadow_replaced"] = int(shadow.get("replaced", 0) or 0)
     except Exception:
         pass
+    # The lifecycle monitor owns the exit status while this daemon holds
+    # the matching Popen. A finished child can already be absent from ps
+    # when reconciliation takes its snapshot. Preserve the actual exit code.
+    supervised_rows = {
+        task.row_id
+        for key, task in list(running.items())
+        if task.task_type in {"segment", "segment_super_priority"}
+        and getattr(popens.get(key), "pid", None) == task.pid
+    }
     rows = store.running_rows()
     stats["tracked_total"] = len(rows)
     row_keys = {str(row.get("task_key") or "") for row in rows if str(row.get("task_key") or "")}
@@ -20780,6 +20913,9 @@ def _reconcile_running_state(
 
     for row in rows:
         task = _running_task_from_row(row)
+        if task.row_id in supervised_rows:
+            stats["kept"] += 1
+            continue
         if task.task_type == "campaign_native_fallback" and (
             _fallback_local_waiter(task) or store.get_runtime_sync(_fallback_recovery_key(task))
         ):
@@ -20800,6 +20936,13 @@ def _reconcile_running_state(
             )
             _segment_runtime_marker_write(store, task, status="terminal", now_ts=time.time(), note=loss_note)
             store.finish(task.row_id, state="lost", rc=None, note=loss_note)
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note=loss_note,
+                now_ts=time.time(),
+            )
             _receipt(task, loss_note, "pid_missing")
             _detach(task)
             stats["lost_pid"] += 1
@@ -20817,6 +20960,13 @@ def _reconcile_running_state(
             )
             _segment_runtime_marker_write(store, task, status="terminal", now_ts=time.time(), note=loss_note)
             store.finish(task.row_id, state="lost", rc=None, note=loss_note)
+            _static_lane_terminal_for_task(
+                store,
+                task,
+                success=False,
+                note=loss_note,
+                now_ts=time.time(),
+            )
             _receipt(task, loss_note, "pid_command_mismatch")
             _detach(task)
             stats["lost_cmd"] += 1
@@ -21748,6 +21898,10 @@ def run_loop(
 
         if task.entity_id is None or task.task_type not in _SEGMENT_RUNTIME_TASK_TYPES:
             return {}
+        if task.task_type == "segment_super_priority":
+            # Segment timestamps are shared by all writers; they cannot
+            # prove that this particular super-priority worker completed.
+            return _external_segment_process_liveness_signal(task.pid)
         chain_ids = _segment_chain_entity_ids(store, task.root, int(task.entity_id))
         sid = int(task.entity_id)
         db_cfg = db_configs_by_root.get(str(task.root))
@@ -22282,24 +22436,15 @@ def run_loop(
             segment_parents_by_root[root] = dependency_parents
             static_excluded = set(static_configured)
             persisted_static_state = store.get_runtime_sync(_static_lane_state_key(root)) or {}
-            persisted_static_lanes = (
-                persisted_static_state.get("lanes")
-                if isinstance(persisted_static_state, Mapping)
-                else {}
-            )
-            if isinstance(persisted_static_lanes, Mapping):
-                for lane_payload in persisted_static_lanes.values():
-                    if isinstance(lane_payload, Mapping):
-                        static_excluded.update(_normalize_segment_ids(lane_payload.get("items")))
+            static_excluded.update(_normalize_segment_ids(_ordinary_priority_lane(persisted_static_state).get("items")))
             static_plans = _build_static_segment_lane_plans(
-                super_priority_ids=_segment_super_priority_effective_setting(config, inst),
+                super_priority_ids=[],
                 priority_ids=_segment_priority_effective_setting(config, inst),
                 parents_by_child=dependency_parents,
                 children_by_parent=dependency_children,
                 mautic_major=int(getattr(inst, "mautic_major", 0) or 0),
             )
-            for lane_ids in static_plans.values():
-                static_excluded.update(int(sid) for sid in lane_ids if int(sid) > 0)
+            static_excluded.update(static_plans[_SEGMENT_PRIORITY_LANE])
 
             previous_baseline = state.get("baseline") if state.get("baseline_ready") else {}
             previous_baseline = previous_baseline if isinstance(previous_baseline, Mapping) else {}
@@ -22414,12 +22559,9 @@ def run_loop(
             blocked_ids = failure_blocked | logical_blocked
             static_state = store.get_runtime_sync(_static_lane_state_key(root)) or {}
             static_active: set[int] = set()
-            lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
-            if isinstance(lanes, Mapping):
-                for lane in lanes.values():
-                    if isinstance(lane, Mapping):
-                        static_active.update(_normalize_segment_ids(lane.get("claimed")))
-                        static_active.update(_normalize_segment_ids(lane.get("running")))
+            priority_lane = _ordinary_priority_lane(static_state)
+            static_active.update(_normalize_segment_ids(priority_lane.get("claimed")))
+            static_active.update(_normalize_segment_ids(priority_lane.get("running")))
             sql_ids = set(segment_sql_active_sets.get(root, set())) | set(segment_sql_long_active_sets.get(root, set()))
             import_targets: set[int] = set()
             for targets in _import_monitor_target_segment_ids(
@@ -22821,11 +22963,7 @@ def run_loop(
             static_ids |= _segment_priority_effective_setting(config, inst)
             static_ids |= _segment_super_priority_effective_setting(config, inst)
             static_state = store.get_runtime_sync(_static_lane_state_key(root_value)) or {}
-            lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
-            if isinstance(lanes, Mapping):
-                for lane_payload in lanes.values():
-                    if isinstance(lane_payload, Mapping):
-                        static_ids.update(_normalize_segment_ids(lane_payload.get("items")))
+            static_ids.update(_normalize_segment_ids(_ordinary_priority_lane(static_state).get("items")))
             pending_order = _segment_cycle_pending_order(
                 state,
                 excluded_ids=set(_normalize_segment_ids(context.get("sql_managed_ids"))) | static_ids,
@@ -22943,7 +23081,6 @@ def run_loop(
             priority_types = {
                 "segment",
                 "segment_priority",
-                "segment_super_priority",
                 "segment_recurring_priority",
             }
             for priority_sid in cycle_ids | static_active_ids:
@@ -23131,11 +23268,8 @@ def run_loop(
                         static_ids |= _segment_priority_effective_setting(config, inst)
                         static_ids |= _segment_super_priority_effective_setting(config, inst)
                         static_state = store.get_runtime_sync(_static_lane_state_key(root)) or {}
-                        static_lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
-                        if isinstance(static_lanes, Mapping):
-                            for lane_payload in static_lanes.values():
-                                if isinstance(lane_payload, Mapping):
-                                    static_ids.update(_normalize_segment_ids(lane_payload.get("items")))
+                        priority_lane = _ordinary_priority_lane(static_state)
+                        static_ids.update(_normalize_segment_ids(priority_lane.get("items")))
                         excluded_ids = sql_ids | static_ids
                         pending_order = (
                             _segment_cycle_pending_order(state, excluded_ids=excluded_ids)
@@ -23153,23 +23287,10 @@ def run_loop(
                                 _mark_scheduler_shared_admission_skip(root, "segment")
                                 continue
                             if root not in dependency_refresh_futures:
-                                static_policy_state = store.get_runtime_sync(_static_lane_state_key(root)) or {}
-                                static_policy_pending = False
-                                static_policy_lanes = (
-                                    static_policy_state.get("lanes")
-                                    if isinstance(static_policy_state, Mapping)
-                                    else {}
+                                static_policy_pending = any(
+                                    _normalize_segment_ids(priority_lane.get(field))
+                                    for field in ("queued", "claimed", "running")
                                 )
-                                if isinstance(static_policy_lanes, Mapping):
-                                    static_policy_pending = any(
-                                        bool(
-                                            _normalize_segment_ids(lane_payload.get("queued"))
-                                            + _normalize_segment_ids(lane_payload.get("claimed"))
-                                            + _normalize_segment_ids(lane_payload.get("running"))
-                                        )
-                                        for lane_payload in static_policy_lanes.values()
-                                        if isinstance(lane_payload, Mapping)
-                                    )
                                 recovery_throttled = context.get("throttled_active")
                                 if recovery_throttled is None:
                                     recovery_throttled = _campaign_pressure_active(
@@ -23255,14 +23376,8 @@ def run_loop(
 
                         parents_by_child = _relation_map(context.get("parents_by_child"))
                         children_by_parent = _relation_map(context.get("children_by_parent"))
-                        static_active_ids = set(_normalize_segment_ids(context.get("static_active_ids")))
-                        lanes = static_state.get("lanes") if isinstance(static_state, Mapping) else {}
-                        if isinstance(lanes, Mapping):
-                            for lane_payload in lanes.values():
-                                if not isinstance(lane_payload, Mapping):
-                                    continue
-                                static_active_ids.update(_normalize_segment_ids(lane_payload.get("claimed")))
-                                static_active_ids.update(_normalize_segment_ids(lane_payload.get("running")))
+                        static_active_ids = set(_normalize_segment_ids(priority_lane.get("claimed")))
+                        static_active_ids.update(_normalize_segment_ids(priority_lane.get("running")))
                         active_import_target_ids = set(
                             _normalize_segment_ids(context.get("active_import_target_ids"))
                         )
@@ -23300,7 +23415,6 @@ def run_loop(
                                 for task_type in {
                                     "segment",
                                     "segment_priority",
-                                    "segment_super_priority",
                                     "segment_recurring_priority",
                                 }
                             ):
@@ -27037,15 +27151,9 @@ def run_loop(
                     source_snapshot: Mapping[object, object] | None = None
                     static_excluded_ids = set(segment_static_ids_for_inst)
                     persisted_static_state = store.get_runtime_sync(_static_lane_state_key(root)) or {}
-                    persisted_static_lanes = (
-                        persisted_static_state.get("lanes")
-                        if isinstance(persisted_static_state, Mapping)
-                        else {}
+                    static_excluded_ids.update(
+                        _normalize_segment_ids(_ordinary_priority_lane(persisted_static_state).get("items"))
                     )
-                    if isinstance(persisted_static_lanes, Mapping):
-                        for lane_payload in persisted_static_lanes.values():
-                            if isinstance(lane_payload, Mapping):
-                                static_excluded_ids.update(_normalize_segment_ids(lane_payload.get("items")))
                     previous_cycle_payload = store.get_runtime_sync(_segment_cycle_key(root)) or {}
                     if not isinstance(previous_cycle_payload, Mapping):
                         previous_cycle_payload = {}
@@ -27088,14 +27196,13 @@ def run_loop(
                         segment_dependencies_by_root[root] = dependency_children
                         segment_parents_by_root[root] = dependency_parents
                         static_plans = _build_static_segment_lane_plans(
-                            super_priority_ids=segment_super_priority_for_inst,
+                            super_priority_ids=[],
                             priority_ids=segment_priority_for_inst,
                             parents_by_child=dependency_parents,
                             children_by_parent=dependency_children,
                             mautic_major=int(getattr(inst, "mautic_major", 0) or 0),
                         )
-                        for lane_ids in static_plans.values():
-                            static_excluded_ids.update(int(sid) for sid in lane_ids if int(sid) > 0)
+                        static_excluded_ids.update(static_plans[_SEGMENT_PRIORITY_LANE])
                         plan_groups: dict[str, list[int]] = {}
                         standard_segment_ids = _ordinary_segment_snapshot_order(
                             dep_rows,
@@ -28551,17 +28658,10 @@ def run_loop(
             static_lane_payload = store.get_runtime_sync(_static_lane_state_key(root)) or {}
             static_lane_active_ids: set[int] = set()
             static_lane_owned_ids: set[int] = set(segment_static_ids_for_inst)
-            static_lanes_payload = static_lane_payload.get("lanes") if isinstance(static_lane_payload, dict) else {}
-            if isinstance(static_lanes_payload, dict):
-                for lane_payload in static_lanes_payload.values():
-                    if not isinstance(lane_payload, dict):
-                        continue
-                    static_lane_owned_ids.update(_normalize_segment_ids(lane_payload.get("items")))
-                    static_lane_active_ids.update(
-                        int(value)
-                        for value in [*(lane_payload.get("claimed") or []), *(lane_payload.get("running") or [])]
-                        if str(value).strip().isdigit() and int(value) > 0
-                    )
+            priority_lane = _ordinary_priority_lane(static_lane_payload)
+            static_lane_owned_ids.update(_normalize_segment_ids(priority_lane.get("items")))
+            static_lane_active_ids.update(_normalize_segment_ids(priority_lane.get("claimed")))
+            static_lane_active_ids.update(_normalize_segment_ids(priority_lane.get("running")))
             segment_cycle_payload, terminalized_data_errors = _terminalize_segment_data_errors(
                 store,
                 root=root,

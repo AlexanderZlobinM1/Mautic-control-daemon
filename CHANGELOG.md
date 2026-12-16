@@ -1,3 +1,6 @@
+## 1.6.206 - 2026-12-16
+- Keep ordinary segment scheduling independent from super-priority workers and their persisted claims. Reconcile lost super-priority workers as failures in their own lane and preserve process ownership across external observation.
+
 ## 1.6.203 - 2026-12-12
 - Start a fresh focused migration from a legacy source ledger only after exact UID/code/root/domains, unchanged original vhost and active nginx inclusion are proven and the current focused gate is drained. Preserve the old bytes under their digest; obtain new scope, HTTP/TLS 503 and worker-drain evidence for the new attempt.
 - Refuse unresolved, active maintenance, conflicting, changed or host-scoped legacy state. Failed receipts do not reuse paths or authoritative assertions from an unverified ledger. Restore/finalize still require current instance-scoped evidence.

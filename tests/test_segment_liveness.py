@@ -48,6 +48,7 @@ from mcd_agent.segment_admission import (
     ordinary_snapshot_order,
     sync_cycle,
 )
+from mcd_agent.static_segment_lanes import SUPER_PRIORITY, reconcile_state
 from mcd_agent.logical_issues import detect_segment_logical_issues, logical_issue_terminal_segment_notes
 from mcd_agent.daemon import RunningTask
 
@@ -3109,6 +3110,62 @@ class SegmentLivenessTests(unittest.TestCase):
             self.assertEqual(repaired.get("running"), [])
             self.assertIn(22, _segment_cycle_pending_order(repaired))
             self.assertTrue(wake.is_set())
+            store.close()
+
+    def test_external_super_priority_loss_releases_durable_lane_and_is_not_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = str(Path(td) / "instance")
+            store = TaskStore(str(Path(td) / "state.db"))
+            static_state, _added, _started = reconcile_state(
+                None,
+                plans={SUPER_PRIORITY: [57], "priority": []},
+                now_ts=100.0,
+            )
+            static_state["lanes"][SUPER_PRIORITY]["claimed"] = [57]
+            static_state["lanes"][SUPER_PRIORITY]["running"] = [57]
+            store.put_runtime_sync(daemon._static_lane_state_key(root), static_state)
+            round_key = daemon._segment_super_priority_cycle_key(root)
+            store.put_runtime_sync(round_key, {
+                "status": "active", "started_at": 100.0,
+                "planned_ids": [57], "failed_ids": [], "completed_ids": [],
+            })
+            task = RunningTask(
+                row_id=0,
+                root=root,
+                task_key=f"{root}|segment_super_priority|57",
+                task_type="segment_super_priority",
+                entity_id=57,
+                command_str="php bin/console mautic:segments:update -i 57",
+                timeout_sec=3600,
+                attempts=1,
+                started_at=time.time(),
+                pid=49001,
+                external=True,
+            )
+            task.row_id = store.add_running(task)
+            running = {task.task_key: task}
+
+            with patch.object(daemon, "_is_pid_alive", return_value=False):
+                daemon._monitor_running(
+                    config=SimpleNamespace(),
+                    store=store,
+                    running=running,
+                    popens={},
+                    segment_liveness_probe=lambda _task: {},
+                )
+
+            self.assertEqual(running, {})
+            self.assertEqual(store.running_rows(), [])
+            lane = store.get_runtime_sync(daemon._static_lane_state_key(root))["lanes"][SUPER_PRIORITY]
+            self.assertEqual(lane["claimed"], [])
+            self.assertEqual(lane["running"], [])
+            self.assertEqual(lane["errors"], [57])
+            self.assertEqual(store.get_runtime_sync(round_key)["failed_ids"], [57])
+            self.assertEqual(store.get_runtime_sync(round_key)["completed_ids"], [])
+            self.assertEqual(daemon._segment_native_covered_ids(store, root), set())
+            receipt = store.get_runtime_sync(daemon._SCHEDULER_RECONCILIATION_RECEIPT_KEY)
+            self.assertEqual(receipt["reason"], "external_process_lost")
+            self.assertNotEqual(receipt["state"], "recovered")
             store.close()
 
     def test_segment_lock_probe_distinguishes_live_and_dead_owner(self) -> None:
