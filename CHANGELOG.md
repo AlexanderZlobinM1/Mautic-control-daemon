@@ -1,3 +1,6 @@
+## 1.7.117 - 2026-12-16
+- Keep ordinary segment scheduling independent from super-priority workers and their persisted claims. Reconcile lost super-priority workers as failures in their own lane and preserve process ownership across external observation.
+
 ## 1.7.114 - 2026-12-14
 - Bind the original source version from the verified failed checkpoint to the internal patch lifecycle when completing an installed target. Preserve actual cached version, strict transition validation and previous operation evidence.
 
