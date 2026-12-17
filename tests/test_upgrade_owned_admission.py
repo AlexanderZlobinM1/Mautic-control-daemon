@@ -71,6 +71,37 @@ def test_owned_upgrade_joins_only_its_lifecycle_commands_and_restores_admission(
     assert job(lambda: pytest.fail("must not replay"))["no_replay"]
 
 
+def test_metadata_sync_joins_only_exact_upgrade_and_uses_fixed_arguments(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    command = "doctrine:migrations:sync-metadata-storage"
+    events = []
+    monkeypatch.setattr(cli, "execute_mautic_command", lambda **kw: (events.append(kw) or 0, "metadata ready"))
+
+    def invoke(root=selected.root, operation_id=run_id, args=None, instance_id=None):
+        return cli._run_manual_command_with_scheduler(
+            cfg=config, root=root, php_bin="/incorrect", timeout_sec=10,
+            run_as_user="incorrect", command=command, instance_id=instance_id,
+            console_args=args, operation_id=operation_id)
+
+    assert invoke(operation_id=None, args=["--no-interaction"])[1] == "instance_operation_admission_not_owned"
+
+    def operation():
+        with admission(config, selected.instance_uid, run_id):
+            assert invoke(neighbor.root, args=["--no-interaction"])[1] == "instance_operation_admission_not_owned"
+            for args in ([], ["--no-interaction", "--em=other"], ["--configuration=outside.php"]):
+                assert invoke(args=args)[1] == "upgrade_metadata_sync_arguments_invalid"
+            assert invoke(args=["--no-interaction"], instance_id=1)[1] == "upgrade_metadata_sync_arguments_invalid"
+            assert invoke(args=["--no-interaction"]) == (0, "metadata ready")
+        return {"status": "succeeded"}
+
+    assert job(operation)["status"] == "succeeded"
+    executed, = events
+    assert executed["root"] == selected.root
+    assert executed["php_bin"] == config.php_bin and executed["run_as_user"] == config.mautic_run_as_user
+    assert executed["console_args"] == ["--no-interaction"]
+
+
 def test_existing_foreign_maintenance_is_never_claimed_or_cleared(tmp_path, monkeypatch):
     config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
     selected = installs[0]
