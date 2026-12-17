@@ -385,7 +385,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             raise ScenarioRulesError("scenario_rules_bundle_invalid")
         line_targets = is_upgrade and releases.uses_line_targets(catalog_manifest)
         if line_targets:
-            fields.update(("database_host", "database_name", "database_port"))
+            fields.update(("database_host", "database_name", "database_port", "table_prefix"))
         inventory_scope = record["rules"]["context"].get("inventory")
         scope_options = {}
         if inventory_scope is not None:
@@ -431,6 +431,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
                 if active is None or any(active[key] != record[key] for key in pins):
                     raise ScenarioRulesError("upgrade_transition_scenario_not_active")
                 release_fields.update(releases.authorize_transition(config, providers, target, scenario=record))
+                releases.require_source_migration_history(config, providers)
             if is_upgrade:
                 _bind_upgrade_context(config, record, value, providers, target, resume=resume)
             providers.update({

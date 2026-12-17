@@ -248,8 +248,10 @@ def test_legacy_http_control_uses_only_exact_synced_https_closure_origin(tmp_pat
         release._mcc_json(config, "", scenario={**scenario, "catalog_sha256": "b" * 64})
 
 
-@pytest.mark.parametrize("authorized,active", [(True, True), (False, True), (True, False)])
-def test_transition_gate_precedes_intent_binding_maintenance_and_launch(tmp_path, monkeypatch, routes, authorized, active):
+@pytest.mark.parametrize("authorized,active,history", [
+    (True, True, True), (False, True, True), (True, False, True), (True, True, False),
+])
+def test_transition_gate_precedes_intent_binding_maintenance_and_launch(tmp_path, monkeypatch, routes, authorized, active, history):
     config, instance = _seed_fact_cache(tmp_path)
     catalog = tmp_path / "manifest.json"
     catalog.write_text(json.dumps(routes))
@@ -279,6 +281,11 @@ def test_transition_gate_precedes_intent_binding_maintenance_and_launch(tmp_path
         order.append("maintenance")
         yield {"admission_restored": True}
 
+    def require_history(_config, _providers):
+        order.append("source history")
+        if not history:
+            raise ScenarioRulesError("upgrade_source_migration_history_unproven")
+
     def launch(**kwargs):
         order.append("launch")
         assert kwargs["providers"]["runtime"]["upgrade_transition_policy_revision"] == "9"
@@ -287,6 +294,7 @@ def test_transition_gate_precedes_intent_binding_maintenance_and_launch(tmp_path
 
     monkeypatch.setattr(runtime, "_materialize", materialize)
     monkeypatch.setattr(release, "_mcc_json", decision)
+    monkeypatch.setattr(release, "require_source_migration_history", require_history)
     monkeypatch.setattr(runtime, "_bind_upgrade_context", lambda *a, **k: order.append("bind"))
     monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.admission", admission)
     monkeypatch.setattr(runtime, "launch", launch)
@@ -298,6 +306,43 @@ def test_transition_gate_precedes_intent_binding_maintenance_and_launch(tmp_path
         assert result["reason"] == "upgrade_transition_denied"
         assert result["upgrade_transition"] == {"blockers": ["disabled"], "blocker_count": 1}
         assert order == ["closure", "gate"]
+    elif not history:
+        assert result["reason"] == "upgrade_source_migration_history_unproven"
+        assert order == ["closure", "gate", "source history"]
     else:
         assert result["status"] == "succeeded"
-        assert order == ["closure", "gate", "bind", "maintenance", "launch"]
+        assert order == ["closure", "gate", "source history", "bind", "maintenance", "launch"]
+
+
+@pytest.mark.parametrize("columns,recorded", [(True, True), (False, False), (True, False)])
+def test_cross_line_source_migration_storage_checks_selected_db_read_only(monkeypatch, columns, recorded):
+    endpoint = SimpleNamespace(host="db.example.test", port=3307, name="mautic", table_prefix="tenant_")
+    root = "/exact-project"
+    instance = SimpleNamespace(root=root, db=endpoint)
+    queries = []
+
+    def execute(query, parameters=()):
+        queries.append((query, parameters))
+
+    cursor = SimpleNamespace(
+        execute=execute,
+        fetchall=lambda: [{"data_type": "varchar", "charset": "utf8mb4", "engine": "InnoDB"}] if columns else [],
+        fetchone=lambda: {"recorded": 1} if recorded else None,
+    )
+    connection = SimpleNamespace(cursor=lambda: nullcontext(cursor),
+                                 rollback=lambda: queries.append(("rollback", ())),
+                                 close=lambda: queries.append(("closed", ())))
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lambda *_a, **_kw: instance)
+    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda db, **_: connection if db.cfg is endpoint else None)
+    providers = {"instance_uid": UID, "application_root": root, "database_host": endpoint.host,
+                 "database_port": str(endpoint.port), "database_name": endpoint.name,
+                 "table_prefix": endpoint.table_prefix}
+    if recorded:
+        release.require_source_migration_history(None, providers)
+    else:
+        with pytest.raises(ScenarioRulesError, match="upgrade_source_migration_history_unproven"):
+            release.require_source_migration_history(None, providers)
+    assert queries[0] == ("START TRANSACTION READ ONLY", ())
+    assert queries[1][1] == ("tenant_migrations", "version")
+    assert ("SELECT 1 AS recorded FROM `tenant_migrations` WHERE `version` <> '' LIMIT 1", ()) in queries if columns else len(queries) == 4
+    assert queries[-2:] == [("rollback", ()), ("closed", ())]

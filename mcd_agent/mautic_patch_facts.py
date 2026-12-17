@@ -275,6 +275,25 @@ class ReadOnlyObserver:
             raise PatchFactsError("fact_schema_missing_or_nontransactional")
         return dict(rows[0])
 
+    def _migration_column(self, cursor: Any, table: str, column: str) -> dict[str, Any]:
+        metadata = self._column(cursor, table, column)
+        if metadata["data_type"] not in _TEXT_TYPES or metadata["charset"] not in {"utf8", "utf8mb3", "utf8mb4"}:
+            raise PatchFactsError("fact_migration_column_encoding_unknown")
+        return metadata
+
+    def require_migration_history(self) -> None:
+        """Check that the configured Doctrine ledger contains existing history."""
+        table = _table(self.prefix, "migrations")
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("START TRANSACTION READ ONLY")
+                self._migration_column(cursor, table, "version")
+                cursor.execute(f"SELECT 1 AS recorded FROM `{table}` WHERE `version` <> '' LIMIT 1")
+                if cursor.fetchone() is None:
+                    raise PatchFactsError("fact_migration_history_empty")
+        finally:
+            self.connection.rollback()
+
     def observe(self, predicates: list[dict[str, Any]]) -> dict[str, Any]:
         validate_predicates(predicates)
         rows: dict[int, dict[str, Any]] = {}
@@ -338,9 +357,7 @@ class ReadOnlyObserver:
                         observation.update(observed=actual, matched=matched)
                     else:
                         column = _identifier(predicate["version_column"])
-                        metadata = self._column(cursor, table, column)
-                        if metadata["data_type"] not in _TEXT_TYPES or metadata["charset"] not in {"utf8", "utf8mb3", "utf8mb4"}:
-                            raise PatchFactsError("fact_migration_column_encoding_unknown")
+                        metadata = self._migration_column(cursor, table, column)
                         cursor.execute(f"SELECT `{column}` AS version FROM `{table}` LIMIT 10001")
                         values = [item["version"] for item in cursor.fetchall()]
                         state, cardinality = migration_state(values, predicate["migration"])

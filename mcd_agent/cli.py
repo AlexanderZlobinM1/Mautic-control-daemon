@@ -1500,10 +1500,10 @@ def _pick_active_instance_interactive(cfg, current_root: str | None) -> str | No
     return rows[n - 1].root
 
 
-def _prepare_cache_permissions(cfg, root: str) -> tuple[bool, str]:
+def _prepare_cache_permissions(cfg, root: str, *, run_as_user: str | None = None) -> tuple[bool, str]:
     cache_dir = Path(root) / "var" / "cache"
     prod_dir = cache_dir / "prod"
-    user = cfg.mautic_run_as_user or "www-data"
+    user = run_as_user or cfg.mautic_run_as_user or "www-data"
     cmds: list[list[str]] = [
         ["mkdir", "-p", str(prod_dir)],
         ["chown", "-R", f"{user}:{user}", str(cache_dir)],
@@ -1747,11 +1747,12 @@ def _run_cache_menu(cfg, root: str | None) -> int:
         print("Unknown option")
 
 
-def _run_cache_hard_clear(cfg, root: str) -> tuple[int, str]:
+def _run_cache_hard_clear(cfg, root: str, *, run_as_user: str | None = None) -> tuple[int, str]:
     target_root = str(root or "").strip()
     if not target_root:
         return 2, "Active instance is required."
-    ok, msg = _prepare_cache_permissions(cfg, target_root)
+    owner = {"run_as_user": run_as_user} if run_as_user else {}
+    ok, msg = _prepare_cache_permissions(cfg, target_root, **owner)
     lines: list[str] = [msg] if msg else []
     if not ok:
         lines.append("Cache permissions check failed. Stop.")
@@ -1765,7 +1766,7 @@ def _run_cache_hard_clear(cfg, root: str) -> tuple[int, str]:
         return int(proc.returncode or 1), "\n".join([x for x in lines if x])
     lines.append(f"OK   rm -rf {prod_dir}")
 
-    ok2, msg2 = _prepare_cache_permissions(cfg, target_root)
+    ok2, msg2 = _prepare_cache_permissions(cfg, target_root, **owner)
     if msg2:
         lines.append(msg2)
     if not ok2:
@@ -1773,6 +1774,28 @@ def _run_cache_hard_clear(cfg, root: str) -> tuple[int, str]:
         return 1, "\n".join([x for x in lines if x])
     lines.append("Hard cache cleanup done.")
     return 0, "\n".join([x for x in lines if x])
+
+
+def _run_owned_cache_hard_clear(cfg, *, instance_uid: str, run_id: str) -> tuple[int, str]:
+    from mcd_agent.mautic_upgrade_runtime import active_context, owns_admission
+
+    try:
+        root, _php_bin, _user = _resolve_registered_command_runtime(cfg, instance_uid)
+        if not owns_admission(cfg, root, run_id):
+            return 2, "instance_operation_admission_not_owned"
+        context = active_context(cfg, instance_uid, run_id)
+        if not context:
+            return 2, "instance_operation_admission_not_owned"
+        project = Path(context["project_root"])
+        user = context["run_as_user"]
+        cache = project / "var" / "cache" / "prod"
+        if (not project.is_absolute() or project == Path("/") or not project.is_dir()
+                or not Path(root).is_relative_to(project) or cache.resolve() != cache
+                or not isinstance(user, str) or not user):
+            return 2, "instance_operation_cache_path_invalid"
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.Error):
+        return 2, "instance_operation_runtime_unavailable"
+    return _run_cache_hard_clear(cfg, str(project), run_as_user=user)
 
 
 def _run_mautic6_patch_menu(cfg, root: str | None) -> int:
@@ -2364,6 +2387,8 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     sh_ch = sub.add_parser("cache:hard", help="Hard clear cache directory (delete/recreate var/cache/prod)")
     _add_shorthand_exec_args(sh_ch, with_instance_id=False)
     sh_ch.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
+    sh_ch.add_argument("--instance-uid")
+    sh_ch.add_argument("--run-id", help="Join the exact active MCD-owned upgrade operation")
 
     pfix = sub.add_parser("permissions:fix", help="Repair instance filesystem permissions for Mautic runtime")
     pfix.add_argument("--config", default=default_cfg)
@@ -3432,6 +3457,14 @@ def main() -> int:
 
     if args.cmd == "cache:hard":
         cfg = load_config(args.config)
+        if args.run_id or args.instance_uid:
+            if not args.instance_uid or not args.run_id or args.root:
+                print("instance_operation_requires_uid_and_run_id", file=sys.stderr)
+                return 2
+            rc, output = _run_owned_cache_hard_clear(cfg, instance_uid=args.instance_uid, run_id=args.run_id)
+            if output:
+                print(output)
+            return rc
         note = maybe_notify_update(cfg)
         if note:
             print(f"NOTICE: {note}")

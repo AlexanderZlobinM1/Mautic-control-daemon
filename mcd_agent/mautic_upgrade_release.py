@@ -308,3 +308,26 @@ def authorize_transition(config: Any, providers: Mapping[str, Any], target: str,
         raise ScenarioRulesError("upgrade_transition_decision_invalid")
     return {"upgrade_transition_policy_revision": str(revision),
             **(_zip_fields(decision.get("zip_artifact")) if providers["install_type"] == "zip" else {})}
+
+
+def require_source_migration_history(config: Any, providers: Mapping[str, Any]) -> None:
+    """Refuse a transition before Composer if the source ledger is unknown."""
+    from mcd_agent.db import MauticDB
+    from mcd_agent.mautic_local_context import load_cached_install
+    from mcd_agent.mautic_patch_facts import PatchFactsError, ReadOnlyObserver
+
+    try:
+        install = load_cached_install(config, instance_uid=providers["instance_uid"])
+        db = install.db
+        if (db is None or install.root != providers["application_root"]
+                or db.host != providers["database_host"] or str(db.port) != providers["database_port"]
+                or db.name != providers["database_name"] or db.table_prefix != providers["table_prefix"]):
+            raise ScenarioRulesError("upgrade_source_migration_database_binding_changed")
+        with closing(MauticDB(db)._connect(timeout_sec=5)) as connection:
+            ReadOnlyObserver(connection, db.table_prefix).require_migration_history()
+    except PatchFactsError as exc:
+        raise ScenarioRulesError("upgrade_source_migration_history_unproven") from exc
+    except ScenarioRulesError:
+        raise
+    except Exception:
+        raise ScenarioRulesError("upgrade_source_migration_database_unavailable") from None

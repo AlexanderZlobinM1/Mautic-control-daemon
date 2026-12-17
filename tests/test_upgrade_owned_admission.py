@@ -71,6 +71,31 @@ def test_owned_upgrade_joins_only_its_lifecycle_commands_and_restores_admission(
     assert job(lambda: pytest.fail("must not replay"))["no_replay"]
 
 
+def test_owned_hard_cache_clear_uses_bound_runtime_and_rejects_foreign_path(tmp_path, monkeypatch):
+    config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
+    selected, neighbor = installs
+    invokes = []
+    monkeypatch.setattr(cli, "_run_cache_hard_clear", lambda cfg, root, **kw: (invokes.append((root, kw)) or 0, "ok"))
+    assert cli._run_owned_cache_hard_clear(
+        config, instance_uid=selected.instance_uid, run_id=run_id)[1] == "instance_operation_admission_not_owned"
+
+    def operation():
+        with admission(config, selected.instance_uid, run_id):
+            assert cli._run_owned_cache_hard_clear(
+                config, instance_uid=neighbor.instance_uid, run_id=run_id)[1] == "instance_operation_admission_not_owned"
+            assert cli._run_owned_cache_hard_clear(
+                config, instance_uid=selected.instance_uid, run_id=run_id) == (0, "ok")
+            cache = Path(selected.root) / "var" / "cache"
+            cache.mkdir(parents=True, exist_ok=True)
+            (cache / "prod").symlink_to(neighbor.root, target_is_directory=True)
+            assert cli._run_owned_cache_hard_clear(
+                config, instance_uid=selected.instance_uid, run_id=run_id)[1] == "instance_operation_cache_path_invalid"
+        return {"status": "succeeded"}
+
+    assert job(operation)["status"] == "succeeded"
+    assert invokes == [(selected.root, {"run_as_user": config.mautic_run_as_user})]
+
+
 def test_existing_foreign_maintenance_is_never_claimed_or_cleared(tmp_path, monkeypatch):
     config, installs, run_id, job = owned_fixture(tmp_path, monkeypatch)
     selected = installs[0]
