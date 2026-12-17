@@ -340,11 +340,14 @@ class InstanceInventory:
 
         # This is the normal cache population path, never a command-time scan.
         from mcd_agent.mautic_local_context import observe_inventory_context
-        from mcd_agent.install_type import detect_install_type
+        from mcd_agent.install_type import detect_install_type, observe_registered_host_install_type
         inst.instance_uid = uid
         inst.mautic_context = observe_inventory_context(inst)
-        if not inst.install_type and inst.mautic_context is not None:
-            inst.install_type = detect_install_type(inst.root)
+        if not str(inst.install_type or "").strip() and str(inst.runtime or "host").strip().lower() == "host":
+            if inst.mautic_context is not None:
+                inst.install_type = detect_install_type(inst.root)
+            else:
+                inst.install_type = observe_registered_host_install_type(inst.root, inst.console_path)
         self.conn.execute("UPDATE instances SET instance_code=?,mautic_context_json=?,install_type=? WHERE root=?",
             (code, json.dumps(inst.mautic_context) if inst.mautic_context is not None else None, inst.install_type, inst.root))
 

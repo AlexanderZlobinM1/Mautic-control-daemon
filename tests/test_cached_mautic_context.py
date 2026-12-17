@@ -71,6 +71,52 @@ def test_missing_context_does_not_invent_layout_or_read_files(tmp_path, monkeypa
         provide(config, installs[0].instance_uid, required_fields={"project_root"})
 
 
+def test_normal_rescan_persists_install_type_without_database_context(tmp_path, monkeypatch):
+    from mcd_agent.operation_support import collect_operation_support
+    from test_contact_field_metadata_state import Store, pusher_fixture
+
+    config_path, roots = fixture(tmp_path, monkeypatch)
+    composer, zip_root = roots
+    (composer / "composer.json").write_text('{"name":"mautic/recommended-project"}')
+    for root in roots:
+        (root / "app/config/local.php").write_text("<?php $parameters = [];")
+        (root / "app/release_metadata.json").write_text('{"version":"7.1.3"}')
+    config = load_readonly_discovery_config(str(config_path))
+    config.state_db_path = str(tmp_path / "state.sqlite")
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        with inventory.conn:
+            inventory.conn.execute("UPDATE instances SET install_type=NULL")
+        inventory.rescan(config)
+        installs = inventory.list_instances()
+
+    expected = {str(composer): "composer", str(zip_root): "zip"}
+    assert {install.root: install.install_type for install in installs} == expected
+    assert all(install.mautic_context is None for install in installs)
+    for install in installs:
+        report = collect_operation_support(config, instance_uid=install.instance_uid, scenarios=[])
+        assert report["status"] == "ok"
+        assert report["instance"]["install_type"] == expected[install.root]
+    store = Store()
+    store.list_runtime_sync = lambda prefix: [(key, value) for key, value in store.values.items() if key.startswith(prefix)]
+    monkeypatch.setattr("mcd_agent.mautic_patch_public_catalog.fetch_catalog", lambda _config: {"schema": "unavailable"})
+    pusher = pusher_fixture(tmp_path, monkeypatch, store)
+    payload = pusher.build_payload(installs=installs, profile_name="fixture", now_ts=100, include_signals=False)
+    assert {row["root"]: row["install_type"] for row in payload["instances"]} == expected
+
+    # A PHP console and config alone do not prove this is a ZIP release.
+    (zip_root / "app/release_metadata.json").unlink()
+    with InstanceInventory(config.state_db_path) as inventory:
+        inventory.rescan(config)
+        installs = inventory.list_instances()
+        unrecognized = next(install for install in installs if install.root == str(zip_root))
+    assert unrecognized.install_type is None
+    payload = pusher.build_payload(installs=installs, profile_name="fixture", now_ts=101, include_signals=False)
+    zip_row = next(row for row in payload["instances"] if row["root"] == str(zip_root))
+    assert zip_row["install_type"] == "unknown"
+    assert "migration-source" not in zip_row["runtime_profile"]["operations"]
+
+
 def test_reading_cached_context_never_creates_a_missing_inventory_key(tmp_path, monkeypatch):
     config, installs = populated(tmp_path, monkeypatch)
     key = Path(config.state_db_path).parent / "inventory-secrets.key"
