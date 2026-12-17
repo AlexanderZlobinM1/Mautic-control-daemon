@@ -87,12 +87,14 @@ class MauticDB:
             _add({**base, "host": host_raw, "port": port})
         return out
 
-    def _connect(self) -> pymysql.connections.Connection:
+    def _connect(self, *, timeout_sec: int | None = None) -> pymysql.connections.Connection:
         # Bound DB operations so one stuck query/socket cannot freeze loops.
         # Local DB auth layouts differ (localhost vs 127.0.0.1 grants), so we
         # try safe local fallbacks (including unix socket) before failing.
         last_error: Exception | None = None
         for kwargs in self._connect_variants():
+            if timeout_sec is not None:
+                kwargs.update(connect_timeout=timeout_sec, read_timeout=timeout_sec, write_timeout=timeout_sec)
             try:
                 return pymysql.connect(**kwargs)
             except Exception as e:

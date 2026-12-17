@@ -129,12 +129,16 @@ def observe_database(store: Any, install: Any) -> dict[str, Any] | None:
     facts = None
     if db is not None:
         try:
-            # The authenticated protocol handshake provides the selected
-            # server's version without any queries or database writes.
-            with closing(MauticDB(db)._connect()) as connection:
-                version = connection.get_server_info()
-            if re.match(r"^\d+\.\d+", version):
-                engine = "mariadb" if "mariadb" in version.lower() else "mysql"
+            # The numeric protocol version alone does not distinguish
+            # Percona from Oracle MySQL.
+            with closing(MauticDB(db)._connect(timeout_sec=5)) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT VERSION() AS version, @@version_comment AS distribution")
+                row = cursor.fetchone() or {}
+            version = row.get("version")
+            brand = f"{version} {row.get('distribution') or ''}".casefold()
+            if isinstance(version, str) and re.match(r"^\d+\.\d+", version):
+                engine = ("mariadb" if "mariadb" in brand else
+                          "percona" if "percona" in brand else "mysql")
                 facts = {"engine": engine, "version": version,
                          "version_tuple": _database_version_tuple(version, engine), "active": True}
         except Exception:

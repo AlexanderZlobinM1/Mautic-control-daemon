@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import json
@@ -139,21 +139,39 @@ def test_unknown_selected_facts_fail_closed_without_network(tmp_path, monkeypatc
         release.authorize_transition(config, {**instance, "database_host": "external.test"}, TARGET)
 
 
-def test_normal_observation_uses_remote_instance_db_and_clears_failed_fact(monkeypatch):
+def _database_connection(version, distribution, *, close=lambda: None):
+    def execute(query):
+        assert query == "SELECT VERSION() AS version, @@version_comment AS distribution"
+    cursor = SimpleNamespace(execute=execute, fetchone=lambda: {"version": version, "distribution": distribution})
+    return SimpleNamespace(cursor=lambda: nullcontext(cursor), close=close)
+
+
+@pytest.mark.parametrize("version,distribution,engine,version_tuple", [
+    ("5.5.5-11.4.5-MariaDB", "Debian 12", "mariadb", [11, 4, 5]),
+    ("8.0.29-21.2", "Percona Server (GPL), Release 21.2", "percona", [8, 0, 29]),
+    ("8.4.11", "MySQL Community Server - GPL", "mysql", [8, 4, 11]),
+])
+def test_normal_observation_uses_selected_database_distribution(monkeypatch, version, distribution, engine, version_tuple):
     observed = {}
     store = SimpleNamespace(get_runtime_sync=observed.get, put_runtime_sync=observed.__setitem__)
     database = SimpleNamespace(host="sql.example.test", port=3307, name="selected")
     install = SimpleNamespace(root="/srv/current", db=database, instance_uid=UID)
     closed = []
-    connection = SimpleNamespace(get_server_info=lambda: "5.5.5-11.4.5-MariaDB", close=lambda: closed.append(True))
-    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda db: connection if db.cfg is database else None)
+    connection = _database_connection(version, distribution, close=lambda: closed.append(True))
+
+    def connect(client, *, timeout_sec):
+        assert client.cfg is database and timeout_sec == 5
+        return connection
+
+    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", connect)
     release.observe_database(store, install)
     key = release._DATABASE_KEY + UID
     assert closed == [True]
     assert observed[key]["binding"] == {"root": "/srv/current", "database_host": "sql.example.test",
                                          "database_port": "3307", "database_name": "selected"}
-    assert observed[key]["database"]["version_tuple"] == [11, 4, 5]
-    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda _: None)
+    assert observed[key]["database"]["engine"] == engine
+    assert observed[key]["database"]["version_tuple"] == version_tuple
+    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda _, **kw: None)
     release.observe_database(store, install)
     assert observed[key]["database"] is None
 
@@ -185,8 +203,8 @@ def test_normal_state_reports_same_selected_facts_as_cli(tmp_path, monkeypatch, 
             plugins = observation(instance_uid=UID, root=root, inventory=[])
             monkeypatch.setattr(state_push, "_plugin_inventory_observation", lambda *a: plugins)
             store.put_runtime_sync(runtime_key(UID), plugins)
-            monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda _: SimpleNamespace(
-                get_server_info=lambda: "8.4.11", close=lambda: None))
+            monkeypatch.setattr("mcd_agent.db.MauticDB._connect",
+                                lambda _, **kw: _database_connection("8.4.11", "MySQL Community Server - GPL"))
             report, = pusher.build_payload(installs=[install], profile_name="fixture", now_ts=100,
                                            include_signals=False)["instances"]
             facts = report["mautic_transition_facts"]
