@@ -1169,9 +1169,6 @@ def _apt_job_cli(cfg, args) -> int:
         store.close()
 
 
-_UPGRADE_METADATA_SYNC = "doctrine:migrations:sync-metadata-storage"
-
-
 @instance_admission_gate(config_from="cfg", blocked=lambda: (2, "instance_maintenance_admission_blocked"), owner_admission=_owns_upgrade_admission)
 def _run_manual_command_with_scheduler(
     *,
@@ -1185,11 +1182,6 @@ def _run_manual_command_with_scheduler(
     console_args: list[str] | None = None,
     operation_id: str | None = None,
 ) -> tuple[int, str]:
-    if command == _UPGRADE_METADATA_SYNC:
-        if not operation_id:
-            return 2, "instance_operation_admission_not_owned"
-        if instance_id is not None or console_args != ["--no-interaction"]:
-            return 2, "upgrade_metadata_sync_arguments_invalid"
     owned_upgrade = False
     if operation_id is not None:
         from mcd_agent.mautic_upgrade_runtime import owns_admission
@@ -1198,8 +1190,7 @@ def _run_manual_command_with_scheduler(
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             return 2, "instance_operation_admission_unavailable"
         if not owned_upgrade or command not in {"version", "cache:clear", "cache:warmup",
-                _UPGRADE_METADATA_SYNC, "doctrine:migrations:migrate", "mautic:update:apply",
-                "mautic:assets:generate", "assets:install"}:
+                "doctrine:migrations:migrate", "mautic:update:apply", "mautic:assets:generate", "assets:install"}:
             return 2, "instance_operation_admission_not_owned"
         from mcd_agent.mautic_local_context import load_cached_install
         from mcd_agent.mautic_upgrade_runtime import active_context
@@ -2320,7 +2311,6 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
             "cache:clear",
             "cache:warmup",
             "version",
-            _UPGRADE_METADATA_SYNC,
             "doctrine:migrations:migrate",
             "mautic:update:apply",
             "mautic:assets:generate",
@@ -4005,9 +3995,6 @@ def main() -> int:
         return 0
 
     if args.cmd == "exec":
-        if args.command == _UPGRADE_METADATA_SYNC and not args.instance_uid:
-            print("upgrade_metadata_sync_instance_uid_required", file=sys.stderr)
-            return 2
         cfg = load_config(args.config)
         root, php_bin, run_as_user = args.root, args.php_bin, args.run_as_user
         if args.instance_uid:
