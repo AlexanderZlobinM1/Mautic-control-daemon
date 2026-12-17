@@ -118,7 +118,7 @@ def transition_sources(scenarios: list[Mapping[str, Any]]) -> set[tuple[str, str
     return set()
 
 
-def observe_database(store: Any, install: Any) -> None:
+def observe_database(store: Any, install: Any) -> dict[str, Any] | None:
     """Extend normal state observation using the selected instance's DB session."""
     from mcd_agent.db import MauticDB
     from mcd_agent.install_readiness import _database_version_tuple
@@ -144,6 +144,36 @@ def observe_database(store: Any, install: Any) -> None:
     observed = {"binding": binding, "database": facts}
     if store.get_runtime_sync(key) != observed:
         store.put_runtime_sync(key, observed)
+    return facts
+
+
+def transition_facts(readiness: Mapping[str, Any], php_bin: str, database: Any,
+                     plugins: Any, *, uid: str, root: str) -> dict[str, Any]:
+    """Project the same selected observations for MCC state and CLI admission."""
+    php = readiness.get("php")
+    versions = php.get("versions", {}) if isinstance(php, Mapping) else {}
+    # Readiness stores the observed path; the scenario context resolves symlinks.
+    php_version = ""
+    if php_bin and Path(php_bin).is_absolute() and isinstance(versions, Mapping):
+        executable = Path(php_bin).resolve()
+        php_version = next((version for version, fact in versions.items()
+                            if isinstance(fact, Mapping) and fact.get("binary")
+                            and Path(fact["binary"]).resolve() == executable), "")
+    plugin_observation = plugins if isinstance(plugins, Mapping) else {}
+    inventory = plugin_observation.get("inventory")
+    return {
+        "php_version": php_version,
+        "database": ({key: database[key] for key in ("engine", "version", "version_tuple", "active")
+                      if key in database} if isinstance(database, Mapping) else None),
+        "plugins_complete": (plugin_observation.get("schema") == PLUGIN_INVENTORY_SCHEMA
+                              and plugin_observation.get("instance_uid") == uid
+                              and plugin_observation.get("root") == root
+                              and plugin_observation.get("status") == "ok"
+                              and plugin_observation.get("complete") is True
+                              and plugin_observation.get("last_known") is False
+                              and isinstance(inventory, list)
+                              and plugin_observation.get("inventory_sha256") == inventory_sha256(inventory)),
+    }
 
 
 def _zip_fields(artifact: Any) -> dict[str, str]:
@@ -231,40 +261,24 @@ def _cached_transition_facts(config: Any, providers: Mapping[str, Any]) -> dict[
     readiness = cached.get(READINESS_KEY)
     if not isinstance(readiness, Mapping):
         raise ScenarioRulesError("upgrade_transition_cached_facts_unavailable")
-    php_bin = providers.get("php_bin")
-    php = readiness.get("php")
-    php_versions = php.get("versions") if isinstance(php, Mapping) else None
-    if not isinstance(php_versions, Mapping):
-        raise ScenarioRulesError("upgrade_transition_php_facts_unavailable")
-    # Readiness stores the observed path; the scenario context resolves symlinks.
-    php_version = next((version for version, fact in php_versions.items()
-                        if php_bin and isinstance(fact, Mapping) and fact.get("binary")
-                        and str(Path(fact["binary"]).resolve()) == php_bin), "")
-    if not php_version:
-        raise ScenarioRulesError("upgrade_transition_php_facts_unavailable")
     observation = cached.get(_DATABASE_KEY + uid)
     if not isinstance(observation, Mapping):
         raise ScenarioRulesError("upgrade_transition_database_facts_unavailable")
     binding = {"root": providers["application_root"], **{key: providers.get(key) for key in
                ("database_host", "database_name", "database_port")}}
-    database = observation.get("database")
-    if (observation.get("binding") != binding or not isinstance(database, Mapping)
-            or not database.get("engine") or not database.get("version")):
+    if observation.get("binding") != binding:
         raise ScenarioRulesError("upgrade_transition_database_facts_unavailable")
 
     plugin_observation = cached.get(runtime_key(uid))
-    if not isinstance(plugin_observation, Mapping):
+    observed = transition_facts(readiness, providers.get("php_bin", ""), observation.get("database"),
+                                plugin_observation, uid=uid, root=providers["application_root"])
+    if not observed["php_version"]:
+        raise ScenarioRulesError("upgrade_transition_php_facts_unavailable")
+    if not observed["database"] or not observed["database"].get("version") or not observed["database"].get("engine"):
+        raise ScenarioRulesError("upgrade_transition_database_facts_unavailable")
+    if not observed.pop("plugins_complete"):
         raise ScenarioRulesError("upgrade_transition_plugin_facts_unavailable")
-    plugins = plugin_observation.get("inventory")
-    if (plugin_observation.get("schema") != PLUGIN_INVENTORY_SCHEMA
-            or plugin_observation.get("instance_uid") != uid
-            or plugin_observation.get("root") != providers["application_root"]
-            or plugin_observation.get("status") != "ok" or plugin_observation.get("complete") is not True
-            or plugin_observation.get("last_known") is not False
-            or not isinstance(plugins, list) or plugin_observation.get("inventory_sha256") != inventory_sha256(plugins)):
-        raise ScenarioRulesError("upgrade_transition_plugin_facts_unavailable")
-    return {"php_version": php_version, "plugins": canonical_inventory(plugins),
-            "database": {key: database[key] for key in ("engine", "version", "version_tuple", "active") if key in database}}
+    return {**observed, "plugins": canonical_inventory(plugin_observation["inventory"])}
 
 
 def authorize_transition(config: Any, providers: Mapping[str, Any], target: str, *,

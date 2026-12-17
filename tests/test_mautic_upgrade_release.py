@@ -158,6 +158,48 @@ def test_normal_observation_uses_remote_instance_db_and_clears_failed_fact(monke
     assert observed[key]["database"] is None
 
 
+def test_normal_state_reports_same_selected_facts_as_cli(tmp_path, monkeypatch, routes):
+    from test_contact_field_metadata_state import pusher_fixture
+    from mcd_agent import state_push
+    from mcd_agent.daemon import TaskStore
+    from mcd_agent.models import DBConfig, MauticInstall
+
+    with tempfile.TemporaryDirectory(dir=tmp_path) as root:
+        store = TaskStore(str(tmp_path / "state.db"))
+        try:
+            pusher = pusher_fixture(tmp_path, monkeypatch, store)
+            catalog = tmp_path / "catalog.json"
+            catalog.write_text(json.dumps(routes))
+            record = {"scenario_id": "mautic-upgrade", "catalog_path": catalog,
+                      "catalog_sha256": hashlib.sha256(catalog.read_bytes()).hexdigest()}
+            monkeypatch.setattr("mcd_agent.operation_support_providers.scenario_operations", lambda _: [record])
+            monkeypatch.setattr(state_push, "collect_operation_support", lambda *a, **k: {})
+            monkeypatch.setattr(state_push, "collect_mautic_version", lambda *a, **k: SOURCE)
+            monkeypatch.setattr("mcd_agent.mautic_patch_public_catalog.fetch_catalog", lambda _: {"schema": "unavailable"})
+            php_bin = str(Path(root) / "php8.4")
+            monkeypatch.setattr(state_push, "collect_mautic_install_readiness", lambda _: {
+                "php": {"versions": {"8.4": {"binary": php_bin}}}})
+            db = DBConfig("sql.example.test", 3307, "selected", "user", "private-password", "")
+            install = MauticInstall(UID, UID, root, "/console", install_type="composer",
+                                    runtime_php_bin=php_bin, db=db)
+            plugins = observation(instance_uid=UID, root=root, inventory=[])
+            monkeypatch.setattr(state_push, "_plugin_inventory_observation", lambda *a: plugins)
+            store.put_runtime_sync(runtime_key(UID), plugins)
+            monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda _: SimpleNamespace(
+                get_server_info=lambda: "8.4.11", close=lambda: None))
+            report, = pusher.build_payload(installs=[install], profile_name="fixture", now_ts=100,
+                                           include_signals=False)["instances"]
+            facts = report["mautic_transition_facts"]
+            cached = release._cached_transition_facts(pusher.cfg, {
+                "instance_uid": UID, "application_root": root, "php_bin": php_bin,
+                "database_host": db.host, "database_port": str(db.port), "database_name": db.name})
+            assert facts == {"php_version": cached["php_version"], "database": cached["database"],
+                             "plugins_complete": True}
+            assert "sql.example.test" not in json.dumps(facts) and "private-password" not in json.dumps(facts)
+        finally:
+            store.close()
+
+
 def test_legacy_http_control_uses_only_exact_synced_https_closure_origin(tmp_path, monkeypatch):
     from mcd_agent import scenario_sync
 

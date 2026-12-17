@@ -2845,10 +2845,11 @@ class MCCStatePusher:
             host_fingerprint=state_identity["host_fingerprint"],
         )
         from mcd_agent.mautic_release_authorization import runtime_capabilities as release_capabilities
-        from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_sources
+        from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_facts, transition_sources
         from mcd_agent.operation_support_providers import scenario_operations
         scenarios = scenario_operations(self.cfg)
         db_observation_sources = transition_sources(scenarios) if getattr(self, "runtime_store", None) is not None else set()
+        transition_placements = []
         instances = []
         artifacts = []
         active_installs = []
@@ -2884,11 +2885,6 @@ class MCCStatePusher:
                 run_as_user=self.cfg.mautic_run_as_user,
                 expected_major=i.mautic_major,
             )
-            if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
-                try:
-                    observe_database(self.runtime_store, i)
-                except Exception:
-                    logging.warning("Could not cache the selected database observation for Mautic upgrades")
             patch_observation = patch_inventory_observation(
                 install=i,
                 mautic_version=mautic_version,
@@ -2940,6 +2936,8 @@ class MCCStatePusher:
                 }
             if isinstance(patch_observation, dict):
                 instance_payload["patch_inventory"] = patch_observation
+            if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
+                transition_placements.append((i, instance_payload))
             instances.append(instance_payload)
         instances.sort(key=lambda x: str(x["instance_uid"]))
         artifacts.sort(key=lambda x: str(x["instance_uid"]))
@@ -2952,7 +2950,16 @@ class MCCStatePusher:
                 if self.runtime_store.get_runtime_sync(READINESS_KEY) != observations:
                     self.runtime_store.put_runtime_sync(READINESS_KEY, observations)
             except Exception:
-                logging.warning("Could not cache PHP and database readiness for Mautic upgrades")
+                logging.warning("Could not cache PHP readiness for Mautic upgrades")
+            for install, instance_payload in transition_placements:
+                database = None
+                try:
+                    database = observe_database(self.runtime_store, install)
+                except Exception:
+                    logging.warning("Could not cache the selected database observation for Mautic upgrades")
+                instance_payload["mautic_transition_facts"] = transition_facts(
+                    readiness, install.runtime_php_bin or self.cfg.php_bin, database,
+                    instance_payload["plugin_inventory"], uid=install.instance_uid, root=install.root)
         payload: dict[str, Any] = {
             "schema": "mcd-state-v1",
             "apt_capabilities": apt_job_capability(),
