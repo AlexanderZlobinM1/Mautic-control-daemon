@@ -65,6 +65,26 @@ def detect_install_type(root: str) -> str:
     return detect_host_install_type(root)
 
 
+def observe_registered_host_install_type(root: str, console_path: str) -> str | None:
+    """Classify an observed host layout independently of its DB connection facts."""
+    from mcd_agent.mautic_root_mapping import discover_root_mapping
+    from mcd_agent.mautic_version_cache import read_mautic_version_evidence_read_only
+
+    try:
+        layout = discover_root_mapping(root)
+        project = Path(layout["project_root"])
+        if project / layout["console_relative_path"] != Path(console_path):
+            return None
+        install_type = detect_install_type(root)
+        if install_type == "composer":
+            return install_type
+        if install_type == "zip" and read_mautic_version_evidence_read_only(project)["source"] == "static_metadata":
+            return install_type
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def plugin_dir_candidates(root: str | Path) -> list[Path]:
     base = Path(root)
     try:

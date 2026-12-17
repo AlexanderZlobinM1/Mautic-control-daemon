@@ -145,3 +145,56 @@ def test_artifact_delete_descriptor_preserves_exact_native_identity_flags(tmp_pa
     assert row["operation_id"]=="mautic-delete:delete"
     args=_build_parser().parse_args(row["command"]["tokens"]+row["command"]["fixed_arguments"]+["--delete-files","--dry-run"])
     assert args.root==str(root) and args.instance_uid=="selected" and args.instance_code=="0000m" and args.instance_state=="artifact" and args.dry_run
+
+
+def test_normal_inventory_refresh_restores_native_migration_support(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mcd_agent.inventory import InstanceInventory
+    from test_mautic_patch_context import fixture
+
+    _, roots = fixture(tmp_path, monkeypatch)
+    composer, zip_root = roots
+    (composer / "composer.json").write_text('{"name":"mautic/recommended-project"}')
+    for root in roots:
+        (root / "app/config/local.php").unlink()
+        (root / "config").mkdir()
+        (root / "config/local.php").write_text("<?php $parameters = [];")
+        (root / "composer.lock").write_text('{"packages":[{"name":"mautic/core-lib","version":"7.1.3"}]}')
+        (root / "app/release_metadata.json").write_text('{"version":"7.1.3"}')
+    config = SimpleNamespace(
+        state_db_path=str(tmp_path / "state.sqlite"),
+        discovery_roots=[str(root) for root in roots],
+        exclude_path_contains=[],
+        supported_mautic_majors=[5, 7],
+        custom_instances=[],
+    )
+    expected_migration = {
+        "instance-migration:source_quiesce",
+        "instance-migration:source_restore",
+        "instance-migration:source_finalize",
+    }
+    expected_types = {str(composer): "composer", str(zip_root): "zip"}
+
+    with InstanceInventory(config.state_db_path) as inventory:
+        assert inventory.rescan(config) == len(roots)
+        with inventory.conn:
+            inventory.conn.execute("UPDATE instances SET install_type=NULL")
+        for install in inventory.list_instances():
+            report = collect_operation_support(config, instance_uid=install.instance_uid)
+            assert not expected_migration.intersection(row["operation_id"] for row in report["operations"])
+
+        assert inventory.rescan(config) == len(roots)
+        for install in inventory.list_instances():
+            report = collect_operation_support(config, instance_uid=install.instance_uid, expected_root=install.root)
+            assert report["status"] == "ok" and report["errors"] == []
+            assert report["instance"]["install_type"] == expected_types[install.root]
+            assert expected_migration <= {row["operation_id"] for row in report["operations"]}
+
+        (zip_root / "app/release_metadata.json").unlink()
+        (zip_root / "composer.lock").unlink()
+        assert inventory.rescan(config) == len(roots)
+        unrecognized = next(install for install in inventory.list_instances() if install.root == str(zip_root))
+        report = collect_operation_support(config, instance_uid=unrecognized.instance_uid)
+        assert not report["instance"]["install_type"]
+        assert not expected_migration.intersection(row["operation_id"] for row in report["operations"])

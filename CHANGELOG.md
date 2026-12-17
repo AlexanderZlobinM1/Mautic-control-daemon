@@ -1,3 +1,6 @@
+## 1.6.207 - 2026-12-17
+- Persist the observed Mautic install type during ordinary inventory refresh. Restore native migration command availability for supported registered layouts and leave unrecognized layouts unavailable.
+
 ## 1.6.206 - 2026-12-16
 - Keep ordinary segment scheduling independent from super-priority workers and their persisted claims. Reconcile lost super-priority workers as failures in their own lane and preserve process ownership across external observation.
 

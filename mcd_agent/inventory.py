@@ -246,6 +246,10 @@ class InstanceInventory:
         return f"{uid}-{suffix}"
 
     def _upsert_install(self, inst: MauticInstall, source: str | None = None) -> None:
+        from mcd_agent.install_type import observe_registered_host_install_type
+
+        if not str(inst.install_type or "").strip() and str(inst.runtime or "host").strip().lower() == "host":
+            inst.install_type = observe_registered_host_install_type(inst.root, inst.console_path)
         db = inst.db
         uid = self._resolve_unique_uid(inst.instance_uid or build_domain_uid(domain=inst.primary_domain, root=inst.root, name=inst.name), inst.root)
         instance_code = None

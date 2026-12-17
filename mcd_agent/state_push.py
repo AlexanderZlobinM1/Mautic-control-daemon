@@ -46,7 +46,7 @@ from mcd_agent.docker_image_inventory import collect_signed_inventory
 from mcd_agent.commercial_portal import _host_fingerprint
 from mcd_agent.install_readiness import collect_mautic_install_readiness
 from mcd_agent.instance_size import DU_TIMEOUT_SEC, INSTANCE_SIZE_REFRESH_SEC, InstanceSizeCache
-from mcd_agent.install_type import detect_install_type, is_complete_plugin_bundle, plugin_dir_candidates
+from mcd_agent.install_type import is_complete_plugin_bundle, plugin_dir_candidates
 from mcd_agent.instance_identity import (
     pending_migration_target,
     INSTANCE_STATE_SCHEMA,
@@ -3080,7 +3080,7 @@ class MCCStatePusher:
             plugins = canonical_inventory(plugin_observation.get("inventory"))
             plugin_inventory_observations.append(plugin_observation)
             sender = _detect_sender_profile(i.root, plugins)
-            install_type = str(i.install_type or detect_install_type(i.root)).strip().lower() or "unknown"
+            install_type = str(i.install_type or "").strip().lower() or "unknown"
             runtime_profile = build_runtime_profile(
                 runtime=i.runtime,
                 install_type=install_type,
