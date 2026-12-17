@@ -57,6 +57,36 @@ class MigrationProvider:
         return 0
 
 
+class CompletedStateProvider(MigrationProvider):
+    def __init__(self, plan, matched=True):
+        super().__init__(state="executed")
+        self.plan = plan
+        self.matched = matched
+
+    def __call__(self, plan, _operation, _phase):
+        binding = {
+            "schema": "mcd-mautic-patch-facts-admission-v1",
+            "plan_sha256": "0" * 64,
+            "completed_states": {},
+        }
+        record = plan["patches"][0]
+        state = {
+            "schema": "mcd-mautic-patch-completed-state-observation-v1",
+            "source_files": [],
+            "observation": {"schema": "mcd-mautic-patch-facts-v1", "facts": []},
+            "matched": self.matched,
+        }
+        state["observations_sha256"] = "0" * 64
+        binding["completed_states"] = {record["id"]: state}
+        return {"schema": "mcd-mautic-patch-facts-admission-v1",
+                "observation_binding": binding,
+                "observations_sha256": executor.canonical_json_sha256(binding),
+                "records": {record["id"]: {"preconditions": True, "rollback_preconditions": True}},
+                "completed_states": binding["completed_states"],
+                "invocation": {"operation": "apply", "phase": plan["phase"]},
+                "invocation_sha256": "0" * 64}
+
+
 class MauticPatchPlanV3Tests(unittest.TestCase):
     def migration_plan(self, *, run_id="fixture-run"):
         plan = _plan()
@@ -96,6 +126,67 @@ class MauticPatchPlanV3Tests(unittest.TestCase):
         repeated = executor.execute(str(self.root), plan, facts_provider=provider)
         self.assertEqual(repeated["patches"][0]["migrations"][0]["decision"], "already")
         self.assertEqual(repeated["patches"][0]["migrations"][0]["after_state"], "executed")
+
+    def test_completed_state_accepts_historical_source_without_reapplying_payload(self):
+        plan = self.migration_plan(run_id="historical-completed")
+        migration_path = plan["patches"][0]["doctrine_migrations"][0]["source_path"]
+        source_sha = hashlib.sha256((self.root / migration_path).read_bytes()).hexdigest()
+        plan["patches"][0]["completed_state"] = {
+            "schema": "mcd-mautic-patch-completed-state-v1",
+            "source_files": [{"path": migration_path, "sha256": ["0" * 64, source_sha, "f" * 64]}],
+            "migrations": [{"fqcn": MIGRATION, "table_suffix": "migrations",
+                             "version_column": "version", "encoding": "fqcn_utf8"}],
+            "predicates": [
+                {"kind": "column_nullability", "table_suffix": "user_preferences",
+                 "column": "preferences", "expected": "not_null"},
+                {"kind": "column_null_count", "table_suffix": "user_preferences",
+                 "column": "preferences", "expected": 0},
+            ],
+        }
+        provider = CompletedStateProvider(plan, matched=True)
+        before = self.source.read_bytes()
+        admission = executor.atomic_preflight(str(self.root), plan, facts_provider=provider)
+        result = executor.execute(str(self.root), plan, facts_provider=provider,
+                                  accepted_facts=admission["facts_receipt"])
+        self.assertEqual(result["patches"][0]["decision"], "already")
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(provider.executed, [])
+
+    def test_completed_state_mismatch_falls_back_to_normal_pending_path(self):
+        plan = self.migration_plan(run_id="historical-mismatch")
+        migration_path = plan["patches"][0]["doctrine_migrations"][0]["source_path"]
+        plan["patches"][0]["completed_state"] = {
+            "schema": "mcd-mautic-patch-completed-state-v1",
+            "source_files": [{"path": migration_path, "sha256": ["0" * 64]}],
+            "migrations": [{"fqcn": MIGRATION, "table_suffix": "migrations",
+                             "version_column": "version", "encoding": "fqcn_utf8"}],
+            "predicates": [{"kind": "column_null_count", "table_suffix": "user_preferences",
+                             "column": "preferences", "expected": 0}],
+        }
+        provider = CompletedStateProvider(plan, matched=False)
+        provider.states[MIGRATION] = "pending"
+        admission = executor.atomic_preflight(str(self.root), plan, facts_provider=provider)
+        result = executor.execute(str(self.root), plan, facts_provider=provider,
+                                  accepted_facts=admission["facts_receipt"])
+        self.assertEqual(result["patches"][0]["decision"], "applied")
+        self.assertEqual(provider.executed, [MIGRATION])
+
+    def test_completed_state_requires_bound_observation_receipt(self):
+        plan = self.migration_plan(run_id="historical-missing-receipt")
+        migration_path = plan["patches"][0]["doctrine_migrations"][0]["source_path"]
+        plan["patches"][0]["completed_state"] = {
+            "schema": "mcd-mautic-patch-completed-state-v1",
+            "source_files": [{"path": migration_path, "sha256": "0" * 64}],
+            "migrations": [{"fqcn": MIGRATION, "table_suffix": "migrations",
+                             "version_column": "version", "encoding": "fqcn_utf8"}],
+            "predicates": [{"kind": "column_null_count", "table_suffix": "user_preferences",
+                             "column": "preferences", "expected": 0}],
+        }
+        class MissingProvider:
+            def __call__(self, *_args, **_kwargs):
+                return {"records": {}, "observations_sha256": "0" * 64}
+        with self.assertRaisesRegex(executor.PatchPlanV3Error, "completed_state_observation_missing"):
+            executor.atomic_preflight(str(self.root), plan, facts_provider=MissingProvider())
 
     def test_fixed_source_pending_migration_resumes_without_source_reapply(self):
         plan = self.migration_plan()

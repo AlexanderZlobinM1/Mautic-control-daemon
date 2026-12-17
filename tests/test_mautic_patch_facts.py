@@ -25,6 +25,28 @@ def test_filtered_count_requires_explicit_integer_domain():
         validate_predicates(rows[1:])
 
 
+def test_completed_state_schema_predicates_prove_not_null_and_zero_nulls():
+    validate_predicates([
+        {"kind": "column_nullability", "table_suffix": "user_preferences",
+         "column": "preferences", "expected": "not_null"},
+        {"kind": "column_null_count", "table_suffix": "user_preferences",
+         "column": "preferences", "expected": 0},
+    ])
+
+
+@pytest.mark.parametrize("row", [
+    {"kind": "column_nullability", "table_suffix": "user_preferences",
+     "column": "preferences", "expected": "unknown"},
+    {"kind": "column_null_count", "table_suffix": "user_preferences",
+     "column": "preferences", "expected": -1},
+    {"kind": "column_null_count", "table_suffix": "user_preferences",
+     "column": "preferences", "expected": True},
+])
+def test_completed_state_schema_predicates_reject_unknown_values(row):
+    with pytest.raises(PatchFactsError, match="fact_null(?:ability|_count)_fields_invalid"):
+        validate_predicates([row])
+
+
 @pytest.mark.parametrize("value", [True, "0", None, 0.0])
 def test_filter_values_are_typed_integers(value):
     rows = predicates()

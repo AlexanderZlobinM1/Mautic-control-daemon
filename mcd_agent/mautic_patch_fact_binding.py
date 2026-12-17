@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import copy
+import hashlib
 from typing import Any
 
 from mcd_agent.mautic_patch_facts import PatchFactsError, ReadOnlyObserver, digest
@@ -16,6 +17,7 @@ def needs_facts(plan: dict[str, Any]) -> bool:
         record.get("preconditions")
         or record.get("rollback_preconditions")
         or record.get("doctrine_migrations")
+        or record.get("completed_state")
         for record in records
     )
 
@@ -24,7 +26,8 @@ def needs_predicate_facts(plan: dict[str, Any]) -> bool:
     records = plan.get("patches")
     if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
         raise PatchFactsError("fact_records_invalid")
-    return any(record.get("preconditions") or record.get("rollback_preconditions") for record in records)
+    return any(record.get("preconditions") or record.get("rollback_preconditions")
+               or record.get("completed_state") for record in records)
 
 
 def _select_instance(installs, selected_root):
@@ -68,6 +71,9 @@ def validate_context(plan: dict[str, Any]) -> None:
         for field in ("preconditions", "rollback_preconditions"):
             if field in record:
                 validate_predicates(record[field])
+        completed = record.get("completed_state")
+        if completed is not None:
+            validate_predicates(completed["predicates"])
 
 
 def require_receipt(accepted: dict[str, Any], current: dict[str, Any]) -> None:
@@ -183,15 +189,58 @@ def bound_provider(config: Any, selected_root: str):
         if observation["database_identity"]["database_name"] != db.name:
             raise PatchFactsError("fact_actual_database_binding_mismatch")
         admitted_connection = connection_binding
+        completed_states: dict[str, dict[str, Any]] = {}
+        for record in plan["patches"]:
+            descriptor = record.get("completed_state")
+            if not isinstance(descriptor, dict):
+                continue
+            migration_predicates = [
+                {"kind": "migration_execution_state", "table_suffix": item["table_suffix"],
+                 "version_column": item["version_column"], "migration": item["fqcn"],
+                 "encoding": item["encoding"], "expected": "executed"}
+                for item in descriptor["migrations"]
+            ]
+            predicates_for_completion = migration_predicates + list(descriptor["predicates"])
+            synthetic_id = "COMPLETED-" + digest(record["id"])[:16].upper()
+            synthetic = copy.deepcopy(plan)
+            synthetic["patches"] = [{"id": synthetic_id, "preconditions": predicates_for_completion}]
+            synthetic.pop("completed_state", None)
+            completion_observation = observe(synthetic, operation, phase)
+            source_rows = []
+            source_match = True
+            for source in descriptor["source_files"]:
+                path = Path(selected_root) / source["path"]
+                expected_hashes = source["sha256"] if isinstance(source["sha256"], list) else [source["sha256"]]
+                actual = None
+                if not path.is_symlink() and path.is_file():
+                    try:
+                        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+                    except OSError:
+                        actual = None
+                matched = actual in expected_hashes
+                source_match = source_match and matched
+                source_rows.append({"path": source["path"], "expected_sha256": expected_hashes,
+                                    "actual_sha256": actual, "matched": matched})
+            completion_observation_value = completion_observation["observation_binding"]["observation"]
+            database_match = bool(completion_observation["records"].get(synthetic_id, {}).get("preconditions"))
+            state = {"schema": "mcd-mautic-patch-completed-state-observation-v1",
+                     "source_files": source_rows, "observation": completion_observation_value,
+                     "matched": bool(source_match and database_match)}
+            state["observations_sha256"] = digest(state)
+            completed_states[record["id"]] = state
         binding = {"schema": "mcd-mautic-patch-facts-admission-v1", "execution_context": context,
                    "database_binding_sha256": digest(endpoint), "plan_sha256": digest(dict(plan, operation="apply")),
                    "run_id": plan["run_id"], "source_version": plan["source_version"], "target_version": plan["target_version"],
                    "trigger": plan["trigger"], "plan_phase": plan["phase"], "observation": observation}
+        if completed_states:
+            binding["completed_states"] = completed_states
         matches_by_record = {patch_id: {field: all(observation["facts"][index]["matched"] for index in indexes)
                                       for field, indexes in mapping.items()}
                              for patch_id, mapping in record_indexes.items()}
         receipt = {"schema": "mcd-mautic-patch-facts-admission-v1", "observation_binding": binding,
                    "observations_sha256": digest(binding), "records": matches_by_record}
+        if completed_states:
+            receipt["completed_states"] = completed_states
         return dict(receipt, invocation={"operation": operation, "phase": phase},
                     invocation_sha256=digest({"receipt": receipt, "operation": operation, "phase": phase}))
     def observe_declared_migrations(plan: dict[str, Any], operation: str, phase: str) -> dict[str, Any]:

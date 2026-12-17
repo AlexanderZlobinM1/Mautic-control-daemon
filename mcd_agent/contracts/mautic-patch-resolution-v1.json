@@ -1,7 +1,7 @@
 {
   "schema": "mcd-mautic-patch-resolution-v1",
   "minimum_agent_version": "1.7.105",
-  "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true, "declared_doctrine_migrations_v1": true},
+  "features": {"typed_execution_context_v1": true, "facts_receipt_binding_v1": true, "typed_context_preflight_v1": true, "release_transition_authorization_v3": true, "prepared_target_input_v1": true, "declared_doctrine_migrations_v1": true, "completed_forward_state_v1": true},
   "prepared_target_input": {
     "schema": "mcd-mautic-prepared-target-input-v1",
     "request_field": "prepared_target_json|prepared_target_file",
@@ -66,10 +66,13 @@
     "fact_kind_fields": {
       "column_integer_domain": {"required_keys": ["predicate", "observed", "matched", "metadata"], "observed_required_keys": ["total", "null_count", "invalid_count"], "observed_types": "nonnegative integers, never boolean", "matched": "true only with null_count=invalid_count=0 and integer schema"},
       "table_row_count": {"required_keys": ["predicate", "observed", "matched"], "observed_type": "nonnegative integer, never boolean", "matched": "recompute predicate comparison against observed"},
-      "migration_execution_state": {"required_keys": ["predicate", "observed", "matched", "exact_match_count", "storage_sha256", "metadata"], "observed_values": ["pending", "executed"], "exact_match_count": "0 for pending, 1 for executed; other values reject", "storage_sha256_input": "sorted complete verified UTF-8 FQCN storage value array", "matched": "observed equals predicate.expected"}
+      "migration_execution_state": {"required_keys": ["predicate", "observed", "matched", "exact_match_count", "storage_sha256", "metadata"], "observed_values": ["pending", "executed"], "exact_match_count": "0 for pending, 1 for executed; other values reject", "storage_sha256_input": "sorted complete verified UTF-8 FQCN storage value array", "matched": "observed equals predicate.expected"},
+      "column_nullability": {"required_keys": ["predicate", "observed", "matched", "metadata"], "observed_values": ["nullable", "not_null"], "matched": "observed equals predicate.expected"},
+      "column_null_count": {"required_keys": ["predicate", "observed", "matched", "metadata"], "observed_type": "nonnegative integer, never boolean", "matched": "observed equals predicate.expected"}
     },
     "metadata_required_keys": ["data_type", "column_type", "nullable", "charset", "collation", "engine"],
     "records": "object keyed by exact selected patch IDs; each value has exactly preconditions and rollback_preconditions booleans, recomputed as conjunction over its mapped facts; absent list is empty conjunction true",
+    "completed_states": "optional object keyed by records declaring completed_state; each value is mcd-mautic-patch-completed-state-observation-v1 and is included in observation_binding before observations_sha256",
     "independent_verification": [
       "Require receipt for every typed selected plan; reject extra/missing keys, unknown schemas, wrong JSON types and noncanonical digests.",
       "Bind execution_context to persisted immutable plan context and authenticated selected instance; observation.table_prefix equals context.table_prefix.",
@@ -77,21 +80,39 @@
       "Reconstruct ordered predicates from immutable plan; require exact fact predicate sequence and recompute matched booleans, records and all_matched.",
       "Verify database_identity digest, observation_binding digest and invocation digest independently; invocation operation/phase must equal submitted evidence operation/phase and be permitted by the immutable plan workflow.",
       "Configured endpoint digest and migration storage digest are host attestations: without independently known endpoint/storage bytes MCC cannot recompute them; do not claim otherwise. Pin database identity and endpoint digest to first accepted admission for this run and reject later drift.",
-      "Fresh admission/apply/rollback observation invariants are identical excluding invocation; conditional skips stay explicit. Successful phase is not proof that skipped patches were applied."
+      "Fresh admission/apply/rollback observation invariants are identical excluding invocation; conditional skips stay explicit. Successful phase is not proof that skipped patches were applied.",
+      "completed_state is a capability-gated historical-forward branch: all listed source SHA alternatives, exactly one declared migration identity, and every typed database predicate must match in one bound receipt; otherwise the ordinary source path or fail-closed result applies."
     ]
   },
   "plan_optional_fields": ["execution_context"],
   "execution_context_fields": ["instance_uid", "application_root", "table_prefix"],
-  "predicate_kinds": ["column_integer_domain", "table_row_count", "migration_execution_state"],
+  "predicate_kinds": ["column_integer_domain", "table_row_count", "migration_execution_state", "column_nullability", "column_null_count"],
   "typed_predicate_contract": {
     "column_integer_domain": {"fields": ["kind", "table_suffix", "column", "allowed_values"], "semantics": "verified integer schema and complete domain; sorted unique integer values, never booleans; any NULL, invalid value, missing or nontransactional schema blocks"},
     "table_row_count": {"fields": ["kind", "table_suffix", "filters", "comparison", "value"], "filter_fields": ["column", "comparison", "value"], "filter_comparison": "equal", "comparisons": ["equal", "greater_than"], "semantics": "each filtered column requires a matching column_integer_domain predicate in the same condition group; exact typed integers, validated identifiers and bound values; unknown never becomes zero"},
     "migration_execution_state": {"fields": ["kind", "table_suffix", "version_column", "migration", "encoding", "expected"], "encoding": "fqcn_utf8", "expected": ["pending", "executed"], "semantics": "textual UTF-8 storage, byte-exact returned FQCN; zero exact matches pending, one executed, duplicate exact match/NULL/numeric alias/case-folded target near-match/unknown schema or encoding blocks; no storage initialization"},
+    "column_nullability": {"fields": ["kind", "table_suffix", "column", "expected"], "expected": ["nullable", "not_null"], "semantics": "read-only information_schema metadata from the selected database; missing or unknown columns block"},
+    "column_null_count": {"fields": ["kind", "table_suffix", "column", "expected"], "expected": "nonnegative integer", "semantics": "read-only count of SQL NULL values in the selected database; missing or nontransactional schema blocks"},
     "selection": "all facts are read in a read-only repeatable-read transaction before any skip; verified precondition conjunction false is skip_condition_not_required, true retains source gates; unknown blocks",
     "binding": "execution_context required for typed records, independently rediscovered selected instance must match UID/application-root/explicit local prefix and DB name; actual server/database identity and configured connection fingerprint are bound to receipts, never credentials",
     "hashing": "sorted compact ensure_ascii UTF-8 JSON plus LF; observations_sha256 binds original apply plan/hash/run/source/target/trigger/plan phase/context/database identity and ordered typed observations; invocation_sha256 additionally binds actual operation and phase; timestamps excluded",
     "admission": "read before target preparation, re-read before live source mutation, before phase apply and immediately before file writes; any observation or context drift blocks",
     "rollback": "all rollback_preconditions for the complete plan must be verified true; original receipts and complete reverse snapshot hash chain checked before any phase restores. Executed or unknown dependent migration blocks; no SQL/down migration"
+  },
+  "completed_state_contract": {
+    "schema": "mcd-mautic-patch-completed-state-v1",
+    "record_field": "completed_state",
+    "source_files": "one or more declared source_paths, each with one or more explicit SHA-256 alternatives; no wildcard or version-derived digest",
+    "migrations": "must exactly equal the record doctrine_migrations identities and bind each migration source_path through source_files",
+    "predicates": "typed read-only predicates evaluated against the selected database; source digest, exact migration cardinality, nullability and NULL count are all required when declared",
+    "old_agent_behavior": "agents without completed_forward_state_v1 receive the original record variant and never receive this field"
+  },
+  "catalog_execution_variants": {
+    "field": "execution_variants",
+    "feature": "completed_forward_state_v1",
+    "shape": "optional object on a catalog record; the selected feature maps to exactly patch_path, payload, patch_sha256, gate and completed_state",
+    "overlay": "a capable agent validates the selected variant and overlays it only while building the immutable internal plan; base record identity, dependencies, applicability and catalog bytes remain unchanged",
+    "compatibility": "older agents ignore this optional field and use the base record; a capable agent rejects malformed, unknown or digest-mismatched variants and never silently falls back"
   },
   "request_schema": "mcc-mautic-patch-resolve-v1",
   "response_schema": "mcc-mautic-patch-resolved-v1",
@@ -215,7 +236,8 @@
     "legacy_state",
     "doctrine_migrations",
     "preconditions",
-    "rollback_preconditions"
+    "rollback_preconditions",
+    "completed_state"
   ],
   "patch_record_field_allowlists": {
     "git_patch_v1": {
@@ -236,7 +258,8 @@
         "legacy_state",
         "doctrine_migrations",
         "preconditions",
-        "rollback_preconditions"
+        "rollback_preconditions",
+        "completed_state"
       ]
     },
     "db_json_normalize_v1": {

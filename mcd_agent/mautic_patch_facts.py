@@ -88,6 +88,18 @@ def validate_predicates(predicates: Any) -> None:
                     or len(row["migration"].encode("utf-8")) > 1024):
                 raise PatchFactsError("fact_migration_fields_invalid")
             _identifier(row["version_column"])
+        elif kind == "column_nullability":
+            if (set(row) != {"kind", "table_suffix", "column", "expected"}
+                    or not isinstance(row.get("column"), str)
+                    or row.get("expected") not in {"nullable", "not_null"}):
+                raise PatchFactsError("fact_nullability_fields_invalid")
+            _identifier(row["column"])
+        elif kind == "column_null_count":
+            if (set(row) != {"kind", "table_suffix", "column", "expected"}
+                    or type(row.get("expected")) is not int
+                    or row["expected"] < 0 or row["expected"] > 2**63 - 1):
+                raise PatchFactsError("fact_null_count_fields_invalid")
+            _identifier(row["column"])
         else:
             raise PatchFactsError("fact_kind_unsupported")
     # Counting a filtered column is allowed only after its complete domain has
@@ -295,7 +307,10 @@ class ReadOnlyObserver:
             self.connection.rollback()
 
     def observe(self, predicates: list[dict[str, Any]]) -> dict[str, Any]:
-        validate_predicates(predicates)
+        if not isinstance(predicates, list):
+            raise PatchFactsError("fact_predicates_invalid")
+        if predicates:
+            validate_predicates(predicates)
         rows: dict[int, dict[str, Any]] = {}
         try:
             with self.connection.cursor() as cursor:
@@ -355,7 +370,7 @@ class ReadOnlyObserver:
                         actual = _count(cursor.fetchone()["actual"])
                         matched = actual == predicate["value"] if predicate["comparison"] == "equal" else actual > predicate["value"]
                         observation.update(observed=actual, matched=matched)
-                    else:
+                    elif kind == "migration_execution_state":
                         column = _identifier(predicate["version_column"])
                         metadata = self._migration_column(cursor, table, column)
                         cursor.execute(f"SELECT `{column}` AS version FROM `{table}` LIMIT 10001")
@@ -364,6 +379,21 @@ class ReadOnlyObserver:
                         observation.update(observed=state, exact_match_count=cardinality,
                                            storage_sha256=digest(sorted(values)), metadata=metadata,
                                            matched=state == predicate["expected"])
+                    elif kind == "column_nullability":
+                        column = _identifier(predicate["column"])
+                        metadata = self._column(cursor, table, column)
+                        observed = "not_null" if str(metadata.get("nullable", "")).upper() == "NO" else "nullable"
+                        if str(metadata.get("nullable", "")).upper() not in {"NO", "YES"}:
+                            raise PatchFactsError("fact_nullability_unknown")
+                        observation.update(observed=observed, metadata=metadata,
+                                           matched=observed == predicate["expected"])
+                    elif kind == "column_null_count":
+                        column = _identifier(predicate["column"])
+                        metadata = self._column(cursor, table, column)
+                        cursor.execute(f"SELECT COUNT(*) AS null_count FROM `{table}` WHERE `{column}` IS NULL")
+                        actual = _count(cursor.fetchone()["null_count"])
+                        observation.update(observed=actual, metadata=metadata,
+                                           matched=actual == predicate["expected"])
                     rows[index] = observation
             ordered = [rows[index] for index in range(len(predicates))]
             return {"schema": SCHEMA, "database_identity": identity,

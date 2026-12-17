@@ -14,6 +14,9 @@ from mcd_agent.mautic_patch_plan_v2 import _range_matches
 from mcd_agent.mautic_patch_resolution import _contract, _endpoint, _version_tuple, canonical_json_sha256
 
 CATALOG_SCHEMA = "mcc-mautic-patch-catalog-v1"
+_EXECUTION_VARIANT_FEATURE = "completed_forward_state_v1"
+_EXECUTION_VARIANT_FIELDS = frozenset({"patch_path", "payload", "patch_sha256", "gate", "completed_state"})
+_EXECUTION_VARIANT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 
 
 class PublicPatchCatalogError(RuntimeError):
@@ -102,12 +105,49 @@ def select_records(catalog: dict[str, Any], *, version: str, install_type: str,
     return sorted(matches, key=lambda row: (row["phase_order"], row["id"]))
 
 
+def _effective_record(row: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
+    """Overlay one capability-gated execution variant without changing the catalog row.
+
+    The catalog remains one immutable document.  Older agents do not know this
+    optional field and therefore execute the base record.  A capable agent must
+    validate the whole variant before using any of its bytes or gates; malformed
+    variants never silently fall back to the base record.
+    """
+    variants = row.get("execution_variants")
+    if variants is None:
+        return row
+    if not isinstance(variants, dict) or not variants:
+        raise PublicPatchCatalogError("patch_execution_variants_invalid")
+    if any(not isinstance(key, str) or not _EXECUTION_VARIANT_KEY_RE.fullmatch(key) for key in variants):
+        raise PublicPatchCatalogError("patch_execution_variant_key_invalid")
+    selected = variants.get(_EXECUTION_VARIANT_FEATURE)
+    if selected is None:
+        raise PublicPatchCatalogError("patch_execution_variant_unsupported")
+    if contract.get("features", {}).get(_EXECUTION_VARIANT_FEATURE) is not True:
+        return row
+    if row.get("execution_kind") != "git_patch_v1" or not isinstance(selected, dict):
+        raise PublicPatchCatalogError("patch_execution_variant_invalid")
+    if set(selected) != _EXECUTION_VARIANT_FIELDS:
+        raise PublicPatchCatalogError("patch_execution_variant_fields_invalid")
+    effective = deepcopy(row)
+    effective.update(deepcopy(selected))
+    payload = effective.get("payload")
+    patch_path = effective.get("patch_path")
+    patch_sha256 = effective.get("patch_sha256")
+    if (not isinstance(patch_path, str) or not isinstance(payload, str)
+            or not isinstance(patch_sha256, str)
+            or hashlib.sha256(payload.encode("utf-8")).hexdigest() != patch_sha256):
+        raise PublicPatchCatalogError("public_patch_payload_integrity_invalid")
+    return effective
+
+
 def internal_plan(catalog: dict[str, Any], records: list[dict[str, Any]], *, source_version: str,
                   target_version: str, install_type: str, trigger: str, phase: str,
                   operation: str, run_id: str, execution_context: dict[str, str] | None = None) -> dict[str, Any]:
     contract = _contract()
     patches, payloads = [], []
     for row in records:
+        row = _effective_record(row, contract)
         fields = contract["patch_record_field_allowlists"].get(row.get("execution_kind"))
         if not isinstance(fields, dict):
             raise PublicPatchCatalogError("patch_execution_kind_unsupported")

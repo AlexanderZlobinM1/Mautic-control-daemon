@@ -276,6 +276,26 @@ def _bind_migration_states(outcomes: list[dict[str, Any]], observation: dict[str
             outcome["decision"] = "migration_pending"
 
 
+def _completed_state_outcome(record: dict[str, Any], facts: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return an already-completed outcome only from the new bound receipt.
+
+    A source gate alone is intentionally insufficient here: a historical
+    source digest is accepted only with the independently observed migration,
+    nullability, and NULL-count facts bound to the same database receipt.
+    """
+    if record.get("completed_state") is None:
+        return None
+    if not isinstance(facts, dict) or not isinstance(facts.get("completed_states"), dict):
+        raise PatchPlanV3Error("patch_completed_state_observation_missing")
+    state = facts["completed_states"].get(record["id"])
+    if not isinstance(state, dict) or state.get("schema") != "mcd-mautic-patch-completed-state-observation-v1":
+        raise PatchPlanV3Error("patch_completed_state_observation_invalid")
+    if state.get("matched") is True:
+        return {"id": record["id"], "decision": "already", "gates": [],
+                "completed_state": state}
+    return None
+
+
 def _simulate(root: Path, plan: dict[str, Any], phase: str | None = None, facts: dict[str, Any] | None = None) -> tuple[Path, list[dict[str, Any]], dict[str, tuple[bytes | None, int]]]:
     temp = Path(tempfile.mkdtemp(prefix="mcd-patch-v3-"))
     try:
@@ -301,6 +321,10 @@ def _simulate_inner(root: Path, plan: dict[str, Any], phase: str | None, temp: P
     outcomes: list[dict[str, Any]] = []
     final: dict[str, tuple[bytes | None, int]] = {}
     for record in records:
+        completed = _completed_state_outcome(record, facts)
+        if completed is not None:
+            outcomes.append(completed)
+            continue
         if record.get("preconditions"):
             if facts is None:
                 raise PatchPlanV3Error("typed_facts_provider_required")
@@ -606,6 +630,10 @@ def verify_applied(root_value: str, plan_value: dict[str, Any] | str, *, accepte
     root = _root(root_value)
     outcomes = []
     for record in plan["patches"]:
+        completed = _completed_state_outcome(record, accepted_facts)
+        if completed is not None:
+            outcomes.append(completed)
+            continue
         if record.get("preconditions") and accepted_facts is not None and not accepted_facts["records"][record["id"]]["preconditions"]:
             outcomes.append({"id": record["id"], "decision": "skip_condition_not_required", "gates": []})
             continue

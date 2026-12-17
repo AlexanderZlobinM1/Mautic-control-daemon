@@ -219,6 +219,71 @@ def _validate_doctrine_migrations(value: Any, source_paths: set[str]) -> None:
         seen_paths.add(source_path)
 
 
+def _validate_completed_state(value: Any, source_paths: set[str], doctrine_migrations: Any) -> None:
+    """Validate the optional forward-completion branch.
+
+    This is deliberately data-only.  The executor does not know a patch ID,
+    table, column, or migration name; the catalog binds those facts to the
+    selected source files and the independently observed database.
+    """
+    if value is None:
+        return
+    if not isinstance(value, dict) or set(value) != {
+        "schema", "source_files", "migrations", "predicates"
+    } or value.get("schema") != "mcd-mautic-patch-completed-state-v1":
+        raise MauticPatchResolutionError("completed_state_descriptor_invalid")
+    source_files = value.get("source_files")
+    if not isinstance(source_files, list) or not 1 <= len(source_files) <= 16:
+        raise MauticPatchResolutionError("completed_state_source_files_invalid")
+    seen_paths: set[str] = set()
+    for row in source_files:
+        digests = row.get("sha256")
+        if isinstance(digests, str):
+            digests = [digests]
+        if (not isinstance(row, dict) or set(row) != {"path", "sha256"}
+                or not _safe_relative_path(row.get("path"))
+                or row["path"] not in source_paths or row["path"] in seen_paths
+                or not isinstance(digests, list) or not 1 <= len(digests) <= 16
+                or len(set(digests)) != len(digests)
+                or any(not isinstance(item, str) or not _SHA64_RE.fullmatch(item) for item in digests)):
+            raise MauticPatchResolutionError("completed_state_source_file_invalid")
+        seen_paths.add(row["path"])
+    migrations = value.get("migrations")
+    if not isinstance(migrations, list) or not 1 <= len(migrations) <= 16:
+        raise MauticPatchResolutionError("completed_state_migrations_invalid")
+    seen_migrations: set[str] = set()
+    for row in migrations:
+        required = {"fqcn", "table_suffix", "version_column", "encoding"}
+        if not isinstance(row, dict) or set(row) != required:
+            raise MauticPatchResolutionError("completed_state_migration_fields_invalid")
+        fqcn = row.get("fqcn")
+        if (not isinstance(fqcn, str) or not _MIGRATION_FQCN_RE.fullmatch(fqcn)
+                or len(fqcn.encode("utf-8")) > 1024 or fqcn in seen_migrations
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(row.get("table_suffix", "")))
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(row.get("version_column", "")))
+                or row.get("encoding") != "fqcn_utf8"):
+            raise MauticPatchResolutionError("completed_state_migration_invalid")
+        seen_migrations.add(fqcn)
+    if not isinstance(doctrine_migrations, list) or len(doctrine_migrations) != len(migrations):
+        raise MauticPatchResolutionError("completed_state_migration_binding_invalid")
+    declared = {
+        (row.get("fqcn"), row.get("table_suffix"), row.get("version_column"), row.get("encoding"))
+        for row in doctrine_migrations if isinstance(row, dict)
+    }
+    completed = {(row["fqcn"], row["table_suffix"], row["version_column"], row["encoding"])
+                 for row in migrations}
+    if len(declared) != len(doctrine_migrations) or declared != completed:
+        raise MauticPatchResolutionError("completed_state_migration_binding_invalid")
+    migration_paths = {row.get("source_path") for row in doctrine_migrations if isinstance(row, dict)}
+    if not migration_paths.issubset(seen_paths):
+        raise MauticPatchResolutionError("completed_state_migration_source_unbound")
+    try:
+        from mcd_agent.mautic_patch_facts import validate_predicates
+        validate_predicates(value["predicates"])
+    except ValueError as exc:
+        raise MauticPatchResolutionError(str(exc)) from exc
+
+
 def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigger: str, phase: str) -> None:
     plan_fields = set(contract["plan_fields"])
     if not plan_fields.issubset(plan) or set(plan) - plan_fields - set(contract.get("plan_optional_fields", [])):
@@ -301,6 +366,7 @@ def _validate_plan_records(plan: dict[str, Any], contract: dict[str, Any], trigg
                 raise MauticPatchResolutionError("patch_gate_logic_invalid")
             _validate_gates(record, set(source_paths))
             _validate_doctrine_migrations(record.get("doctrine_migrations"), set(source_paths))
+            _validate_completed_state(record.get("completed_state"), set(source_paths), record.get("doctrine_migrations"))
             payload_path = record.get("payload_path")
             if not _safe_relative_path(payload_path, suffix=".patch") or payload_path not in payload_by_path or payload_path in used_payload_paths:
                 raise MauticPatchResolutionError("patch_payload_reference_invalid")

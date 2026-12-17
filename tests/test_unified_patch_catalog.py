@@ -72,6 +72,52 @@ def test_published_checkbox_versions_are_not_hidden_by_legacy_selectors():
     assert not select_records(document([row]), version="7.2.3", install_type="composer")
 
 
+def test_capability_variant_is_overlaid_only_for_internal_plan_and_preserves_base():
+    value = catalog_fixture()
+    base = value["records"][0]
+    variant = deepcopy(base)
+    variant["payload"] = variant["payload"].replace("after", "forward")
+    variant["patch_sha256"] = hashlib.sha256(variant["payload"].encode()).hexdigest()
+    variant["gate"] = deepcopy(base["gate"])
+    variant["completed_state"] = {
+        "schema": "mcd-mautic-patch-completed-state-v1",
+        "source_files": [{"path": "docroot/app/fixture.txt", "sha256": ["0" * 64]}],
+        "migrations": [],
+        "predicates": [],
+    }
+    base["execution_variants"] = {
+        "completed_forward_state_v1": {
+            key: deepcopy(variant[key])
+            for key in ("patch_path", "payload", "patch_sha256", "gate", "completed_state")
+        }
+    }
+    value = document([base])
+    original = deepcopy(value["records"][0])
+    planned = internal_plan(value, select_records(value, version="7.2.3", install_type="composer"),
+        source_version="7.2.3", target_version="7.2.3", install_type="composer",
+        trigger="operator_action", phase="before_plugin_reload", operation="verify",
+        run_id="variant-test", execution_context={
+            "instance_uid": "fixture-instance",
+            "application_root": "/var/www/fixture",
+            "table_prefix": "",
+        })
+    assert planned["patches"][0]["completed_state"] == variant["completed_state"]
+    assert planned["payloads"][0]["sha256"] == variant["patch_sha256"]
+    assert value["records"][0] == original
+
+
+def test_malformed_capability_variant_fails_closed():
+    value = catalog_fixture()
+    value["records"][0]["execution_variants"] = {
+        "completed_forward_state_v1": {"patch_path": "fixtures/generic.patch"}
+    }
+    with pytest.raises(PublicPatchCatalogError, match="variant_fields_invalid"):
+        internal_plan(value, select_records(value, version="7.2.3", install_type="composer"),
+            source_version="7.2.3", target_version="7.2.3", install_type="composer",
+            trigger="operator_action", phase="before_plugin_reload", operation="verify",
+            run_id="variant-invalid")
+
+
 def test_reference_only_apply_repeat_and_rollback_use_real_engine_and_cached_inventory(tmp_path, monkeypatch):
     config, installs = populated(tmp_path, monkeypatch)
     selected, neighbor = installs
