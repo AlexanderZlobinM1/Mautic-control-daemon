@@ -385,7 +385,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
             raise ScenarioRulesError("scenario_rules_bundle_invalid")
         line_targets = is_upgrade and releases.uses_line_targets(catalog_manifest)
         if line_targets:
-            fields.add("database_host")
+            fields.update(("database_host", "database_name", "database_port"))
         inventory_scope = record["rules"]["context"].get("inventory")
         scope_options = {}
         if inventory_scope is not None:

@@ -78,17 +78,21 @@ def _seed_fact_cache(tmp_path):
     alias = tmp_path / "php-alias"
     alias.symlink_to(php)
     instance = {"source_version": SOURCE, "install_type": "composer", "instance_uid": UID,
-                "application_root": str(tmp_path), "php_bin": str(php), "database_host": "localhost"}
-    facts = {"php": {"versions": {"8.4": {"binary": str(alias)}}},
-             "database": {"engine": "mariadb", "version": "11.4.5-MariaDB",
-                          "version_tuple": [11, 4, 5], "active": True, "service": "mariadb"}}
+                "application_root": str(tmp_path), "php_bin": str(php),
+                "database_host": "db.example.test", "database_port": "3307", "database_name": "mautic"}
+    facts = {"php": {"versions": {"8.4": {"binary": str(alias)}}}}
+    database = {"binding": {"root": str(tmp_path), "database_host": "db.example.test",
+                            "database_port": "3307", "database_name": "mautic"},
+                "database": {"engine": "mariadb", "version": "11.4.5-MariaDB",
+                             "version_tuple": [11, 4, 5], "active": True}}
     plugins = observation(instance_uid=UID, root=str(tmp_path), inventory=[])
     conn = sqlite3.connect(config.state_db_path)
     try:
         with conn:
             conn.execute("CREATE TABLE runtime_sync(key TEXT PRIMARY KEY, payload_json TEXT, updated_at REAL)")
             conn.executemany("INSERT INTO runtime_sync VALUES(?,?,0)",
-                             [(release.READINESS_KEY, json.dumps(facts)), (runtime_key(UID), json.dumps(plugins))])
+                             [(release.READINESS_KEY, json.dumps(facts)), (runtime_key(UID), json.dumps(plugins)),
+                              (release._DATABASE_KEY + UID, json.dumps(database))])
     finally:
         conn.close()
     return config, instance
@@ -128,9 +132,30 @@ def test_unknown_selected_facts_fail_closed_without_network(tmp_path, monkeypatc
     config, instance = _seed_fact_cache(tmp_path)
     monkeypatch.setattr(release, "_mcc_json", lambda *a, **k: pytest.fail("incomplete facts sent to MCC"))
     with pytest.raises(ScenarioRulesError, match="plugin_facts_unavailable"):
-        release.authorize_transition(config, {**instance, "application_root": "/different"}, TARGET)
+        with sqlite3.connect(config.state_db_path) as conn:
+            conn.execute("DELETE FROM runtime_sync WHERE key=?", (runtime_key(UID),))
+        release.authorize_transition(config, instance, TARGET)
     with pytest.raises(ScenarioRulesError, match="database_facts_unavailable"):
         release.authorize_transition(config, {**instance, "database_host": "external.test"}, TARGET)
+
+
+def test_normal_observation_uses_remote_instance_db_and_clears_failed_fact(monkeypatch):
+    observed = {}
+    store = SimpleNamespace(get_runtime_sync=observed.get, put_runtime_sync=observed.__setitem__)
+    database = SimpleNamespace(host="sql.example.test", port=3307, name="selected")
+    install = SimpleNamespace(root="/srv/current", db=database, instance_uid=UID)
+    closed = []
+    connection = SimpleNamespace(get_server_info=lambda: "5.5.5-11.4.5-MariaDB", close=lambda: closed.append(True))
+    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda db: connection if db.cfg is database else None)
+    release.observe_database(store, install)
+    key = release._DATABASE_KEY + UID
+    assert closed == [True]
+    assert observed[key]["binding"] == {"root": "/srv/current", "database_host": "sql.example.test",
+                                         "database_port": "3307", "database_name": "selected"}
+    assert observed[key]["database"]["version_tuple"] == [11, 4, 5]
+    monkeypatch.setattr("mcd_agent.db.MauticDB._connect", lambda _: None)
+    release.observe_database(store, install)
+    assert observed[key]["database"] is None
 
 
 def test_legacy_http_control_uses_only_exact_synced_https_closure_origin(tmp_path, monkeypatch):

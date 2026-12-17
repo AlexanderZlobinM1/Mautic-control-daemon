@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from mcd_agent.state_db import connect_state_db
 
 
 READINESS_KEY = "mautic_install_readiness"
+_DATABASE_KEY = "mautic_upgrade_database:"
 _RELEASES_PATH = "/agent/mautic/releases"
 _VERSION = re.compile(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})")
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -98,6 +100,52 @@ def uses_line_targets(manifest: Mapping[str, Any]) -> bool:
                                              for row in targets)
 
 
+def transition_sources(scenarios: list[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """Find source placements whose loaded definitions require DB facts."""
+    for row in scenarios:
+        if row.get("scenario_id") != "mautic-upgrade":
+            continue
+        try:
+            raw = Path(row["catalog_path"]).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != row["catalog_sha256"]:
+                return set()
+            targets = json.loads(raw)["targets"]
+            return {(route["source_line"], install_type) for route in targets
+                    if route.get("upgrade_kind") == "release_transition"
+                    for install_type in route["install_types"]}
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return set()
+    return set()
+
+
+def observe_database(store: Any, install: Any) -> None:
+    """Extend normal state observation using the selected instance's DB session."""
+    from mcd_agent.db import MauticDB
+    from mcd_agent.install_readiness import _database_version_tuple
+
+    db = install.db
+    binding = {"root": install.root, "database_host": db.host if db else None,
+               "database_name": db.name if db else None, "database_port": str(db.port) if db else None}
+    facts = None
+    if db is not None:
+        try:
+            # The authenticated protocol handshake provides the selected
+            # server's version without any queries or database writes.
+            with closing(MauticDB(db)._connect()) as connection:
+                version = connection.get_server_info()
+            if re.match(r"^\d+\.\d+", version):
+                engine = "mariadb" if "mariadb" in version.lower() else "mysql"
+                facts = {"engine": engine, "version": version,
+                         "version_tuple": _database_version_tuple(version, engine), "active": True}
+        except Exception:
+            # A failed current observation cannot authorize with older facts.
+            facts = None
+    key = _DATABASE_KEY + install.instance_uid
+    observed = {"binding": binding, "database": facts}
+    if store.get_runtime_sync(key) != observed:
+        store.put_runtime_sync(key, observed)
+
+
 def _zip_fields(artifact: Any) -> dict[str, str]:
     if not isinstance(artifact, Mapping):
         raise ScenarioRulesError("upgrade_release_zip_artifact_unavailable")
@@ -174,8 +222,8 @@ def _cached_transition_facts(config: Any, providers: Mapping[str, Any]) -> dict[
     uri = Path(config.state_db_path).absolute().as_uri() + "?mode=ro"
     try:
         with closing(connect_state_db(uri, uri=True, read_only=True)) as conn:
-            rows = conn.execute("SELECT key,payload_json FROM runtime_sync WHERE key IN (?,?)",
-                                (READINESS_KEY, runtime_key(uid)))
+            rows = conn.execute("SELECT key,payload_json FROM runtime_sync WHERE key IN (?,?,?)",
+                                (READINESS_KEY, runtime_key(uid), _DATABASE_KEY + uid))
             cached = {key: json.loads(raw) for key, raw in rows}
     except (sqlite3.Error, ValueError):
         raise ScenarioRulesError("upgrade_transition_cached_facts_unavailable") from None
@@ -194,9 +242,14 @@ def _cached_transition_facts(config: Any, providers: Mapping[str, Any]) -> dict[
                         and str(Path(fact["binary"]).resolve()) == php_bin), "")
     if not php_version:
         raise ScenarioRulesError("upgrade_transition_php_facts_unavailable")
-    database = readiness.get("database")
-    if (providers.get("database_host") not in {"localhost", "127.0.0.1", "::1"}
-            or not isinstance(database, Mapping) or not database.get("engine") or not database.get("version")):
+    observation = cached.get(_DATABASE_KEY + uid)
+    if not isinstance(observation, Mapping):
+        raise ScenarioRulesError("upgrade_transition_database_facts_unavailable")
+    binding = {"root": providers["application_root"], **{key: providers.get(key) for key in
+               ("database_host", "database_name", "database_port")}}
+    database = observation.get("database")
+    if (observation.get("binding") != binding or not isinstance(database, Mapping)
+            or not database.get("engine") or not database.get("version")):
         raise ScenarioRulesError("upgrade_transition_database_facts_unavailable")
 
     plugin_observation = cached.get(runtime_key(uid))

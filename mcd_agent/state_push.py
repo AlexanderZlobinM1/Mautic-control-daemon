@@ -2845,6 +2845,10 @@ class MCCStatePusher:
             host_fingerprint=state_identity["host_fingerprint"],
         )
         from mcd_agent.mautic_release_authorization import runtime_capabilities as release_capabilities
+        from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_sources
+        from mcd_agent.operation_support_providers import scenario_operations
+        scenarios = scenario_operations(self.cfg)
+        db_observation_sources = transition_sources(scenarios) if getattr(self, "runtime_store", None) is not None else set()
         instances = []
         artifacts = []
         active_installs = []
@@ -2880,6 +2884,11 @@ class MCCStatePusher:
                 run_as_user=self.cfg.mautic_run_as_user,
                 expected_major=i.mautic_major,
             )
+            if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
+                try:
+                    observe_database(self.runtime_store, i)
+                except Exception:
+                    logging.warning("Could not cache the selected database observation for Mautic upgrades")
             patch_observation = patch_inventory_observation(
                 install=i,
                 mautic_version=mautic_version,
@@ -2938,9 +2947,8 @@ class MCCStatePusher:
         component_projection = external_component_capability_projection(self.cfg, refresh=True)
         readiness = collect_mautic_install_readiness(self.cfg)
         if self.runtime_store is not None:
-            from mcd_agent.mautic_upgrade_release import READINESS_KEY
             try:
-                observations = {"php": readiness.get("php"), "database": readiness.get("database")}
+                observations = {"php": readiness.get("php")}
                 if self.runtime_store.get_runtime_sync(READINESS_KEY) != observations:
                     self.runtime_store.put_runtime_sync(READINESS_KEY, observations)
             except Exception:
@@ -2982,7 +2990,7 @@ class MCCStatePusher:
             },
             "runtime_overrides": _runtime_overrides_for_state_push(self.cfg),
             "scenario_runtime": read_scenario_runtime(self.cfg),
-            "operation_support": collect_operation_support(self.cfg),
+            "operation_support": collect_operation_support(self.cfg, scenarios=scenarios),
             "maintenance_state": collect_maintenance_state(self.cfg),
             "config_state": {
                 "path": self.cfg.config_file_path,
