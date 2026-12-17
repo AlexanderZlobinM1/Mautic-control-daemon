@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from mcd_agent import mautic_upgrade_release as releases
 from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, RunnerExecutionError, RunnerTimeoutError
 from mcd_agent.scenario_context import provide
 from mcd_agent.scenario_rules import (
@@ -149,7 +150,7 @@ def _transition_candidate_ok(candidate: Mapping[str, Any], *, source_version: st
     return True
 
 
-def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], source_version: str, install_type: str, requested: str, *, allow_current: bool = False) -> str | None:
+def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], source_version: str, install_type: str, requested: str, *, allow_current: bool = False, same_line_only: bool = False) -> str | None:
     source = _semver(source_version)
     if source is None:
         raise ScenarioRulesError("scenario_rules_source_version_invalid")
@@ -162,6 +163,8 @@ def _resolve_target(manifest: Mapping[str, Any], transition: Mapping[str, Any], 
         target = str(item.get("target_version") or item.get("version") or "").strip()
         parsed = _semver(target)
         if parsed is None or parsed < source or parsed == source and not allow_current:
+            continue
+        if same_line_only and parsed[:2] != source[:2]:
             continue
         source_line = str(item.get("source_line") or "").strip()
         if source_line and source_line != f"{source[0]}.{source[1]}":
@@ -373,6 +376,16 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         from mcd_agent.scenario_context import required_provider_fields
         fields = required_provider_fields(record["rules"])
         uses_target = any(part.startswith("target_resolver.") for expression in expressions for part in expression.split("|"))
+        is_upgrade = uses_target and record["rules"]["module"]["id"] == "mautic-upgrade"
+        catalog_raw = Path(str(record["catalog_path"])).read_bytes()
+        if is_upgrade and hashlib.sha256(catalog_raw).hexdigest() != record["catalog_sha256"]:
+            raise ScenarioRulesError("scenario_rules_bundle_integrity_mismatch")
+        catalog_manifest = json.loads(catalog_raw)
+        if not isinstance(catalog_manifest, Mapping):
+            raise ScenarioRulesError("scenario_rules_bundle_invalid")
+        line_targets = is_upgrade and releases.uses_line_targets(catalog_manifest)
+        if line_targets:
+            fields.add("database_host")
         inventory_scope = record["rules"]["context"].get("inventory")
         scope_options = {}
         if inventory_scope is not None:
@@ -391,19 +404,38 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
                 raise ScenarioRulesError("upgrade_resume_run_invalid")
             from mcd_agent.mautic_upgrade_runtime import resume_context
             resume = resume_context(config, str(value["instance_uid"]), value["resume_from_run"], providers, requested_target)
-        catalog_manifest = json.loads(Path(str(record["catalog_path"])).read_text(encoding="utf-8"))
-        if not isinstance(catalog_manifest, Mapping):
-            raise ScenarioRulesError("scenario_rules_bundle_invalid")
-        target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {}, providers["source_version"], providers["install_type"], requested_target, allow_current=bool(resume)) if uses_target else None
+        target = None
+        release_fields = {}
+        if line_targets:
+            target, release_fields = releases.select_target(config, catalog_manifest, providers, requested_target,
+                                                             resume, scenario=record)
+        elif uses_target:
+            target = _resolve_target(catalog_manifest, record.get("upgrade_transition") or {},
+                                     providers["source_version"], providers["install_type"], requested_target,
+                                     allow_current=bool(resume), same_line_only=is_upgrade)
         if uses_target and not target:
             reason = "downgrade_forbidden" if requested_target and (_semver(requested_target) is not None and _semver(requested_target) <= (_semver(providers["source_version"]) or (0, 0, 0))) else "no_eligible_published_scenario"
             return {"status": "no_update_available", "current_version": providers["source_version"], "requested_target": requested_target or None, "resolved_target": None, "reason": reason, "no_op": True}
-        if uses_target and record["rules"]["module"]["id"] == "mautic-upgrade":
-            _bind_upgrade_context(config, record, value, providers, target, resume=resume)
+        upgrade_source = resume.get("resume_source_version") or providers.get("source_version")
+        cross_line = is_upgrade and _semver(upgrade_source)[:2] != _semver(target)[:2]
+        if cross_line and not line_targets:
+            raise ScenarioRulesError("upgrade_transition_line_route_required")
         stage, bundle, entrypoint, _rules_path, patch_catalog, zip_catalog = _materialize(record)
         try:
+            if cross_line:
+                # An exact old cache pin can identify an artifact, but cannot
+                # stand in for the operation currently advertised to MCC.
+                active = next((row for row in load_local_command_rules(config)
+                               if row["rules"]["module"]["id"] == "mautic-upgrade"), None)
+                pins = ("catalog_sha256", "rules_sha256", "bundle_manifest_sha256")
+                if active is None or any(active[key] != record[key] for key in pins):
+                    raise ScenarioRulesError("upgrade_transition_scenario_not_active")
+                release_fields.update(releases.authorize_transition(config, providers, target, scenario=record))
+            if is_upgrade:
+                _bind_upgrade_context(config, record, value, providers, target, resume=resume)
             providers.update({
                 **resume,
+                **release_fields,
                 "target_version": target,
                 "scenario_catalog": str(stage.name) + "/standalone-manifest.json",
                 "patch_catalog": str(patch_catalog) if patch_catalog is not None else None,
@@ -418,7 +450,7 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
                 from mcd_agent.mautic_patch_public_catalog import catalog_url
                 providers["patch_catalog_url"] = catalog_url(config)
             from mcd_agent.mautic_upgrade_runtime import admission
-            guard = admission(config, value["instance_uid"], providers["run_id"]) if uses_target and record["rules"]["module"]["id"] == "mautic-upgrade" else nullcontext(maintenance)
+            guard = admission(config, value["instance_uid"], providers["run_id"]) if is_upgrade else nullcontext(maintenance)
             with guard as maintenance:
                 if resume:
                     if resume_context(config, str(value["instance_uid"]), value["resume_from_run"], providers, requested_target) != resume:
@@ -450,6 +482,8 @@ def _execute_record(record: Mapping[str, Any], value: Mapping[str, Any], job: Ma
         return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_failed"))[:128], "terminal_receipt": dict(result) if isinstance(result, Mapping) else None, "runner_evidence": dict(getattr(exc, "evidence", {}) or {}), **({"maintenance": maintenance} if maintenance else {})}
     except RunnerTimeoutError as exc:
         return {"status": "failed", "reason": str(getattr(exc, "code", "scenario_runner_timeout"))[:128], "runner_evidence": dict(getattr(exc, "evidence", {}) or {}), **({"maintenance": maintenance} if maintenance else {})}
-    except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError) as exc:
+    except releases.TransitionDenied as exc:
+        return {"status": "failed", "reason": exc.code, "upgrade_transition": exc.details}
+    except (ScenarioRulesError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         return {"status": "failed", "reason": getattr(exc, "code", "scenario_command_context_failed"),
                 **({"maintenance": getattr(exc,"evidence")} if isinstance(getattr(exc,"evidence",None),dict) else {})}

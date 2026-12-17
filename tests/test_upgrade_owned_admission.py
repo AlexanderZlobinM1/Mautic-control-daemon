@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import tempfile
@@ -337,7 +338,8 @@ def test_generic_runner_restores_owned_admission_on_execution_error(tmp_path, mo
     record = {"rules": {"module": {"id": "mautic-upgrade"},
         "execution": {"operation_id": "command.inputs.run_id"}, "context": {"bindings": {
         "target": "target_resolver.latest_compatible_target", "root": "selected_instance.application_root"}}},
-        "catalog_path": str(catalog), "scenario_id": "mautic-upgrade", "scenario_revision": "fixture"}
+        "catalog_path": str(catalog), "catalog_sha256": hashlib.sha256(catalog.read_bytes()).hexdigest(),
+        "scenario_id": "mautic-upgrade", "scenario_revision": "fixture"}
     monkeypatch.setattr(runtime, "provide", lambda *a, **k: {
         "application_root": selected.root, "source_version": "7.2.3", "install_type": "composer"})
     def materialize(_record):

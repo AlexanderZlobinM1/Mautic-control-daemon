@@ -384,6 +384,20 @@ def _closure_location(root: Path, row: Mapping[str, Any]) -> tuple[Path, str, st
     return root / row["id"] / row["version"] / "bundle", relative, origin
 
 
+def published_api_origin(config: Any, *, scenario_id: str, revision: str, catalog_sha256: str) -> str:
+    """Use the HTTPS authority of an exact, currently selected MCC closure."""
+    runtime = read_runtime(config, verify_objects=False)
+    for row in runtime.get("scenarios", []):
+        integrity = row.get("scenario_catalog_integrity") or {}
+        if (row["id"] == scenario_id and row["version"] == revision
+                and integrity.get("sha256") == "sha256:" + catalog_sha256):
+            _, _, catalog_base = _closure_location(runtime_root(config), row)
+            url = urlsplit(catalog_base)
+            if url.path.startswith(f"/api/v1/agent/scenarios/{runtime['family']}/{scenario_id}/{revision}/catalog/"):
+                return f"https://{url.netloc}"
+    return ""
+
+
 def _closure_files(manifest_path: Path) -> list[Mapping[str, Any]]:
     from mcd_agent.scenario_rules import _safe_relative
     doc = json.loads(manifest_path.read_bytes())

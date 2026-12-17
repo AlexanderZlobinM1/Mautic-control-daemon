@@ -79,6 +79,15 @@ def test_successful_scan_replaces_last_known_inventory():
     assert store.get_runtime_sync(runtime_key("instance-a"))["inventory"] == observed["inventory"]
 
 
+def test_unchanged_plugin_list_is_cached_for_the_current_root():
+    store = MemoryStore()
+    with patch("mcd_agent.state_push._scan_installed_plugins", return_value=[]):
+        _plugin_inventory_observation(_install(root="/old"), store)
+        _plugin_inventory_observation(_install(root="/new"), store)
+
+    assert store.get_runtime_sync(runtime_key("instance-a"))["root"] == "/new"
+
+
 def test_pending_inventory_is_multi_instance_and_deduplicated():
     store = MemoryStore()
     first = {"instance_uid": "instance-a", "root": "/a", "inventory_sha256": "sha256:a", "observed_at_utc": "t1"}

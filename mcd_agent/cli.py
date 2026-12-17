@@ -1899,6 +1899,7 @@ def _run_custom_menu(cfg) -> int:
 
 def _run_cached_upgrade_menu(cfg, root):
     from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
+    from mcd_agent.mautic_upgrade_release import uses_line_targets
     from mcd_agent.scenario_command_runtime import _resolve_target
     import uuid
     install = load_cached_install(cfg, root=root)
@@ -1910,15 +1911,21 @@ def _run_cached_upgrade_menu(cfg, root):
         return 2
     record = records[0]
     manifest = json.loads(Path(record["catalog_path"]).read_text())
-    target = _resolve_target(manifest, record.get("upgrade_transition") or {},
-        context["source_version"], install.install_type, "")
-    if not target:
-        print("No compatible newer target in the loaded scenario")
+    target = None
+    prompt = "Apply the approved upgrade within the current release line? [y/N]: "
+    if not uses_line_targets(manifest):
+        target = _resolve_target(manifest, record.get("upgrade_transition") or {},
+            context["source_version"], install.install_type, "", same_line_only=True)
+        if not target:
+            print("No compatible newer target in the loaded scenario")
+            return 0
+        print(f"Mautic {context['source_version']} → {target}")
+        prompt = "Apply upgrade? [y/N]: "
+    if _ask(prompt).strip().lower() not in {"y", "yes"}:
         return 0
-    print(f"Mautic {context['source_version']} → {target}")
-    if _ask("Apply upgrade? [y/N]: ").strip().lower() not in {"y", "yes"}:
-        return 0
-    value = {"instance_uid": install.instance_uid, "run_id": "cli-upgrade-" + uuid.uuid4().hex, "target": target}
+    value = {"instance_uid": install.instance_uid, "run_id": "cli-upgrade-" + uuid.uuid4().hex}
+    if target:
+        value["target"] = target
     rules = record["rules"]
     result = execute_scenario_command({"job_id": value["run_id"],
         "capability": {"capability_id": capability_id(rules)},

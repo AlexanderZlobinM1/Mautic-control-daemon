@@ -1819,7 +1819,7 @@ def _plugin_inventory_observation(
             previous=previous if isinstance(previous, dict) else None,
         )
     if runtime_store is not None:
-        semantic_fields = ("status", "complete", "last_known", "inventory", "inventory_sha256", "scan_error")
+        semantic_fields = ("root", "status", "complete", "last_known", "inventory", "inventory_sha256", "scan_error")
         if not isinstance(previous, dict) or any(previous.get(key) != current.get(key) for key in semantic_fields):
             runtime_store.put_runtime_sync(plugin_inventory_runtime_key(uid), current)
     return current
@@ -2936,6 +2936,15 @@ class MCCStatePusher:
         artifacts.sort(key=lambda x: str(x["instance_uid"]))
 
         component_projection = external_component_capability_projection(self.cfg, refresh=True)
+        readiness = collect_mautic_install_readiness(self.cfg)
+        if self.runtime_store is not None:
+            from mcd_agent.mautic_upgrade_release import READINESS_KEY
+            try:
+                observations = {"php": readiness.get("php"), "database": readiness.get("database")}
+                if self.runtime_store.get_runtime_sync(READINESS_KEY) != observations:
+                    self.runtime_store.put_runtime_sync(READINESS_KEY, observations)
+            except Exception:
+                logging.warning("Could not cache PHP and database readiness for Mautic upgrades")
         payload: dict[str, Any] = {
             "schema": "mcd-state-v1",
             "apt_capabilities": apt_job_capability(),
@@ -2991,7 +3000,7 @@ class MCCStatePusher:
             "backup_profile": backup_profile_for_push(self.cfg),
             "backup_profile_sync": backup_profile_sync_payload(self.cfg),
             "apt_state": self._apt_state(now_ts),
-            "mautic_install_readiness": collect_mautic_install_readiness(self.cfg),
+            "mautic_install_readiness": readiness,
             "cluster_db": self._cluster_db_state(now_ts),
             "state_backend": self._state_backend_payload(now_ts),
             "cluster_assets": self._cluster_assets_payload(now_ts, active_installs),

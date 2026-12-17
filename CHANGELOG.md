@@ -1,3 +1,6 @@
+## 1.7.119 - 2026-12-17
+- Resolve line-based scenario targets from the approved MCC release catalog. Check the current MCC decision before a line transition and report its reasons on refusal. Retain the exact version bindings from existing scenarios.
+
 ## 1.7.117 - 2026-12-16
 - Keep ordinary segment scheduling independent from super-priority workers and their persisted claims. Reconcile lost super-priority workers as failures in their own lane and preserve process ownership across external observation.
 
