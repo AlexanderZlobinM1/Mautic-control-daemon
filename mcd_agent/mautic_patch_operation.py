@@ -59,7 +59,7 @@ def _persist_operation_receipt(context, receipt):
 
 def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
-        reconcile=True):
+        reconcile=True, execution_mode="normal", core_receipt_path=None):
     from contextlib import nullcontext
     from mcd_agent.source_operation import source_operation_lease
     lease = source_operation_lease(config) if operation in {"apply", "rollback"} else nullcontext()
@@ -74,7 +74,8 @@ def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                     raise ValueError("instance_maintenance_admission_blocked")
                 return _run(config, instance_uid=instance_uid, run_id=run_id, operation=operation,
                     patch_ids=patch_ids, phase=phase, target_version=target_version,
-                    catalog_sha256=catalog_sha256, trigger=trigger, reconcile=reconcile)
+                    catalog_sha256=catalog_sha256, trigger=trigger, reconcile=reconcile,
+                    execution_mode=execution_mode, core_receipt_path=core_receipt_path)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             reason = str(exc)
             code, _diagnostic = _failure_diagnostic(exc)
@@ -85,7 +86,7 @@ def run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
 
 def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         phase=None, target_version=None, catalog_sha256=None, trigger="operator_action",
-        reconcile=True):
+        reconcile=True, execution_mode="normal", core_receipt_path=None):
     receipt = dict(schema=SCHEMA, status="error", operation=operation,
         instance_uid=instance_uid, run_id=run_id, phase=phase, selected=[], records=[])
     context = None
@@ -93,6 +94,8 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         if (operation not in {"status", "verify", "apply", "rollback"}
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(run_id or ""))):
             raise ValueError("patch_operation_or_run_invalid")
+        if execution_mode not in {"normal", "db_only"} or (execution_mode == "db_only" and operation != "apply"):
+            raise ValueError("patch_execution_mode_invalid")
         if catalog_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", catalog_sha256):
             raise ValueError("patch_catalog_sha256_invalid")
         install = load_cached_install(config, instance_uid=instance_uid)
@@ -102,6 +105,9 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
         target = target_version or source
         from mcd_agent.mautic_upgrade_runtime import active_context
         active = active_context(config, install.instance_uid, run_id)
+        core_receipt = None
+        skeleton = None
+        deferred_ids = None
         if active is not None:
             if (active.get("target_version") != target or active.get("root") != install.root
                     or source not in {active.get("source_version"), target} or phase is None):
@@ -113,11 +119,45 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                 raise ValueError("patch_upgrade_admission_not_owned")
         elif target != source:
             raise ValueError("patch_target_not_bound_to_active_upgrade")
+        if execution_mode == "db_only":
+            if active is None or not core_receipt_path or not phase:
+                raise ValueError("patch_db_only_core_receipt_required")
+            if not owns_admission(config, install.root, run_id):
+                raise ValueError("patch_db_only_upgrade_admission_not_owned")
+            from mcd_agent.upgrade_skeleton import (
+                bound_descriptor, deferred_phase_record_ids,
+                load_core_receipt, validate_core_receipt_against_skeleton,
+            )
+            core_receipt = load_core_receipt(
+                core_receipt_path,
+                expected_run_id=run_id,
+                expected_instance_uid=install.instance_uid,
+                expected_root=install.root,
+                expected_target=target,
+            )
+            skeleton = bound_descriptor(config, instance_uid=install.instance_uid, run_id=run_id)
+            validate_core_receipt_against_skeleton(core_receipt, skeleton)
+            deferred_ids = deferred_phase_record_ids(skeleton, phase=phase)
+            bound_catalog_sha = str(skeleton["catalog_sha256"])
+            if catalog_sha256 is not None and catalog_sha256 != bound_catalog_sha:
+                raise ValueError("patch_db_only_catalog_binding_mismatch")
+            catalog_sha256 = bound_catalog_sha
+            if patch_ids is not None and set(patch_ids) != set(deferred_ids):
+                raise ValueError("patch_db_only_patch_selection_mismatch")
         catalog = fetch_catalog(config, expected_sha256=catalog_sha256)
         receipt.update(source_version=source, target_version=target,
             catalog_revision=catalog["revision"], catalog_sha256=catalog["sha256"])
-        records = select_records(catalog, version=target, install_type=install.install_type,
-            patch_ids=patch_ids, phase=phase, trigger=trigger)
+        if execution_mode == "db_only":
+            if deferred_ids:
+                records = select_records(catalog, version=target, install_type=install.install_type,
+                    patch_ids=deferred_ids, phase=phase, trigger=trigger)
+                if {row["id"] for row in records} != set(deferred_ids):
+                    raise ValueError("patch_db_only_patch_selection_mismatch")
+            else:
+                records = []
+        else:
+            records = select_records(catalog, version=target, install_type=install.install_type,
+                patch_ids=patch_ids, phase=phase, trigger=trigger)
         receipt["selected"] = [record["id"] for record in records]
         if operation == "status":
             from mcd_agent.patch_inventory import runtime_key
@@ -154,7 +194,8 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
                 install_type=install.install_type, trigger=trigger, phase=selected_phase,
                 operation=operation, run_id=engine_run, execution_context={
                     "instance_uid": install.instance_uid, **{key: context["context"][key]
-                        for key in ("application_root", "table_prefix")}})
+                        for key in ("application_root", "table_prefix")}},
+                execution_mode=execution_mode, core_receipt=core_receipt)
             from mcd_agent.mautic_patch_fact_binding import needs_facts, bound_provider
             provider = bound_provider(config, install.root) if needs_facts(plan) else None
             # Validate every selected phase and closure before the first write.
@@ -172,6 +213,9 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
             if result.get("status") != "success":
                 raise ValueError("patch_execution_failed")
         receipt["status"] = "success"
+        if execution_mode != "normal":
+            receipt["execution_mode"] = execution_mode
+            receipt["core_receipt"] = core_receipt
         if operation in {"apply", "rollback"} and records:
             _persist_operation_receipt(context, receipt)
         if operation in {"apply", "rollback"} and reconcile:

@@ -96,8 +96,19 @@ def _version(value: object) -> tuple[int, ...]:
 
 def uses_line_targets(manifest: Mapping[str, Any]) -> bool:
     targets = manifest.get("targets")
-    return isinstance(targets, list) and any(isinstance(row, Mapping) and "target_line" in row
-                                             for row in targets)
+    return isinstance(targets, list) and any(
+        isinstance(row, Mapping)
+        and (
+            "target_line" in row
+            or (
+                row.get("upgrade_kind") == "intra_line"
+                and row.get("line_scope") == "same_line"
+                and "source_line" not in row
+                and "target_line" not in row
+            )
+        )
+        for row in targets
+    )
 
 
 def transition_sources(scenarios: list[Mapping[str, Any]]) -> set[tuple[str, str]]:
@@ -226,10 +237,20 @@ def select_target(config: Any, manifest: Mapping[str, Any], providers: Mapping[s
         raise ScenarioRulesError("upgrade_transition_resume_unsupported")
     kind = "release_transition" if cross_line else "intra_line"
     install_type = providers["install_type"]
-    routes = [row for row in manifest["targets"]
-              if isinstance(row, Mapping) and row.get("upgrade_kind") == kind
-              and row.get("source_line") == source_line and row.get("target_line") == target_line
-              and isinstance(row.get("install_types"), list) and install_type in row["install_types"]]
+    exact_routes = [row for row in manifest["targets"]
+                    if isinstance(row, Mapping) and row.get("upgrade_kind") == kind
+                    and row.get("source_line") == source_line and row.get("target_line") == target_line
+                    and isinstance(row.get("install_types"), list) and install_type in row["install_types"]]
+    # A neutral same-line route is an explicit catalog capability, never an
+    # implicit fallback for a malformed or incomplete route.  Exact legacy
+    # routes win so old closures retain their original selection semantics.
+    routes = exact_routes
+    if not routes and kind == "intra_line":
+        routes = [row for row in manifest["targets"]
+                  if isinstance(row, Mapping) and row.get("upgrade_kind") == "intra_line"
+                  and row.get("line_scope") == "same_line"
+                  and "source_line" not in row and "target_line" not in row
+                  and isinstance(row.get("install_types"), list) and install_type in row["install_types"]]
     if len(routes) > 1:
         raise ScenarioRulesError("upgrade_release_route_ambiguous")
     if not routes:

@@ -53,6 +53,50 @@ def test_transition_requires_explicit_target_and_matching_route(routes, monkeypa
     assert release.select_target(None, routes, instance, TARGET, {}) == (None, {})
 
 
+def test_neutral_same_line_route_resolves_actual_line_after_exact_routes(monkeypatch):
+    manifest = {"targets": [{"upgrade_kind": "intra_line", "line_scope": "same_line",
+                             "install_types": ["composer"]}]}
+    monkeypatch.setattr(release, "_mcc_json", lambda *a, **k: {
+        "status": "ok", "branches": {"7.2": {"version": TARGET}},
+    })
+    instance = {"source_version": "7.2.5", "install_type": "composer"}
+    assert release.select_target(None, manifest, instance, "", {}) == (TARGET, {})
+
+
+def test_exact_same_line_route_wins_over_neutral_route(monkeypatch):
+    manifest = {"targets": [
+        {"source_line": "7.2", "target_line": "7.2", "upgrade_kind": "intra_line",
+         "install_types": ["composer"]},
+        {"upgrade_kind": "intra_line", "line_scope": "same_line", "install_types": ["composer"]},
+    ]}
+    monkeypatch.setattr(release, "_mcc_json", lambda *a, **k: {
+        "status": "ok", "branches": {"7.2": {"version": TARGET}},
+    })
+    instance = {"source_version": "7.2.5", "install_type": "composer"}
+    assert release.select_target(None, manifest, instance, "", {}) == (TARGET, {})
+
+
+def test_uses_line_targets_accepts_neutral_same_line_manifest():
+    assert release.uses_line_targets({"targets": [{
+        "upgrade_kind": "intra_line", "line_scope": "same_line", "install_types": ["composer"],
+    }]}) is True
+
+
+def test_neutral_same_line_route_uses_normal_release_execution_path(monkeypatch):
+    manifest = {"targets": [{
+        "upgrade_kind": "intra_line", "line_scope": "same_line", "install_types": ["composer"],
+    }]}
+    monkeypatch.setattr(release, "_mcc_json", lambda *a, **k: {
+        "status": "ok", "branches": {"7.2": {"version": TARGET}},
+    })
+    providers = {"install_type": "composer", "source_version": "7.2.3"}
+    # This is the same dispatch predicate used by the normal executor before
+    # selecting a target; neutral manifests must not fall into the legacy
+    # target_version resolver.
+    assert release.uses_line_targets(manifest)
+    assert release.select_target(None, manifest, providers, "", {}) == (TARGET, {})
+
+
 def test_zip_must_pin_url_sha_and_size_to_the_exact_version(routes, monkeypatch):
     row = {"version": TARGET, "zip_url": "https://artifacts.example.test/upgrade.zip",
            "zip_sha256": "a" * 64, "zip_size": 413}

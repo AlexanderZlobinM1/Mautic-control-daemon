@@ -223,6 +223,19 @@ def _validate_plan(plan: dict[str, Any]) -> str:
         raise PatchPlanV3Error("patch_run_id_invalid")
     if plan["operation"] not in {"status", "verify", "apply", "rollback"}:
         raise PatchPlanV3Error("patch_operation_invalid")
+    execution_mode = plan.get("execution_mode", "normal")
+    if execution_mode not in {"normal", "db_only"}:
+        raise PatchPlanV3Error("patch_execution_mode_invalid")
+    if execution_mode == "db_only":
+        if plan["operation"] != "apply" or plan.get("trigger") != "upgrade_lifecycle":
+            raise PatchPlanV3Error("patch_db_only_context_invalid")
+        try:
+            from mcd_agent.upgrade_skeleton import core_receipt
+            plan["core_receipt"] = core_receipt(plan.get("core_receipt"))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PatchPlanV3Error(str(exc) or "patch_core_receipt_invalid") from exc
+        if any(not record.get("doctrine_migrations") for record in plan["patches"]):
+            raise PatchPlanV3Error("patch_db_only_migrations_required")
     if len(json.dumps(plan, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > int(contract["max_plan_bytes"]):
         raise PatchPlanV3Error("patch_plan_too_large")
     payloads = _payloads(plan)
@@ -649,6 +662,81 @@ def verify_applied(root_value: str, plan_value: dict[str, Any] | str, *, accepte
             "plan_sha256": digest, "patches": outcomes}
 
 
+def _execute_db_only(root_value: str, plan: dict[str, Any], *, selected_phase: str,
+                     facts_provider: Any, facts: dict[str, Any] | None) -> dict[str, Any]:
+    """Run only catalog-declared Doctrine work after an activated core receipt.
+
+    This path deliberately never consumes a patch payload and never writes a
+    source file.  The fixed source gates must already be satisfied and every
+    migration remains an exact, catalog-declared FQCN executed through the
+    existing MCD provider.
+    """
+    root = _root(root_value)
+    records = [record for record in plan["patches"] if selected_phase in record["phases"]]
+    migration_before = _observe_migrations(plan, facts_provider, "apply", selected_phase)
+    _bind_migration_states([], migration_before)
+    before_by_id = (migration_before or {}).get("records", {})
+    execute_migration = getattr(facts_provider, "execute_declared_migration", None)
+    if not callable(execute_migration):
+        raise PatchPlanV3Error("patch_migration_executor_required")
+    outcomes: list[dict[str, Any]] = []
+    migration_receipts: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        if record.get("execution_kind") != "git_patch_v1" or not record.get("doctrine_migrations"):
+            raise PatchPlanV3Error("patch_db_only_migrations_required")
+        completed = _completed_state_outcome(record, facts)
+        if completed is not None:
+            outcomes.append(completed)
+            continue
+        state, gates = _record_state(root, record)
+        if state != "already":
+            raise PatchPlanV3Error(
+                "patch_db_only_source_not_fixed",
+                evidence={"failure": {"id": record["id"], "gates": gates}},
+            )
+        outcome = {"id": record["id"], "decision": "already", "gates": gates, "db_only": True}
+        rows: list[dict[str, Any]] = []
+        states = {row["fqcn"]: row["state"] for row in before_by_id.get(record["id"], [])}
+        for declaration in record["doctrine_migrations"]:
+            before_state = states.get(declaration["fqcn"])
+            if before_state not in {"pending", "executed"}:
+                raise PatchPlanV3Error("patch_migration_observation_invalid")
+            rc = 0
+            decision = "already"
+            if before_state == "pending":
+                rc = int(execute_migration(declaration))
+                decision = "executed" if rc == 0 else "failed"
+            row = {"fqcn": declaration["fqcn"], "source_path": declaration["source_path"],
+                   "before_state": before_state, "after_state": None, "rc": rc, "decision": decision}
+            rows.append(row)
+            if rc != 0:
+                raise PatchPlanV3Error("patch_declared_migration_failed", evidence={"id": record["id"], "migrations": rows})
+        migration_receipts[record["id"]] = rows
+        if rows:
+            outcome["migrations"] = rows
+        outcomes.append(outcome)
+    migration_after = _observe_migrations(plan, facts_provider, "verify", selected_phase)
+    after_by_id = (migration_after or {}).get("records", {})
+    for record_id, rows in migration_receipts.items():
+        states = {row["fqcn"]: row["state"] for row in after_by_id.get(record_id, [])}
+        for row in rows:
+            row["after_state"] = states.get(row["fqcn"])
+            if row["after_state"] != "executed":
+                raise PatchPlanV3Error("patch_declared_migration_not_executed", evidence={"id": record_id, "migrations": rows})
+    return {
+        "schema": "mcd-mautic-patch-preflight-v3",
+        "status": "success",
+        "operation": "apply",
+        "execution_mode": "db_only",
+        "run_id": plan["run_id"],
+        "plan_sha256": canonical_json_sha256(plan),
+        "core_receipt": plan["core_receipt"],
+        "patches": outcomes,
+        "source_mutation": False,
+        "migration_receipts": migration_receipts,
+    }
+
+
 def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | None = None, observed_major: int | None = None, facts_provider=None, accepted_facts=None) -> dict[str, Any]:
     try:
         plan = json.loads(plan_value) if isinstance(plan_value, str) else plan_value
@@ -677,6 +765,9 @@ def _execute(root_value: str, plan_value: dict[str, Any] | str, *, phase: str | 
     if not records and plan["operation"] != "rollback":
         return {"status": "success", "operation": plan["operation"], "run_id": plan["run_id"],
                 "plan_sha256": plan_sha, "phase": selected_phase, "selected": [], "patches": [], "rollback_available": False}
+    if plan.get("execution_mode", "normal") == "db_only":
+        return _execute_db_only(root_value, plan, selected_phase=selected_phase,
+                                facts_provider=facts_provider, facts=facts)
     ledger_run_id = plan["run_id"] + ("." + selected_phase if plan["trigger"] == "upgrade_lifecycle" else "")
     operation = plan["operation"]
     if operation == "rollback":

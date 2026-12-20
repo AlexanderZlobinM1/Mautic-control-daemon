@@ -143,7 +143,8 @@ def _effective_record(row: dict[str, Any], contract: dict[str, Any]) -> dict[str
 
 def internal_plan(catalog: dict[str, Any], records: list[dict[str, Any]], *, source_version: str,
                   target_version: str, install_type: str, trigger: str, phase: str,
-                  operation: str, run_id: str, execution_context: dict[str, str] | None = None) -> dict[str, Any]:
+                  operation: str, run_id: str, execution_context: dict[str, str] | None = None,
+                  execution_mode: str = "normal", core_receipt: dict[str, Any] | None = None) -> dict[str, Any]:
     contract = _contract()
     patches, payloads = [], []
     for row in records:
@@ -162,6 +163,10 @@ def internal_plan(catalog: dict[str, Any], records: list[dict[str, Any]], *, sou
         registry_sha256=catalog["sha256"], source_version=source_version, target_version=target_version,
         install_type=install_type, trigger=trigger, phase=phase, operation=operation,
         run_id=run_id, patches=patches, payloads=payloads)
+    if execution_mode != "normal":
+        plan["execution_mode"] = execution_mode
+        if core_receipt is not None:
+            plan["core_receipt"] = dict(core_receipt)
     from mcd_agent.mautic_patch_fact_binding import needs_facts
     if needs_facts(plan):
         if execution_context is None:

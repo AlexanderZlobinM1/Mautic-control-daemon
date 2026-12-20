@@ -343,6 +343,62 @@ class MauticPatchPlanV3Tests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_db_only_runs_declared_migrations_without_reapplying_source(self):
+        plan = self.migration_plan(run_id="db-only-run")
+        plan["source_version"] = "7.1.3"
+        plan["target_version"] = "7.2.1"
+        plan["trigger"] = "upgrade_lifecycle"
+        plan["phase"] = "before_doctrine_migrations"
+        plan["patches"][0]["triggers"] = ["upgrade_lifecycle"]
+        plan["patches"][0]["phases"] = ["before_doctrine_migrations"]
+        self.source.write_bytes(b"after\n")
+        plan["execution_mode"] = "db_only"
+        plan["core_receipt"] = {
+            "schema": "mcd-mautic-upgrade-core-receipt-v1",
+            "status": "success",
+            "instance_uid": "fixture-instance",
+            "run_id": "db-only-run",
+            "application_root": str(self.root),
+            "source_version": "7.1.3",
+            "target_version": "7.2.1",
+            "artifact_sha256": "sha256:" + "a" * 64,
+            "manifest_sha256": "sha256:" + "b" * 64,
+            "file_set_sha256": "sha256:" + "c" * 64,
+            "activation_receipt_sha256": "sha256:" + "d" * 64,
+        }
+        provider = MigrationProvider()
+        before = self.source.read_bytes()
+        result = executor.execute(str(self.root), plan, facts_provider=provider,
+                                  phase="before_doctrine_migrations")
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["execution_mode"], "db_only")
+        self.assertFalse(result["source_mutation"])
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(provider.executed, [MIGRATION])
+        self.assertEqual(result["patches"][0]["migrations"][0]["after_state"], "executed")
+
+    def test_db_only_rejects_source_that_is_not_already_fixed(self):
+        plan = self.migration_plan(run_id="db-only-vulnerable")
+        plan["source_version"] = "7.1.3"
+        plan["target_version"] = "7.2.1"
+        plan["trigger"] = "upgrade_lifecycle"
+        plan["phase"] = "before_doctrine_migrations"
+        plan["patches"][0]["triggers"] = ["upgrade_lifecycle"]
+        plan["patches"][0]["phases"] = ["before_doctrine_migrations"]
+        plan["execution_mode"] = "db_only"
+        plan["core_receipt"] = {
+            "schema": "mcd-mautic-upgrade-core-receipt-v1", "status": "success",
+            "instance_uid": "fixture-instance", "run_id": "db-only-vulnerable",
+            "application_root": str(self.root), "source_version": "7.1.3",
+            "target_version": "7.2.1", "artifact_sha256": "sha256:" + "a" * 64,
+            "manifest_sha256": "sha256:" + "b" * 64, "file_set_sha256": "sha256:" + "c" * 64,
+            "activation_receipt_sha256": "sha256:" + "d" * 64,
+        }
+        with self.assertRaisesRegex(executor.PatchPlanV3Error, "db_only_source_not_fixed"):
+            executor.execute(str(self.root), plan, facts_provider=MigrationProvider(),
+                             phase="before_doctrine_migrations")
+        self.assertEqual(self.source.read_bytes(), b"before\n")
+
     def test_verify_is_read_only_and_apply_is_idempotent_then_rollback_restores_metadata(self):
         plan = _plan()
         verify = dict(plan, operation="verify")

@@ -2979,6 +2979,17 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     patch_context.add_argument("--instance-uid", required=True)
     patch_context.add_argument("--json", action="store_true")
 
+    skeleton = sub.add_parser("mautic-upgrade-skeleton", help="Prepare, bind or inspect an MCC-verified upgrade skeleton")
+    skeleton.add_argument("op", choices=["prepare", "bind", "status"])
+    skeleton.add_argument("--config", default=default_cfg)
+    skeleton.add_argument("--instance-uid", required=True)
+    skeleton.add_argument("--run-id", required=True)
+    skeleton.add_argument("--target-version", default="")
+    skeleton.add_argument("--descriptor")
+    skeleton.add_argument("--descriptor-sha256", default="")
+    skeleton.add_argument("--php-minor", default="")
+    skeleton.add_argument("--json", action="store_true")
+
     patch_plan = sub.add_parser("mautic-patch", help="Use the published catalog for one cached instance")
     patch_plan.add_argument("op", choices=["status", "verify", "apply", "rollback"])
     patch_plan.add_argument("--instance-uid", required=True)
@@ -2989,6 +3000,8 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     patch_plan.add_argument("--target-version", default=None)
     patch_plan.add_argument("--phase", default=None)
     patch_plan.add_argument("--run-id", help="Existing operation ID; generated for a new interactive CLI operation")
+    patch_plan.add_argument("--execution-mode", choices=["normal", "db_only"], default="normal")
+    patch_plan.add_argument("--core-receipt", help="Verified core activation receipt required for --execution-mode db_only")
     patch_plan.add_argument("--json", action="store_true")
     patch_plan.add_argument("--config", default=default_cfg)
 
@@ -5594,6 +5607,47 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=True))
         return 0
 
+    if args.cmd == "mautic-upgrade-skeleton":
+        from mcd_agent.upgrade_skeleton import (
+            UpgradeSkeletonError, bind_descriptor, bound_descriptor, fetch_skeleton,
+            observed_php_minor,
+        )
+        try:
+            cfg = load_config(args.config, allow_recover_from_mcc=False)
+            if args.op == "prepare":
+                from mcd_agent.mautic_upgrade_runtime import active_context
+                context = active_context(cfg, args.instance_uid, args.run_id)
+                if not isinstance(context, dict):
+                    raise UpgradeSkeletonError("upgrade_skeleton_active_run_required")
+                target = str(args.target_version or context.get("target_version") or "")
+                php_minor = str(args.php_minor or observed_php_minor(cfg, args.instance_uid))
+                result = fetch_skeleton(
+                    cfg,
+                    target_version=target,
+                    php_minor=php_minor,
+                    instance_uid=args.instance_uid,
+                    run_id=args.run_id,
+                    application_root=str(context.get("root") or ""),
+                )
+            elif args.op == "bind":
+                if not args.descriptor or not args.descriptor_sha256 or not args.php_minor:
+                    raise UpgradeSkeletonError("upgrade_skeleton_bind_arguments_required")
+                result = bind_descriptor(
+                    cfg,
+                    instance_uid=args.instance_uid,
+                    run_id=args.run_id,
+                    descriptor_path=args.descriptor,
+                    descriptor_sha256=args.descriptor_sha256,
+                    observed_php_minor=args.php_minor,
+                )
+            else:
+                result = bound_descriptor(cfg, instance_uid=args.instance_uid, run_id=args.run_id)
+            print(json.dumps({"schema": "mcd-mautic-upgrade-skeleton-cli-v1", "status": "success", **result}, ensure_ascii=True))
+            return 0
+        except (UpgradeSkeletonError, OSError, ValueError, TypeError, KeyError) as exc:
+            print(json.dumps({"schema": "mcd-mautic-upgrade-skeleton-cli-v1", "status": "error", "reason": str(exc)}, ensure_ascii=True))
+            return 2
+
     if args.cmd == "mautic-release-contract":
         from mcd_agent.mautic_release_authorization import contract
         print(json.dumps(contract(), ensure_ascii=True))
@@ -5601,7 +5655,10 @@ def main() -> int:
 
     if args.cmd == "mautic-patch":
         from mcd_agent.mautic_patch_operation import SCHEMA, run
-        if args.op == "apply" and not args.patch_id and not args.all:
+        if args.execution_mode == "db_only" and (args.op != "apply" or not args.all or not args.run_id or not args.core_receipt):
+            result = dict(schema=SCHEMA, status="error", reason="patch_db_only_arguments_required",
+                operation=args.op, instance_uid=args.instance_uid, run_id=args.run_id, selected=[], records=[])
+        elif args.op == "apply" and not args.patch_id and not args.all:
             result = dict(schema=SCHEMA, status="error", reason="patch_selection_required",
                 operation=args.op, instance_uid=args.instance_uid, run_id=args.run_id, selected=[], records=[])
         elif args.op == "rollback" and not args.run_id:
@@ -5612,7 +5669,8 @@ def main() -> int:
             result = run(load_config(args.config, allow_recover_from_mcc=False), instance_uid=args.instance_uid,
                 run_id=args.run_id or "cli-patch-" + uuid.uuid4().hex,
                 operation=args.op, patch_ids=args.patch_id, phase=args.phase,
-                target_version=args.target_version, catalog_sha256=args.catalog_sha256)
+                target_version=args.target_version, catalog_sha256=args.catalog_sha256,
+                execution_mode=args.execution_mode, core_receipt_path=args.core_receipt)
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0 if result.get("status") == "success" else 2
 

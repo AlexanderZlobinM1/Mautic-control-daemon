@@ -84,7 +84,7 @@
       "completed_state is a capability-gated historical-forward branch: all listed source SHA alternatives, exactly one declared migration identity, and every typed database predicate must match in one bound receipt; otherwise the ordinary source path or fail-closed result applies."
     ]
   },
-  "plan_optional_fields": ["execution_context"],
+  "plan_optional_fields": ["execution_context", "execution_mode", "core_receipt"],
   "execution_context_fields": ["instance_uid", "application_root", "table_prefix"],
   "predicate_kinds": ["column_integer_domain", "table_row_count", "migration_execution_state", "column_nullability", "column_null_count"],
   "typed_predicate_contract": {
