@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from test_cached_mautic_context import populated
-from test_mautic_patch_plan_v3 import _plan
+from test_mautic_patch_plan_v3 import MIGRATION, MigrationProvider, _plan
 from mcd_agent.mautic_patch_operation import run
 from mcd_agent.mautic_patch_public_catalog import (
     PublicPatchCatalogError, applicable, catalog_url, internal_plan, select_records, validate_catalog,
@@ -162,6 +162,78 @@ def test_target_override_without_active_upgrade_is_rejected_before_fetch(tmp_pat
     result = run(config, instance_uid=installs[0].instance_uid, run_id="not-an-upgrade",
         target_version="7.2.4", phase="post_source_install", catalog_sha256="0" * 64, reconcile=False)
     assert result["reason"] == "patch_target_not_bound_to_active_upgrade"
+
+
+@pytest.mark.parametrize("problem, reason", [
+    (None, None),
+    ("missing-receipt", "patch_db_only_core_receipt_required"),
+    ("foreign-receipt", "upgrade_core_receipt_binding_mismatch"),
+    ("unpinned-source", "patch_db_only_source_not_fixed"),
+])
+def test_skeleton_db_only_admits_read_only_before_running_migration(tmp_path, monkeypatch, problem, reason):
+    config, installs = populated(tmp_path, monkeypatch)
+    install = installs[0]
+    config.mcc_url = "https://example.invalid"
+    root = Path(install.root)
+    source = root / "docroot/app/fixture.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("before\n" if problem == "unpinned-source" else "after\n")
+    source_before = source.stat()
+    row = catalog_fixture()["records"][0]
+    migration_path = "docroot/app/migrations/Version20261118090000.php"
+    migration = root / migration_path
+    migration.parent.mkdir()
+    migration.write_text("<?php\n")
+    phase = "post_source_install"
+    row.update(phases=[phase], doctrine_migrations=[dict(fqcn=MIGRATION, source_path=migration_path,
+        table_suffix="migrations", version_column="version", encoding="fqcn_utf8")])
+    row["source_paths"].append(migration_path)
+    catalog = document([row])
+    monkeypatch.setattr("mcd_agent.plugins._fetch_json", lambda *a, **k: catalog)
+    run_id = "skeleton-db-only"
+    target = "7.2.4"
+    active = dict(root=install.root, source_version="7.2.3", target_version=target)
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.active_context", lambda *a: active)
+    monkeypatch.setattr("mcd_agent.mautic_upgrade_runtime.owns_admission", lambda *a: True)
+    pins = dict(catalog_sha256=catalog["sha256"], composer_lock_sha256="b" * 64,
+        manifest_sha256="c" * 64, file_set_sha256="d" * 64)
+    prepared = dict(status="prepared", instance_uid=install.instance_uid, run_id=run_id,
+        application_root=install.root, target_version=target, artifact={"sha256": "a" * 64}, **pins,
+        patch_bindings={"deferred": [{"id": row["id"]}]}, deferred_database_plan={
+            "schema": "mcd-mautic-upgrade-deferred-db-plan-v1", "target_version": target,
+            "catalog_sha256": catalog["sha256"], "records": [{"id": row["id"]}],
+            "phase_records": {phase: [row["id"]]},
+        })
+    monkeypatch.setattr("mcd_agent.upgrade_skeleton.bound_descriptor", lambda *a, **k: prepared)
+    core = tmp_path / "core.json"
+    core.write_text(json.dumps(dict(schema="mcd-mautic-upgrade-core-receipt-v1", status="success",
+        instance_uid=install.instance_uid, run_id="foreign-run" if problem == "foreign-receipt" else run_id,
+        application_root=install.root, source_version="7.2.3", target_version=target,
+        artifact_sha256="sha256:" + "a" * 64, activation_receipt_sha256="sha256:" + "e" * 64,
+        **{key: "sha256:" + value for key, value in pins.items()})))
+    observations = []
+
+    class ObservedProvider(MigrationProvider):
+        def observe_declared_migrations(self, plan, operation, selected_phase):
+            observations.append((operation, list(self.executed)))
+            return super().observe_declared_migrations(plan, operation, selected_phase)
+
+    provider = ObservedProvider()
+    monkeypatch.setattr("mcd_agent.mautic_patch_fact_binding.bound_provider", lambda *a: provider)
+    result = run(config, instance_uid=install.instance_uid, run_id=run_id, phase=phase,
+        target_version=target, execution_mode="db_only", reconcile=False,
+        core_receipt_path=None if problem == "missing-receipt" else str(core))
+    assert source.stat().st_ino == source_before.st_ino
+    assert source.read_text() == ("before\n" if problem == "unpinned-source" else "after\n")
+    if reason:
+        assert result["reason"] == reason, result
+        assert provider.executed == []
+        return
+    assert result["status"] == "success", json.dumps(result)
+    assert result["receipt_persistence"] == {"status": "saved"}
+    assert result["records"][0]["migrations"][0]["after_state"] == "executed"
+    assert observations == [("verify", []), ("apply", []), ("verify", [MIGRATION])]
+    assert provider.executed == [MIGRATION]
 
 
 @pytest.mark.parametrize("audit_write_fails", [False, True])

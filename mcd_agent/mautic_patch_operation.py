@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mcd_agent.mautic_local_context import load_cached_install, cached_local_context
 from mcd_agent.mautic_patch_public_catalog import fetch_catalog, internal_plan, select_records
-from mcd_agent.mautic_patch_plan_v3 import execute
+from mcd_agent.mautic_patch_plan_v3 import atomic_preflight, execute
 
 SCHEMA = "mcd-mautic-patch-operation-v1"
 
@@ -201,8 +201,14 @@ def _run(config, *, instance_uid, run_id, operation="apply", patch_ids=None,
             # Validate every selected phase and closure before the first write.
             from mcd_agent.mautic_patch_plan_v3 import _validate_plan
             _validate_plan(plan)
-            admission = execute(context["context"]["application_root"], dict(plan, operation="verify"),
-                phase=selected_phase, observed_major=int(target.split(".")[0]), facts_provider=provider) if operation == "apply" else {}
+            admission = {}
+            if operation == "apply":
+                root = context["context"]["application_root"]
+                if execution_mode == "db_only":
+                    admission = atomic_preflight(root, plan, facts_provider=provider)
+                else:
+                    admission = execute(root, dict(plan, operation="verify"), phase=selected_phase,
+                        observed_major=int(target.split(".")[0]), facts_provider=provider)
             plans.append((plan, provider, admission))
         for plan, provider, admission in plans:
             result = execute(context["context"]["application_root"], plan,
