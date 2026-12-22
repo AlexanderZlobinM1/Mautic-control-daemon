@@ -118,10 +118,36 @@ def _remote_branch_commit(source: Path, remote_ref: str) -> str:
     return commit
 
 
-def _canonical_source_commit(source: Path, requested: str, lane: str = "stable") -> tuple[str, dict[str, str]]:
+def _dev_lane_spec(canonical_ref: str | None) -> dict[str, str]:
+    if not canonical_ref:
+        return LANE_SPECS["dev"]
+    ref = str(canonical_ref).strip()
+    if ref.startswith("refs/heads/"):
+        branch = ref.removeprefix("refs/heads/")
+    else:
+        branch = ref
+        ref = f"refs/heads/{branch}"
+    if not re.fullmatch(r"codex/mcd-[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+        raise RuntimeError(
+            "Dev canonical ref must be a named codex/mcd-* branch"
+        )
+    return {
+        "local_ref": f"origin/{branch}",
+        "remote_ref": ref,
+    }
+
+
+def _canonical_source_commit(
+    source: Path,
+    requested: str,
+    lane: str = "stable",
+    canonical_ref: str | None = None,
+) -> tuple[str, dict[str, str]]:
     if lane not in LANE_SPECS:
         raise RuntimeError(f"unsupported release lane: {lane}")
-    spec = LANE_SPECS[lane]
+    if canonical_ref and lane != "dev":
+        raise RuntimeError("canonical ref override is supported only for the Dev lane")
+    spec = _dev_lane_spec(canonical_ref) if lane == "dev" else LANE_SPECS[lane]
     head = _git_commit(source, "HEAD")
     canonical = _git_commit(source, spec["local_ref"])
     if head != canonical:
@@ -285,9 +311,12 @@ def _write_deterministic_archive(stage: Path, destination: Path) -> None:
 
 def build(source: Path, destination: Path, *, source_commit: str = "", source_archive_sha256: str = "",
           universal_workload_ref: Path | None = None, universal_workload_archive: Path | None = None,
-          dependency_wheelhouse: Path | None = None, lane: str = "stable") -> Path:
+          dependency_wheelhouse: Path | None = None, lane: str = "stable",
+          canonical_ref: str | None = None) -> Path:
     source = source.resolve()
-    source_commit, lane_metadata = _canonical_source_commit(source, source_commit, lane)
+    source_commit, lane_metadata = _canonical_source_commit(
+        source, source_commit, lane, canonical_ref
+    )
     version = _source_version(source)
     dependency_inputs = _dependency_wheel_inputs(dependency_wheelhouse)
     if (universal_workload_ref is None) != (universal_workload_archive is None):
@@ -412,6 +441,10 @@ def main() -> int:
         default="stable",
         help="Canonical release lane; stable defaults to origin/main, dev is an explicit 1.7.x lane.",
     )
+    parser.add_argument(
+        "--canonical-ref",
+        help="Explicit Dev branch, such as refs/heads/codex/mcd-agent-https-operations.",
+    )
     args = parser.parse_args()
     receipt = build(
         args.source,
@@ -422,6 +455,7 @@ def main() -> int:
         universal_workload_ref=args.universal_workload_ref,
         universal_workload_archive=args.universal_workload_archive,
         lane=args.lane,
+        canonical_ref=args.canonical_ref,
     )
     print(receipt)
     return 0
