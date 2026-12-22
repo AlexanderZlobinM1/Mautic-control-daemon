@@ -11,12 +11,15 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sqlite3
 from threading import Event
 from subprocess import TimeoutExpired
 import time
 from urllib import error, request
 from urllib.parse import urlsplit
 from uuid import UUID
+
+from mcd_agent import plugin_jobs
 
 from mcd_agent.commercial_portal import _host_fingerprint
 from mcd_agent.mcc_transport import mcc_request
@@ -33,6 +36,9 @@ CONSOLE_COMMANDS = {
     "mautic-console:cache_warmup": "cache:warmup",
 }
 ALLOWED = {*CONSOLE_COMMANDS, "mautic-cache:hard"}
+PLUGIN_OPERATION = "mautic-plugins:enqueue"
+PLUGIN_DELIVERY = "mcd-plugin-job-https-v1"
+PLUGIN_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}")
 SECRET = re.compile(r"[a-zA-Z0-9_-]{43}")
 
 
@@ -51,6 +57,21 @@ def _base_url(cfg):
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.path or url.query or url.fragment:
         raise ValueError("MCC operations require an exact HTTPS origin")
     return value
+
+
+def enrolled_download_headers(cfg, url):
+    enrolled = local_enrollment(cfg)
+    if not enrolled:
+        return {}
+    origin = urlsplit(url)
+    if f"{origin.scheme}://{origin.netloc}" != enrolled["origin"]:
+        raise ValueError("Enrolled MCD download requires the registered HTTPS origin")
+    return {
+        "X-MCD-Enrollment-Token": enrolled["token"],
+        "X-MCD-Enrolled-Host": enrolled["host_name"],
+        "X-MCD-Agent-ID": enrolled["agent_id"],
+        "X-MCD-Host-Fingerprint": enrolled["host_fingerprint"],
+    }
 
 
 def _post(cfg, route, payload, token=""):
@@ -146,6 +167,14 @@ def reported_support(cfg, install, *, scenarios):
         unsupported.add("mautic-cache:hard")
     report["operations"] = [operation for operation in report["operations"]
                             if operation["operation_id"] not in unsupported]
+    if any(operation["operation_id"] == PLUGIN_OPERATION for operation in report["operations"]):
+        from mcd_agent.plugins import plugin_filesystem_component_preflight
+
+        ready = plugin_filesystem_component_preflight(cfg, refresh=False).get("status") == "ready"
+        if ready:
+            for operation in report["operations"]:
+                if operation["operation_id"] == PLUGIN_OPERATION:
+                    operation["context"]["receipt"]["delivery"] = PLUGIN_DELIVERY
     return report
 
 
@@ -154,22 +183,32 @@ def _operation_digest(operation):
     return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
-def execute_job(cfg, job):
-    if job["expires_at"] < time.time():
-        return 2, "expired"
+def _local_support_matches(cfg, job):
     operation_id = job["operation_id"]
-    if operation_id not in ALLOWED:
-        return 2, "unsupported"
     target = job["instance"]
     observed = collect_operation_support(
         cfg, operation=operation_id, instance_uid=target["instance_uid"],
         expected_root=target["application_root"], expected_domain=target["primary_domain"],
     )
     if observed["status"] != "ok" or observed["instance"] != target or len(observed["operations"]) != 1:
-        return 2, "unsupported"
+        return False
     operation = observed["operations"][0]
+    if operation_id == PLUGIN_OPERATION:
+        operation["context"]["receipt"]["delivery"] = PLUGIN_DELIVERY
     if operation["provider"] != "native" or _operation_digest(operation) != job["operation_digest"]:
+        return False
+    return True
+
+
+def execute_job(cfg, job):
+    if job["expires_at"] < time.time():
+        return 2, "expired"
+    operation_id = job["operation_id"]
+    if operation_id not in ALLOWED:
         return 2, "unsupported"
+    if not _local_support_matches(cfg, job):
+        return 2, "unsupported"
+    target = job["instance"]
     entity_id = job["entity_id"]
     if entity_id is not None and (type(entity_id) is not int or not 1 <= entity_id <= 2147483647):
         return 2, "unsupported"
@@ -202,13 +241,67 @@ def execute_job(cfg, job):
 
 def _job_allowed(job, identity):
     try:
-        return (isinstance(job, dict) and set(job) == {"schema", "job_id", "agent_id", "host_fingerprint", "expires_at",
-                             "instance", "operation_id", "operation_digest", "entity_id"}
-                and job["schema"] == SCHEMA and str(UUID(job["job_id"])) == job["job_id"]
+        keys = {"schema", "job_id", "agent_id", "host_fingerprint", "expires_at",
+                "instance", "operation_id", "operation_digest", "entity_id"}
+        plugin = job["operation_id"] == PLUGIN_OPERATION
+        if plugin:
+            keys.add("plugin_request")
+        return (isinstance(job, dict) and set(job) == keys and job["schema"] == SCHEMA
+                and (PLUGIN_JOB_ID.fullmatch(job["job_id"]) is not None if plugin
+                     else str(UUID(job["job_id"])) == job["job_id"])
                 and type(job["expires_at"]) is int
                 and all(job[key] == identity[key] for key in ("agent_id", "host_fingerprint")))
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def _plugin_request(job):
+    request = job["plugin_request"]
+    selections = request["selections"]
+    if not isinstance(selections, list) or not 1 <= len(selections) <= 100:
+        raise plugin_jobs.PluginJobError("plugin_selections_invalid")
+    canonical = plugin_jobs.canonical_request(
+        instance_uid=job["instance"]["instance_uid"],
+        operation_id=job["job_id"],
+        plugin_uids=[row["plugin_uid"] for row in selections],
+        package_uids=[row["package_uid"] for row in selections],
+        action=request["action"],
+    )
+    for selection, incoming in zip(canonical["selections"], selections):
+        sha256 = incoming["sha256"]
+        if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise plugin_jobs.PluginJobError("plugin_package_digest_invalid")
+        selection["sha256"] = sha256
+    if (request != canonical or job["entity_id"] is not None
+            or len({selection["package_uid"] for selection in selections}) != len(selections)):
+        raise plugin_jobs.PluginJobError("plugin_request_invalid")
+    return canonical
+
+
+def _poll_plugin_job(cfg, job):
+    from mcd_agent.cli import _enqueue_plugin_job
+    from mcd_agent.daemon import TaskStore
+
+    request = _plugin_request(job)
+    expected = plugin_jobs.request_sha256(request)
+    key = plugin_jobs.runtime_key(job["job_id"])
+    with closing(TaskStore(cfg.state_db_path, cfg)) as store:
+        record = store.get_runtime_sync(key)
+        if record is None:
+            if job["expires_at"] < time.time():
+                return {"outcome": "expired", "return_code": 2}, True
+            if not _local_support_matches(cfg, job):
+                return {"outcome": "unsupported", "return_code": 2}, True
+            _enqueue_plugin_job(cfg, store, request, expected_root=job["instance"]["application_root"])
+            record = store.get_runtime_sync(key)
+        if not record or record.get("request_sha256") != expected:
+            raise plugin_jobs.PluginJobError("plugin_operation_id_conflict")
+        status = plugin_jobs.status_result(store, record, mcc_enabled=True)
+    remote = status["status"]
+    return {
+        "outcome": "plugin_status", "return_code": 1 if remote in {"failed", "cancelled"} else 0,
+        "plugin_status": status,
+    }, remote not in {"queued", "running"}
 
 
 def poll_once(cfg, *, executor=execute_job):
@@ -251,7 +344,14 @@ def _poll_owned(cfg, identity, token, executor):
         if previous is None:
             db.execute("INSERT INTO mcc_instance_operations VALUES (?, ?, NULL)", (job_id, request_sha))
             db.commit()
-    if previous is None:
+    if job["operation_id"] == PLUGIN_OPERATION:
+        try:
+            fields, terminal = _poll_plugin_job(cfg, job)
+        except (KeyError, TypeError, plugin_jobs.PluginJobError) as exc:
+            logging.warning("MCD plugin intent %s refused: %s", job_id, str(exc))
+            fields, terminal = {"outcome": "unsupported", "return_code": 2}, True
+        receipt = {"job_id": job_id, **fields}
+    elif previous is None:
         try:
             code, outcome = executor(cfg, job)
         except TimeoutExpired:
@@ -261,12 +361,15 @@ def _poll_owned(cfg, identity, token, executor):
             code, outcome = 1, "executor_error"
     else:
         code, outcome = 1, "interrupted"
-    receipt = {"job_id": job_id, "return_code": min(255, max(0, int(code))), "outcome": outcome}
-    with closing(connect_state_db(cfg.state_db_path)) as db:
-        db.execute("UPDATE mcc_instance_operations SET result = ? WHERE job_id = ?", (json.dumps(receipt), job_id))
-        db.commit()
+    if job["operation_id"] != PLUGIN_OPERATION:
+        receipt = {"job_id": job_id, "return_code": min(255, max(0, int(code))), "outcome": outcome}
+        terminal = True
+    if terminal:
+        with closing(connect_state_db(cfg.state_db_path)) as db:
+            db.execute("UPDATE mcc_instance_operations SET result = ? WHERE job_id = ?", (json.dumps(receipt), job_id))
+            db.commit()
     _post(cfg, "result", {**identity, **receipt}, token)
-    return outcome
+    return receipt["outcome"]
 
 
 def run_poller(current_config, stop: Event):
@@ -275,6 +378,6 @@ def run_poller(current_config, stop: Event):
         try:
             status = poll_once(current_config())
             delay = 30 if status == "not_enrolled" else 5
-        except (OSError, ValueError, KeyError, TypeError, error.URLError):
+        except (OSError, ValueError, KeyError, TypeError, error.URLError, sqlite3.Error):
             logging.warning("MCC instance operation poll unavailable")
             delay = min(60, delay * 2)

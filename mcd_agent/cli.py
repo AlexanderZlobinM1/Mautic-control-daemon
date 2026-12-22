@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import base64
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -905,6 +906,108 @@ def _plugin_auto_update_policy_cli(cfg, args) -> int:
         return 1
 
 
+def _require_plugin_job_component(cfg):
+    component_status = plugin_filesystem_component_preflight(cfg, refresh=True)
+    if component_status.get("status") != "ready":
+        raise PluginJobError(str(component_status.get("reason") or "plugin_filesystem_component_unavailable"))
+
+
+def _enqueue_plugin_job(cfg, store, request, *, instance=None, expected_root=None):
+    if instance is None:
+        _require_plugin_job_component(cfg)
+    # CLI and enrolled delivery share the same operation-ID critical section.
+    lock_path = Path(cfg.state_db_path).with_name("mcd-plugin-enqueue.lock")
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        return _enqueue_plugin_job_locked(cfg, store, request, instance=instance, expected_root=expected_root)
+
+
+def _enqueue_plugin_job_locked(cfg, store, request, *, instance=None, expected_root=None):
+    key = plugin_job_runtime_key(request["operation_id"])
+    operation_id = request["operation_id"]
+    inst = instance if instance is not None else _select_instance_for_ops(cfg, request["instance_uid"])
+    actual_instance_uid = canonical_instance_uid(str(inst.instance_uid or ""))
+    if not actual_instance_uid:
+        raise PluginJobError("plugin_instance_uid_not_found")
+    if actual_instance_uid != request["instance_uid"] or (expected_root is not None and inst.root != expected_root):
+        raise PluginJobError("plugin_instance_binding_changed")
+    digest = plugin_job_request_sha256(request)
+    existing = store.get_runtime_sync(key)
+    if isinstance(existing, dict) and existing:
+        if existing.get("request_sha256") != digest:
+            raise PluginJobError("plugin_operation_id_conflict")
+        request_id = int(existing.get("request_id") or 0)
+        status = store.get_manual_request_status(request_id) or "unknown"
+        payload = plugin_job_with_receipt({
+            "schema": PLUGIN_JOB_ENQUEUE_SCHEMA,
+            "status": "accepted",
+            "idempotent_replay": True,
+            "operation_id": operation_id,
+            "job_id": operation_id,
+            "request_id": request_id,
+            "job_status": status,
+            "request_sha256": digest,
+        })
+        return payload
+
+    executable = shutil.which("mcd-cli") or "mcd-cli"
+    command_tokens = [
+        executable,
+        "plugins",
+        "--config",
+        str(cfg.config_file_path),
+        "--machine-result",
+        "--instance-uid",
+        request["instance_uid"],
+        "--action",
+        request["action"],
+        "--operation-id",
+        operation_id,
+    ]
+    for selection in request["selections"]:
+        command_tokens.extend(["--plugin-uid", str(selection["plugin_uid"])])
+        if selection.get("package_uid"):
+            command_tokens.extend(["--package-uid", str(selection["package_uid"])])
+    expected_packages = {selection["package_uid"]: selection["sha256"]
+                         for selection in request["selections"] if "sha256" in selection}
+    if expected_packages:
+        command_tokens.extend(["--expected-packages", json.dumps(expected_packages, sort_keys=True)])
+    timeout_sec = max(6 * 60 * 60, int(getattr(cfg, "command_timeout_sec", 0) or 0))
+    request_id = store.enqueue_manual_request(
+        root=str(inst.root),
+        task_type="plugins_apply",
+        entity_id=None,
+        command_str=_MANUAL_CMD_SEP.join(command_tokens),
+        timeout_sec=timeout_sec,
+        reuse_existing=True,
+    )
+    stdout_path, stderr_path = plugin_job_output_paths(cfg.state_db_path, operation_id)
+    record = {
+        "schema": PLUGIN_JOB_RECORD_SCHEMA,
+        "operation_id": operation_id,
+        "request_id": request_id,
+        "request_sha256": digest,
+        "request": request,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "created_at": time.time(),
+    }
+    store.put_runtime_sync(key, record)
+    payload = plugin_job_with_receipt({
+        "schema": PLUGIN_JOB_ENQUEUE_SCHEMA,
+        "status": "accepted",
+        "idempotent_replay": False,
+        "operation_id": operation_id,
+        "job_id": operation_id,
+        "request_id": request_id,
+        "job_status": "pending",
+        "request_sha256": digest,
+    })
+    return payload
+
+
+
 def _plugin_job_cli(cfg, args) -> int:
     command = str(args.plugin_job_cmd or "").strip().lower()
     operation_id = str(args.operation_id or "").strip()
@@ -912,90 +1015,17 @@ def _plugin_job_cli(cfg, args) -> int:
     key = plugin_job_runtime_key(operation_id)
     try:
         if command == "enqueue":
-            component_status = plugin_filesystem_component_preflight(cfg, refresh=True)
-            if component_status.get("status") != "ready":
-                raise PluginJobError(
-                    str(component_status.get("reason") or "plugin_filesystem_component_unavailable")
-                )
-            inst = _select_instance_for_ops(cfg, str(args.instance_uid or ""))
-            actual_instance_uid = canonical_instance_uid(str(inst.instance_uid or ""))
-            if not actual_instance_uid:
-                raise PluginJobError("plugin_instance_uid_not_found")
+            _require_plugin_job_component(cfg)
+            selector = str(args.instance_uid or "")
+            inst = _select_instance_for_ops(cfg, selector)
             request = canonical_plugin_job_request(
-                instance_uid=actual_instance_uid,
+                instance_uid=canonical_instance_uid(str(inst.instance_uid or "")),
                 plugin_uids=list(args.plugin_uid or []),
                 package_uids=list(args.package_uid or []),
                 action=str(args.action or ""),
                 operation_id=operation_id,
             )
-            digest = plugin_job_request_sha256(request)
-            existing = store.get_runtime_sync(key)
-            if isinstance(existing, dict) and existing:
-                if existing.get("request_sha256") != digest:
-                    raise PluginJobError("plugin_operation_id_conflict")
-                request_id = int(existing.get("request_id") or 0)
-                status = store.get_manual_request_status(request_id) or "unknown"
-                payload = plugin_job_with_receipt({
-                    "schema": PLUGIN_JOB_ENQUEUE_SCHEMA,
-                    "status": "accepted",
-                    "idempotent_replay": True,
-                    "operation_id": operation_id,
-                    "job_id": operation_id,
-                    "request_id": request_id,
-                    "job_status": status,
-                    "request_sha256": digest,
-                })
-                print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
-                return 0
-
-            executable = shutil.which("mcd-cli") or "mcd-cli"
-            command_tokens = [
-                executable,
-                "plugins",
-                "--config",
-                str(cfg.config_file_path),
-                "--machine-result",
-                "--instance-uid",
-                request["instance_uid"],
-                "--action",
-                request["action"],
-                "--operation-id",
-                operation_id,
-            ]
-            for selection in request["selections"]:
-                command_tokens.extend(["--plugin-uid", str(selection["plugin_uid"])])
-                if selection.get("package_uid"):
-                    command_tokens.extend(["--package-uid", str(selection["package_uid"])])
-            timeout_sec = max(6 * 60 * 60, int(getattr(cfg, "command_timeout_sec", 0) or 0))
-            request_id = store.enqueue_manual_request(
-                root=str(inst.root),
-                task_type="plugins_apply",
-                entity_id=None,
-                command_str=_MANUAL_CMD_SEP.join(command_tokens),
-                timeout_sec=timeout_sec,
-            )
-            stdout_path, stderr_path = plugin_job_output_paths(cfg.state_db_path, operation_id)
-            record = {
-                "schema": PLUGIN_JOB_RECORD_SCHEMA,
-                "operation_id": operation_id,
-                "request_id": request_id,
-                "request_sha256": digest,
-                "request": request,
-                "stdout_path": stdout_path,
-                "stderr_path": stderr_path,
-                "created_at": time.time(),
-            }
-            store.put_runtime_sync(key, record)
-            payload = plugin_job_with_receipt({
-                "schema": PLUGIN_JOB_ENQUEUE_SCHEMA,
-                "status": "accepted",
-                "idempotent_replay": False,
-                "operation_id": operation_id,
-                "job_id": operation_id,
-                "request_id": request_id,
-                "job_status": "pending",
-                "request_sha256": digest,
-            })
+            payload = _enqueue_plugin_job(cfg, store, request, instance=inst)
             print(json.dumps(payload, ensure_ascii=True, sort_keys=True))
             return 0
 
@@ -2554,6 +2584,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
         p.add_argument("--list-available", action="store_true", help="Show plugins available in server manifest")
         p.add_argument("--list-installed", action="store_true", help="Show plugins currently installed on host")
         p.add_argument("--catalog-json", action="store_true", help="Print plugin catalog/status as JSON")
+        p.add_argument("--expected-packages", type=json.loads, help=argparse.SUPPRESS)
         p.add_argument("--cluster-sync-check-key", help=argparse.SUPPRESS)
         p.add_argument("--cluster-sync-check-digest", help=argparse.SUPPRESS)
 
@@ -4129,6 +4160,7 @@ def main() -> int:
                 action=str(args.action or ""),
                 operation_id=str(args.operation_id or ""),
                 legacy_root=args.root,
+                expected_packages=args.expected_packages,
             )
             if rc == 0:
                 _push_state_after_change(cfg, "plugins-machine")
@@ -4138,6 +4170,7 @@ def main() -> int:
             print(f"NOTICE: {note}")
         rc = run_plugins_interactive(
             config=cfg,
+            **({"expected_packages": args.expected_packages} if args.expected_packages is not None else {}),
             root=args.instance_uid or args.root,
             selection=args.select,
             bundles=list(args.bundle or []),

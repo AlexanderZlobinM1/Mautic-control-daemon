@@ -82,3 +82,73 @@ def test_non_https_is_rejected_without_transport():
     for url in ("http://mcc.example", "https://user:pass@mcc.example", "https://mcc.example/other"):
         with pytest.raises(ValueError, match="exact HTTPS"):
             ops._base_url(SimpleNamespace(mcc_url=url))
+
+
+def test_plugin_https_uses_native_queue_after_lost_ack(tmp_path, monkeypatch, job):
+    from contextlib import closing
+
+    from mcd_agent import cli, plugin_jobs
+    from mcd_agent.daemon import TaskStore
+
+    cfg = SimpleNamespace(state_db_path=str(tmp_path / "mcd.db"),
+                          config_file_path=str(tmp_path / "mcd.toml"), command_timeout_sec=60, mcc_host_name="host")
+    job.update(job_id="operator-plugin-id", operation_id=ops.PLUGIN_OPERATION, entity_id=None)
+    job["plugin_request"] = {
+        "instance_uid": "instance", "operation_id": job["job_id"], "action": "install",
+        "selections": [{"plugin_uid": "queue-probe", "package_uid": "queue-probe-m7", "sha256": "a" * 64}],
+    }
+    observed = {"operation_id": ops.PLUGIN_OPERATION, "provider": "native", "context": {"receipt": {}}}
+    job["operation_digest"] = ops._operation_digest({
+        **observed, "context": {"receipt": {"delivery": ops.PLUGIN_DELIVERY}},
+    })
+    monkeypatch.setattr(ops, "local_enrollment", lambda _: {
+        "host_name": "host", "agent_id": job["agent_id"], "host_fingerprint": job["host_fingerprint"], "token": "token",
+    })
+    monkeypatch.setattr(ops, "collect_operation_support", lambda *args, **kwargs: {
+        "status": "ok", "instance": job["instance"], "operations": [observed],
+    })
+    monkeypatch.setattr(cli, "_select_instance_for_ops", lambda *_: SimpleNamespace(instance_uid="instance", root="/site"))
+    monkeypatch.setattr(cli, "plugin_filesystem_component_preflight", lambda *args, **kwargs: {"status": "ready"})
+    sent = []
+
+    def post(_cfg, route, payload, _token):
+        if route == "poll":
+            return {"job": job}
+        sent.append(payload)
+        if len(sent) == 1:
+            raise OSError("ack lost")
+        return {}
+
+    monkeypatch.setattr(ops, "_post", post)
+    with pytest.raises(OSError, match="ack lost"):
+        ops.poll_once(cfg)
+    assert ops.poll_once(cfg) == "plugin_status"
+    assert sent[0] == sent[1]
+    with closing(TaskStore(cfg.state_db_path, cfg)) as store:
+        rows = store.pending_manual_requests("/site")
+        assert len(rows) == 1
+        assert rows[0]["task_type"] == "plugins_apply"
+        argv = rows[0]["command_str"].split("\x1f")
+        assert argv[1] == "plugins" and "--machine-result" in argv
+        assert argv[argv.index("--instance-uid") + 1] == "instance"
+        assert "--expected-packages" in argv
+        request_id = rows[0]["id"]
+        assert store.cancel_manual_request(request_id)
+        record = store.get_runtime_sync(plugin_jobs.runtime_key(job["job_id"]))
+        assert record["request_id"] == request_id
+    assert ops.poll_once(cfg) == "plugin_status"
+    assert sent[-1]["plugin_status"]["status"] == "cancelled"
+    assert ops.poll_once(cfg) == "replayed_receipt"
+
+
+def test_plugin_intent_does_not_allow_routing_or_command_fields(job):
+    job.update(operation_id=ops.PLUGIN_OPERATION, entity_id=None)
+    job["plugin_request"] = {
+        "instance_uid": "foreign", "operation_id": job["job_id"], "action": "install",
+        "selections": [{"plugin_uid": "queue-probe", "package_uid": "queue-probe-m7", "sha256": "a" * 64}],
+    }
+    with pytest.raises(ValueError, match="plugin_request_invalid"):
+        ops._plugin_request(job)
+    job["plugin_request"].update(instance_uid="instance", argv=["/bin/sh"])
+    with pytest.raises(ValueError, match="plugin_request_invalid"):
+        ops._plugin_request(job)

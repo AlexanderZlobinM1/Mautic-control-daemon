@@ -389,6 +389,14 @@ Generic component capability и MCD-native transport capability — разные
 При unavailable component transport capability не объявляется и новый plugin
 job не принимается.
 
+В MCD 1.7 зарегистрированный агент собирает HTTPS-задания
+`mcd-plugin-job-https-v1` из MCC. Перед постановкой агент сверяет локальный
+UID, путь и объявленный обработчик. CLI и HTTPS вызывают один механизм
+`plugin-job enqueue` и один локальный worker. Установка сверяет хеш
+выбранного опубликованного пакета с manifest и с загруженным архивом.
+Повтор доставки возвращает состояние того же локального запроса.
+Квитанция о постановке задания не означает успешную установку.
+
 Если operation binding ссылается на immutable cached JSON resource (например,
 operator profile), MCD скачивает объявленный относительный файл из того же
 authenticated custom repository, проверяет отсутствие выхода из cache root и

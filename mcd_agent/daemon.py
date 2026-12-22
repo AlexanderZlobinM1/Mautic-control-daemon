@@ -15050,6 +15050,7 @@ class TaskStore:
         command_str: str,
         timeout_sec: int,
         target_host_name: str | None = None,
+        reuse_existing: bool = False,
     ) -> int:
         now = time.time()
         target_host = str(target_host_name or self._node_id).strip() or self._node_id
@@ -15057,6 +15058,14 @@ class TaskStore:
             table = self._mysql_tables.get("manual_requests", "")
             if table and self._mysql_available():
                 try:
+                    if reuse_existing:
+                        requests = self._mysql_query(
+                            f"SELECT id FROM `{table}` WHERE host_name=%s AND root=%s "
+                            "AND task_type=%s AND command_str=%s ORDER BY id LIMIT 1",
+                            (target_host, root, task_type, command_str),
+                        )
+                        if requests:
+                            return int(requests[0]["id"])
                     req_id, _ = self._mysql_exec(
                         f"""
                         INSERT INTO `{table}`(
@@ -15088,6 +15097,13 @@ class TaskStore:
                 except Exception:
                     pass
 
+        if reuse_existing:
+            existing = self.conn.execute(
+                "SELECT id FROM manual_requests WHERE root=? AND task_type=? AND command_str=? ORDER BY id LIMIT 1",
+                (root, task_type, command_str),
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"])
         cur = self.conn.execute(
             """
             INSERT INTO manual_requests(

@@ -1004,8 +1004,12 @@ def fetch_external_component_catalog(config: AgentConfig, identity: str) -> dict
 
     url = _component_catalog_url(config, identity)
     try:
-        req = mcc_request(url, headers=_headers(config))
-        with urllib.request.urlopen(req, timeout=12) as response:
+        from mcd_agent.mcc_instance_operations import enrolled_download_headers, open_enrolled_request
+
+        scoped = enrolled_download_headers(config, url)
+        req = mcc_request(url, headers={**_headers(config), **scoped})
+        opener = open_enrolled_request if scoped else urllib.request.urlopen
+        with opener(req, timeout=12) as response:
             payload = json.loads((response.read() or b"").decode("utf-8"))
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ExternalComponentCatalogUnavailable("external_component_catalog_unavailable") from exc
