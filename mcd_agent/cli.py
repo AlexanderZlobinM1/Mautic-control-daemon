@@ -2282,6 +2282,9 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     parser.add_argument("--log-level", default="INFO")
 
     sub = parser.add_subparsers(dest="cmd", required=False)
+    enroll = sub.add_parser("mcc-enroll", help="Register this agent with a one-time MCC code from stdin")
+    enroll.add_argument("--config", required=True)
+    enroll.add_argument("--host-name", required=True)
     default_cfg = _default_config_path()
 
     nginx_baseline = sub.add_parser("nginx-baseline", help="Manage nginx host baseline and Cloudflare client IP")
@@ -3230,6 +3233,19 @@ def main() -> int:
         if note:
             print(f"NOTICE: {note}")
         return _run_interactive_hub(cfg, None, False)
+
+    if args.cmd == "mcc-enroll":
+        import getpass
+        from mcd_agent.mcc_instance_operations import register
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        try:
+            code = getpass.getpass("MCC registration code: ") if sys.stdin.isatty() else sys.stdin.readline().strip()
+            register(cfg, args.host_name, code)
+        except (OSError, ValueError):
+            print("MCC registration rejected or unavailable", file=sys.stderr)
+            return 2
+        print("MCD registered")
+        return 0
 
     if args.cmd == "operation-support":
         from mcd_agent.operation_support import collect_operation_support, local_runtime_context

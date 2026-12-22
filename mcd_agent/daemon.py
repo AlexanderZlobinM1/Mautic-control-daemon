@@ -21727,6 +21727,11 @@ def run_loop(
     scheduler_last_promoted_roots: frozenset[str] = frozenset()
     scheduler_next_fairness_log_at = 0.0
     pusher = MCCStatePusher(config, runtime_store=store)
+    from mcd_agent.mcc_instance_operations import run_poller
+    operation_poll_stop = threading.Event()
+    operation_poller = threading.Thread(target=run_poller, args=(lambda: pusher.cfg, operation_poll_stop),
+                                        name="mcc-instance-operations", daemon=True)
+    operation_poller.start()
     commercial_stop_event = threading.Event()
     commercial_thread: threading.Thread | None = None
     commercial_mode, commercial_mode_reason = _commercial_state_eligibility(config)
@@ -30366,6 +30371,7 @@ def run_loop(
     ordinary_refill_wakeup.set()
     lifecycle_control_executor.shutdown(wait=False, cancel_futures=True)
     io_control_executor.shutdown(wait=False, cancel_futures=True)
+    operation_poll_stop.set()
     commercial_stop_event.set()
     if commercial_thread is not None:
         commercial_thread.join(timeout=2.0)

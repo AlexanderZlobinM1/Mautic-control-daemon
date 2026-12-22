@@ -77,6 +77,7 @@ from mcd_agent.runtime_overrides import local_runtime_overrides
 from mcd_agent.scenario_sync import apply_sync as apply_scenario_sync
 from mcd_agent.scenario_sync import read_runtime as read_scenario_runtime
 from mcd_agent.operation_support import collect_operation_support
+from mcd_agent.mcc_instance_operations import open_enrolled_request, registered_or_none, reported_support
 from mcd_agent.state_backend import (
     mark_outbound_event_mysql,
     mark_state_snapshot_push_result_mysql,
@@ -2319,7 +2320,8 @@ class MCCStatePusher:
         )
 
     def enabled(self) -> bool:
-        return bool(self.cfg.mcc_push_enabled and self.cfg.mcc_url and self.cfg.mcc_token)
+        return bool(self.cfg.mcc_push_enabled and self.cfg.mcc_url
+                    and (self.cfg.mcc_token or registered_or_none(self.cfg)))
 
     def _plugin_inventory_sync_pending(self) -> bool:
         pending = _plugin_inventory_sync_pending(self.runtime_store)
@@ -2756,9 +2758,11 @@ class MCCStatePusher:
         if not self.enabled():
             return False, "push disabled"
         ident = resolve_agent_identity(self.cfg)
+        enrolled = registered_or_none(self.cfg)
         body = {
             "hostname": str(ident.get("effective_hostname") or ""),
-            "mcc_host_name": str(ident.get("effective_mcc_host_name") or ""),
+            "mcc_host_name": enrolled["host_name"] if enrolled else str(ident.get("effective_mcc_host_name") or ""),
+            **state_identity_payload(self.cfg),
             "agent_hostname": str(ident.get("local_hostname") or ""),
             "configured_host_name": str(ident.get("configured_host_name") or ""),
             "agent_version": __version__,
@@ -2773,12 +2777,14 @@ class MCCStatePusher:
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.cfg.mcc_token}",
+                **({"Authorization": f"Bearer {self.cfg.mcc_token}"} if not enrolled else {}),
+                **({"X-MCD-Enrollment-Token": enrolled["token"]} if enrolled else {}),
                 "X-MCD-Agent-Version": __version__,
             },
         )
+        opener = open_enrolled_request if enrolled else request.urlopen
         try:
-            with request.urlopen(req, timeout=timeout_sec) as resp:
+            with opener(req, timeout=timeout_sec) as resp:
                 code = int(getattr(resp, "status", 200))
                 text = (resp.read() or b"").decode("utf-8", errors="replace").strip()
                 if 200 <= code < 300:
@@ -2848,6 +2854,8 @@ class MCCStatePusher:
         from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_facts, transition_sources
         from mcd_agent.operation_support_providers import scenario_operations
         scenarios = scenario_operations(self.cfg)
+        enrolled = registered_or_none(self.cfg)
+        mcc_host_name = enrolled["host_name"] if enrolled else str(identity.get("effective_mcc_host_name") or "")
         db_observation_sources = transition_sources(scenarios) if getattr(self, "runtime_store", None) is not None else set()
         transition_placements = []
         instances = []
@@ -2867,7 +2875,7 @@ class MCCStatePusher:
         for i in installs:
             if pending_migration_target(i.root):
                 continue
-            identity_wire = _wire_instance_identity(i, str(identity.get("effective_mcc_host_name") or ""))
+            identity_wire = _wire_instance_identity(i, mcc_host_name)
             instance_state_wire = _wire_instance_state(i, identity_wire)
             if instance_state_wire["profile"] in {"artifact", "unknown"}:
                 artifacts.append(_artifact_state_row(i, identity_wire, instance_state_wire))
@@ -2934,6 +2942,8 @@ class MCCStatePusher:
                     "message_queue": collect_message_queue_snapshot(i),
                     "plugin_operations_runtime": self._plugin_operations_runtime(i.root),
                 }
+            if enrolled:
+                instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
             if isinstance(patch_observation, dict):
                 instance_payload["patch_inventory"] = patch_observation
             if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
@@ -2981,7 +2991,7 @@ class MCCStatePusher:
             "docker_runtime_image_inventory": docker_image_inventory,
             **state_identity,
             "hostname": str(identity.get("effective_hostname") or ""),
-            "mcc_host_name": str(identity.get("effective_mcc_host_name") or ""),
+            "mcc_host_name": mcc_host_name,
             "agent_hostname": str(identity.get("local_hostname") or ""),
             "configured_host_name": str(identity.get("configured_host_name") or ""),
             "template_state": {
@@ -3055,23 +3065,26 @@ class MCCStatePusher:
         base = str(self.cfg.mcc_url).rstrip("/")
         url = base + "/api/v1/agent/state"
         data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+        enrolled = registered_or_none(self.cfg)
         req = mcc_request(
             url=url,
             data=data,
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.cfg.mcc_token}",
+                **({"Authorization": f"Bearer {self.cfg.mcc_token}"} if not enrolled else {}),
                 "X-MCD-Agent-Version": __version__,
+                **({"X-MCD-Enrollment-Token": enrolled["token"]} if enrolled else {}),
             },
         )
+        opener = open_enrolled_request if enrolled else request.urlopen
         try:
-            with request.urlopen(req, timeout=timeout_sec) as resp:
+            with opener(req, timeout=timeout_sec) as resp:
                 code = int(getattr(resp, "status", 200))
                 body = (resp.read() or b"").decode("utf-8", errors="replace")
                 if 200 <= code < 300:
                     executed_receipts: list[dict[str, Any]] = []
-                    if body.strip():
+                    if not enrolled and body.strip():
                         try:
                             control = json.loads(body)
                             if isinstance(control, dict) and (
