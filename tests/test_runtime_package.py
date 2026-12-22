@@ -97,6 +97,41 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertEqual(metadata["remote_ref"], "refs/heads/codex/mcd-1.7.17-plugin-config")
         remote.assert_called_once_with(Path("/tmp/source"), "refs/heads/codex/mcd-1.7.17-plugin-config")
 
+    def test_explicit_dev_lane_accepts_named_mcd_transport_ref(self) -> None:
+        builder = self._builder_module()
+        commit = "4" * 40
+        with (
+            patch.object(builder, "_git_commit", side_effect=[commit, commit]),
+            patch.object(builder, "_remote_branch_commit", return_value=commit) as remote,
+            patch.object(builder, "_source_version", return_value="1.7.123"),
+        ):
+            resolved, metadata = builder._canonical_source_commit(
+                Path("/tmp/source"),
+                commit,
+                "dev",
+                "refs/heads/codex/mcd-agent-https-operations",
+            )
+        self.assertEqual(resolved, commit)
+        self.assertEqual(metadata["local_ref"], "origin/codex/mcd-agent-https-operations")
+        self.assertEqual(metadata["remote_ref"], "refs/heads/codex/mcd-agent-https-operations")
+        remote.assert_called_once_with(
+            Path("/tmp/source"), "refs/heads/codex/mcd-agent-https-operations"
+        )
+
+    def test_canonical_ref_override_rejects_non_mcd_branch(self) -> None:
+        builder = self._builder_module()
+        with self.assertRaisesRegex(RuntimeError, "codex/mcd-\\* branch"):
+            builder._canonical_source_commit(
+                Path("/tmp/source"), "", "dev", "refs/heads/codex/other"
+            )
+
+    def test_canonical_ref_override_is_dev_only(self) -> None:
+        builder = self._builder_module()
+        with self.assertRaisesRegex(RuntimeError, "Dev lane"):
+            builder._canonical_source_commit(
+                Path("/tmp/source"), "", "stable", "refs/heads/codex/mcd-other"
+            )
+
     def test_dev_lane_rejects_non_17_version(self) -> None:
         builder = self._builder_module()
         commit = "2" * 40
