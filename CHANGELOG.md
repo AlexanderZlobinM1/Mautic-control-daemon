@@ -3,6 +3,10 @@
 
 ## Unreleased
 
+- Verify HTTPS scenario offers with the independently installed publisher key
+  before fetching packages using the exact host enrollment. Reject unsigned
+  offers and keep the active runtime after a failed activation.
+
 - Enroll with a code issued by MCC, include per-instance operation support in state pushes, and collect typed jobs over HTTPS.
 
 ## 1.7.117 - 2026-12-16

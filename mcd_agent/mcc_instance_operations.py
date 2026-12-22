@@ -103,6 +103,8 @@ def register(cfg, host_name: str, code: str):
     """The MCC creates the one-time registration; the agent supplies its own token."""
     if not SECRET.fullmatch(code) or not cfg.agent_id:
         raise ValueError("Invalid MCC registration code or missing local agent identity")
+    if getattr(cfg, "mcc_token", None):
+        raise ValueError("Remove the legacy shared MCC token before enrollment")
     path = _credential_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     identity = {"host_name": host_name, "agent_id": cfg.agent_id, "host_fingerprint": _host_fingerprint()}
@@ -172,14 +174,18 @@ def execute_job(cfg, job):
     if entity_id is not None and (type(entity_id) is not int or not 1 <= entity_id <= 2147483647):
         return 2, "unsupported"
     from mcd_agent import cli
+    root, php, run_as = cli._resolve_registered_command_runtime(cfg, target["instance_uid"])
+    local_root = Path(root)
+    if root != target["application_root"] or not local_root.is_absolute() or local_root == Path("/"):
+        return 2, "unsupported"
     if operation_id == "mautic-cache:hard":
         if cli.cluster_route_targets(cfg, cli.cluster_route_for_command("cache:clear")):
             return 2, "unsupported"
-        code, _output = cli._run_cache_hard_clear(cfg, target["application_root"])
+        cache_root = local_root / "var" / "cache"
+        if cache_root.resolve() != cache_root:
+            return 2, "unsupported"
+        code, _output = cli._run_cache_hard_clear(cfg, root, run_as_user=run_as)
         return code, "completed"
-    root, php, run_as = cli._resolve_registered_command_runtime(cfg, target["instance_uid"])
-    if root != target["application_root"]:
-        return 2, "unsupported"
     # Network-originated actions stay on the selected instance. The CLI
     # handler normally can fan out a cluster route, which would violate this
     # transport's scope. A host must explicitly expose a local route here.

@@ -3084,16 +3084,24 @@ class MCCStatePusher:
                 body = (resp.read() or b"").decode("utf-8", errors="replace")
                 if 200 <= code < 300:
                     executed_receipts: list[dict[str, Any]] = []
-                    if not enrolled and body.strip():
+                    if body.strip():
                         try:
                             control = json.loads(body)
                             if isinstance(control, dict) and (
                                 control.get("schema") == SCHEMA or isinstance(control.get("control"), dict)
                             ):
-                                _ingest_control_response(self.cfg.state_db_path, payload, control, self.cfg)
-                                executed_receipts = self._execute_pending_control_jobs(
-                                    ControlStore(self.cfg.state_db_path),
-                                )
+                                if enrolled:
+                                    scoped_control = control if control.get("schema") == SCHEMA else control["control"]
+                                    offer = scoped_control.get("scenario_sync") if scoped_control.get("schema") == SCHEMA else None
+                                    if isinstance(offer, dict):
+                                        sync = apply_scenario_sync(self.cfg, offer)
+                                        if sync.get("status") == "failed":
+                                            logging.warning("Scoped scenario sync refused: %s", sync.get("reason"))
+                                else:
+                                    _ingest_control_response(self.cfg.state_db_path, payload, control, self.cfg)
+                                    executed_receipts = self._execute_pending_control_jobs(
+                                        ControlStore(self.cfg.state_db_path),
+                                    )
                         except (ValueError, json.JSONDecodeError):
                             pass
                     self._control_push_pending = bool(executed_receipts)

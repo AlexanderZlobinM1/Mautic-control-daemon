@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
@@ -21,6 +22,9 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from json import JSONDecodeError
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from mcd_agent.mcc_transport import mcc_request
 
@@ -210,6 +214,40 @@ def _manifest_projection(*, family: str, rows: list[dict[str, Any]]) -> dict[str
     }
 
 
+def _verify_publisher_offer(config: Any, offer: Mapping[str, Any], enrollment: Mapping[str, str]) -> None:
+    """The publisher key is installed locally outside the MCC transport."""
+    path = _state_dir(config) / "scenario-publisher.pub"
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+            metadata = os.fstat(file.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid not in {0, os.geteuid()} or metadata.st_mode & 0o022:
+                raise ValueError("untrusted key file")
+            key = file.read(68).strip()
+        signature = offer.get("publisher_signature")
+        if not re.fullmatch(r"[a-f0-9]{64}", key) or not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{128}", signature):
+            raise ValueError("publisher signature or key is missing")
+        unsigned = {name: value for name, value in offer.items() if name != "publisher_signature"}
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(
+            bytes.fromhex(signature), b"mcd-scenario-publication-v1\x00" + _canonical(unsigned),
+        )
+    except (OSError, UnicodeError, ValueError, InvalidSignature) as exc:
+        raise ScenarioSyncError("scenario_sync_publisher_untrusted") from exc
+
+    for row in _runtime_rows(offer):
+        if any(name.endswith("_cache") for name in row):
+            raise ScenarioSyncError("scenario_sync_remote_cache_reference")
+        for name in ("download_url", "scenario_catalog", "patch_catalog", "zip_artifact_catalog"):
+            if name in row:
+                _require_enrolled_origin(row[name], enrollment["origin"])
+
+
+def _require_enrolled_origin(url: str, expected: str) -> None:
+    parsed = urlsplit(url)
+    if (f"{parsed.scheme}://{parsed.netloc}" != expected or parsed.username or parsed.password
+            or parsed.query or parsed.fragment):
+        raise ScenarioSyncError("scenario_sync_origin_mismatch")
+
+
 def _validate_sync(config: Any, value: Mapping[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
     if value.get("schema") != SYNC_SCHEMA or value.get("contract_version") != CONTRACT_VERSION:
         raise ScenarioSyncError("scenario_sync_schema_invalid")
@@ -331,9 +369,23 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
 
 def _download(config: Any, row: Mapping[str, Any], destination: Path) -> None:
     url = str(row["download_url"])
-    req = mcc_request(url, headers={"Accept": "application/octet-stream", "Authorization": f"Bearer {getattr(config, 'mcc_token', '')}"})
+    from mcd_agent.mcc_instance_operations import local_enrollment, open_enrolled_request
+    enrolled = local_enrollment(config)
+    headers = {"Accept": "application/octet-stream"}
+    if enrolled:
+        _require_enrolled_origin(url, enrolled["origin"])
+        headers.update({
+            "X-MCD-Enrollment-Token": enrolled["token"],
+            "X-MCD-Enrolled-Host": enrolled["host_name"],
+            "X-MCD-Agent-ID": enrolled["agent_id"],
+            "X-MCD-Host-Fingerprint": enrolled["host_fingerprint"],
+        })
+    else:
+        headers["Authorization"] = f"Bearer {getattr(config, 'mcc_token', '')}"
+    req = mcc_request(url, headers=headers)
+    opener = open_enrolled_request if enrolled else request.urlopen
     try:
-        with request.urlopen(req, timeout=60) as response:
+        with opener(req, timeout=60) as response:
             content = response.read(MAX_PACKAGE_BYTES + 1)
     except (HTTPError, URLError, OSError, TimeoutError) as exc:
         raise ScenarioSyncError("scenario_sync_download_failed") from exc
@@ -500,7 +552,11 @@ def _update_holds(config: Any) -> list[str]:
 
 def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
     """Validate, fetch and atomically activate one MCC runtime catalog."""
+    from mcd_agent.mcc_instance_operations import local_enrollment
     try:
+        enrolled = local_enrollment(config)
+        if enrolled:
+            _verify_publisher_offer(config, value, enrolled)
         family, manifest_sha, rows = _validate_sync(config, value)
         holds = _update_holds(config)
         current = read_runtime(config)
@@ -562,7 +618,12 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
             old = parent / (".scenario-old-" + secrets.token_hex(8))
             if root.exists() or root.is_symlink():
                 os.replace(root, old)
-            os.replace(stage, root)
+            try:
+                os.replace(stage, root)
+            except OSError:
+                if old.exists():
+                    os.replace(old, root)
+                raise
             if old.exists():
                 shutil.rmtree(old)
             receipt = {"schema": "mcd-scenario-sync-receipt-v1", "status": "activated", "manifest_sha256": manifest_sha,

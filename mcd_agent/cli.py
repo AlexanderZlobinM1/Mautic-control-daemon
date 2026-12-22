@@ -3242,7 +3242,7 @@ def main() -> int:
             code = getpass.getpass("MCC registration code: ") if sys.stdin.isatty() else sys.stdin.readline().strip()
             register(cfg, args.host_name, code)
         except (OSError, ValueError):
-            print("MCC registration rejected or unavailable", file=sys.stderr)
+            print("MCC registration failed. Check the HTTPS origin, one-time code and absence of a shared MCC token.", file=sys.stderr)
             return 2
         print("MCD registered")
         return 0
