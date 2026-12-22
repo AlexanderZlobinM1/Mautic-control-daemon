@@ -1,3 +1,7 @@
+## 1.7.123 - 2026-12-23
+
+- Collect published plugin install and update jobs over the enrolled HTTPS connection. Submit them to the same local queue as the MCD CLI and report its receipts to MCC.
+
 ## 1.7.119 - 2026-12-17
 - Resolve line-based scenario targets from the approved MCC release catalog. Check the current MCC decision before a line transition and report its reasons on refusal. Retain the exact version bindings from existing scenarios.
 
