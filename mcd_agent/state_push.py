@@ -77,7 +77,9 @@ from mcd_agent.runtime_overrides import local_runtime_overrides
 from mcd_agent.scenario_sync import apply_sync as apply_scenario_sync
 from mcd_agent.scenario_sync import read_runtime as read_scenario_runtime
 from mcd_agent.operation_support import collect_operation_support
-from mcd_agent.mcc_instance_operations import open_enrolled_request, registered_or_none, reported_support
+from mcd_agent.mcc_instance_operations import (
+    open_enrolled_request, register, registered_or_none, reported_support, retry_push_registration,
+)
 from mcd_agent.state_backend import (
     mark_outbound_event_mysql,
     mark_state_snapshot_push_result_mysql,
@@ -3064,8 +3066,20 @@ class MCCStatePusher:
         payload_hash = _hash_payload(payload)
         base = str(self.cfg.mcc_url).rstrip("/")
         url = base + "/api/v1/agent/state"
-        data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
         enrolled = registered_or_none(self.cfg)
+        can_enroll = not enrolled and base.startswith("https://") and bool(self.cfg.mcc_token)
+        if can_enroll:
+            try:
+                retry_push_registration(self.cfg)
+            except (OSError, ValueError, KeyError):
+                logging.warning("MCC push enrollment retry unavailable")
+            enrolled = registered_or_none(self.cfg)
+        wire_payload = dict(payload)
+        if enrolled:
+            wire_payload["mcc_host_name"] = enrolled["host_name"]
+        elif can_enroll:
+            wire_payload["push_enrollment"] = True
+        data = json.dumps(wire_payload, ensure_ascii=True).encode("utf-8")
         req = mcc_request(
             url=url,
             data=data,
@@ -3077,7 +3091,7 @@ class MCCStatePusher:
                 **({"X-MCD-Enrollment-Token": enrolled["token"]} if enrolled else {}),
             },
         )
-        opener = open_enrolled_request if enrolled else request.urlopen
+        opener = open_enrolled_request if enrolled or can_enroll else request.urlopen
         try:
             with opener(req, timeout=timeout_sec) as resp:
                 code = int(getattr(resp, "status", 200))
@@ -3087,6 +3101,14 @@ class MCCStatePusher:
                     if body.strip():
                         try:
                             control = json.loads(body)
+                            if can_enroll and not enrolled and isinstance(control, dict) and control.get("push_enrollment") is True:
+                                try:
+                                    register(self.cfg, control["host"], "", via_push=True)
+                                except (OSError, ValueError, KeyError):
+                                    logging.warning("MCC push enrollment unavailable")
+                                else:
+                                    self._control_push_pending = True
+                                    return True, "MCC push enrollment acknowledged"
                             if isinstance(control, dict) and (
                                 control.get("schema") == SCHEMA or isinstance(control.get("control"), dict)
                             ):

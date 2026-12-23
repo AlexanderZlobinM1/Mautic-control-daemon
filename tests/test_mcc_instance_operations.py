@@ -78,6 +78,30 @@ def test_local_runtime_rechecks_selected_uid_and_operation_digest(monkeypatch, j
                      "expected_root": "/site", "expected_domain": "site.example"}]
 
 
+def test_push_registration_retries_same_token_and_enables_poll(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(state_db_path=str(tmp_path / "mcd.db"), agent_id="agent",
+                          mcc_url="https://mcc.example", mcc_token="legacy")
+    sent = []
+
+    def post(config, route, body, token):
+        if route == "poll":
+            assert token == sent[0]["agent_token"]
+            return {"job": None}
+        assert route == "register-push" and token == "legacy"
+        sent.append(body)
+        if len(sent) == 1:
+            raise OSError("lost response")
+        return {"status": "registered"}
+
+    monkeypatch.setattr(ops, "_post", post)
+    with pytest.raises(OSError):
+        ops.register(cfg, "host", "", via_push=True)
+    ops.retry_push_registration(cfg)
+    assert sent[0] == sent[1]
+    assert ops.local_enrollment(cfg)["host_name"] == "host"
+    assert ops.poll_once(cfg) == "idle"
+
+
 def test_non_https_is_rejected_without_transport():
     for url in ("http://mcc.example", "https://user:pass@mcc.example", "https://mcc.example/other"):
         with pytest.raises(ValueError, match="exact HTTPS"):

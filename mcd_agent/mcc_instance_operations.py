@@ -120,16 +120,16 @@ def registered_or_none(cfg):
         return None
 
 
-def register(cfg, host_name: str, code: str):
+def register(cfg, host_name: str, code: str, *, via_push: bool = False):
     """The MCC creates the one-time registration; the agent supplies its own token."""
-    if not SECRET.fullmatch(code) or not cfg.agent_id:
+    if (not via_push and not SECRET.fullmatch(code)) or not cfg.agent_id:
         raise ValueError("Invalid MCC registration code or missing local agent identity")
-    if getattr(cfg, "mcc_token", None):
+    if not via_push and getattr(cfg, "mcc_token", None):
         raise ValueError("Remove the legacy shared MCC token before enrollment")
     path = _credential_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     identity = {"host_name": host_name, "agent_id": cfg.agent_id, "host_fingerprint": _host_fingerprint()}
-    pending = path.with_suffix(".pending")
+    pending = path.with_suffix(".push-pending" if via_push else ".pending")
     try:
         fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
@@ -148,10 +148,26 @@ def register(cfg, host_name: str, code: str):
             json.dump(state, file)
             file.flush()
             os.fsync(file.fileno())
-    result = _post(cfg, "register", {**identity, "registration_code": code, "agent_token": state["token"]})
+    body = {**identity, "agent_token": state["token"]}
+    if via_push:
+        result = _post(cfg, "register-push", body, cfg.mcc_token)
+    else:
+        result = _post(cfg, "register", {**body, "registration_code": code})
     if result != {"status": "registered"}:
         raise ValueError("MCC did not acknowledge registration")
     os.replace(pending, path)
+
+
+def retry_push_registration(cfg):
+    pending = _credential_path(cfg).with_suffix(".push-pending")
+    if not pending.exists() or local_enrollment(cfg):
+        return
+    with os.fdopen(os.open(pending, os.O_RDONLY | os.O_NOFOLLOW)) as file:
+        metadata = os.fstat(file.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid():
+            return
+        host_name = json.loads(file.read(4096))["host_name"]
+    register(cfg, host_name, "", via_push=True)
 
 
 def reported_support(cfg, install, *, scenarios):
