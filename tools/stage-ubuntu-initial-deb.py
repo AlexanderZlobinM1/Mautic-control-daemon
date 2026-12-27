@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the Ubuntu first-install DEB for a native dpkg-deb build."""
+"""Stage the Ubuntu first-install and updater DEBs for native dpkg-deb builds."""
 
 from __future__ import annotations
 
@@ -48,6 +48,11 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
         raise ValueError("a separate package version suffix is supported only for local APT QA")
 
     output = args.output
+    updater_version = args.updater_version
+    if not re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{0,80}", updater_version):
+        raise ValueError("invalid updater DEB version")
+    if manifest.get("status") != "sandbox_compatibility_fixture" and "~qa" in updater_version:
+        raise ValueError("release runtime requires a released updater version")
     output.mkdir()
     control = output / "DEBIAN"
     control.mkdir()
@@ -55,8 +60,9 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
         "Package: mcd-initial-host\n"
         f"Version: {package_version}\nArchitecture: {args.architecture}\n"
         "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
-        "Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= 0.1.0~qa2)\n"
-        "Description: MCD first installation and system service units\n",
+        "Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= 0.1.0~qa2), "
+        f"mcd-runtime-updater (>= {updater_version})\n"
+        "Description: MCD first installation and scheduler service\n",
     )
     replacements = {
         "@VERSION@": version, "@UBUNTU@": args.ubuntu_version, "@ARCH@": args.architecture,
@@ -74,20 +80,46 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     payload.mkdir(parents=True)
     shutil.copyfile(args.runtime, payload / "runtime.tar.gz")
     shutil.copyfile(INSTALLER / "initial-mcd.toml", payload / "initial-mcd.toml")
-    for filename in ("mcd_runtime_bootstrap.py", "mcd_runtime_updater.py"):
-        shutil.copyfile(ROOT / "tools" / filename, payload / filename)
     units = output / "usr" / "lib" / "systemd" / "system"
     units.mkdir(parents=True)
     (units / "mcd.service").write_bytes(kit.scheduler_unit())
-    for filename in ("mcd-updater.service", "mcd-updater.timer", "mcd-updater-recover.service"):
-        shutil.copyfile(INSTALLER / filename, units / filename)
+    stage_updater(args.updater_output, updater_version)
     return {
         "schema": "mcd-initial-ubuntu-deb-v1", "version": package_version, "runtime_version": version,
         "ubuntu_version": args.ubuntu_version, "architecture": args.architecture,
         "source_commit": commit, "runtime_status": str(manifest.get("status", "release")),
         "runtime_sha256": args.runtime_sha256, "manifest_sha256": args.manifest_sha256,
         "package_filename": f"mcd-initial-host_{package_version}_{args.architecture}.deb",
+        "updater_version": updater_version,
+        "updater_filename": f"mcd-runtime-updater_{updater_version}_all.deb",
     }
+
+
+def stage_updater(output: Path, version: str) -> None:
+    output.mkdir()
+    control = output / "DEBIAN"
+    control.mkdir()
+    (control / "control").write_text(
+        "Package: mcd-runtime-updater\n"
+        f"Version: {version}\nArchitecture: all\n"
+        "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
+        "Depends: python3, systemd\n"
+        "Description: MCD runtime update and interrupted activation recovery\n",
+    )
+    postinst = control / "postinst"
+    postinst.write_text('#!/bin/sh\nset -eu\nif [ "$1" = configure ]; then\n    systemctl daemon-reload\nfi\n')
+    postinst.chmod(0o755)
+    scripts = output / "usr" / "lib" / "mcd-runtime-updater"
+    scripts.mkdir(parents=True)
+    for filename in ("mcd_runtime_bootstrap.py", "mcd_runtime_updater.py"):
+        target = scripts / filename
+        shutil.copyfile(ROOT / "tools" / filename, target)
+        target.chmod(0o755)
+    units = output / "usr" / "lib" / "systemd" / "system"
+    units.mkdir(parents=True)
+    for filename in ("mcd-updater.service", "mcd-updater.timer", "mcd-updater-recover.service"):
+        unit = (INSTALLER / filename).read_bytes().replace(b"/opt/mcd/libexec/", b"/usr/lib/mcd-runtime-updater/")
+        (units / filename).write_bytes(unit)
 
 
 def main() -> None:
@@ -98,6 +130,8 @@ def main() -> None:
     parser.add_argument("--ubuntu-version", choices=("22.04", "24.04"), required=True)
     parser.add_argument("--architecture", choices=("amd64", "arm64"), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--updater-output", type=Path, required=True)
+    parser.add_argument("--updater-version", required=True)
     parser.add_argument("--package-version", help="Optional .aptqaN suffix on a local compatibility runtime")
     print(json.dumps(stage(parser.parse_args()), sort_keys=True))
 

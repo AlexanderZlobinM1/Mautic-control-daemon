@@ -6,15 +6,18 @@ wheelhouse must match the system interpreter and platform.
 
 ## First installation through APT
 
-`tools/stage-ubuntu-initial-deb.py` stages `mcd-initial-host`. Build the DEB
-with `dpkg-deb --build --root-owner-group` and publish it and the matching
+`tools/stage-ubuntu-initial-deb.py` stages `mcd-initial-host` and a separate
+`mcd-runtime-updater` at its own version. Build the DEBs with
+`dpkg-deb --build --root-owner-group`. Publish both and the matching
 `mcd-registration-nginx-debian` provider through the existing signed
 `repo.sales-snap.com` APT distribution. Production uses that repository's
 existing trust and package selection. After repository setup, MCC calls
 `apt-get -y --no-install-recommends install mcd-initial-host=<version>`.
-APT resolves the registration provider and system dependencies in that one
-transaction. The isolated package rehearsal can supply both verified local
-DEBs in the same `apt-get install` call.
+APT resolves the updater, registration provider and system dependencies in that
+one transaction. The isolated package rehearsal supplies all three verified
+local DEBs in the same `apt-get install` call. The updater is installed under
+`/usr/lib/mcd-runtime-updater` and can be updated by APT independently of
+the scheduler and registration provider.
 
 The Debian package checks the target platform and installs the pinned runtime
 and units. Its configure step can resume after the runtime is present if

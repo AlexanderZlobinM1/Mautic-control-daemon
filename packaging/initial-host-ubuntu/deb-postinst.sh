@@ -3,6 +3,7 @@ set -eu
 
 [ "$1" = configure ] || exit 0
 payload=/usr/lib/mcd-initial-host
+bridge=/usr/lib/mcd-runtime-updater/mcd_runtime_bootstrap.py
 root=/opt/mcd
 target='@VERSION@'
 archive_sha='@ARCHIVE_SHA@'
@@ -13,7 +14,7 @@ install -d -m 0700 /run/mcd-initial-host
 exec 9>/run/mcd-initial-host/install.lock
 flock -n 9
 if [ ! -e "$root" ] && [ ! -L "$root" ]; then
-    /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --install-dir "$root" \
+    /usr/bin/python3 -I "$bridge" --install-dir "$root" \
         --archive "$payload/runtime.tar.gz" --initialize-from-config "$payload/initial-mcd.toml" \
         --expected-target "$target" --expected-archive-sha256 "$archive_sha" \
         --expected-manifest-sha256 "$manifest_sha" --json
@@ -39,8 +40,8 @@ PY
     then
         :
     elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
-        /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --recover-pending
-        /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --install-dir "$root" \
+        /usr/bin/python3 -I "$bridge" --recover-pending
+        /usr/bin/python3 -I "$bridge" --install-dir "$root" \
             --archive "$payload/runtime.tar.gz" --expected-target "$target" \
             --expected-archive-sha256 "$archive_sha" --expected-manifest-sha256 "$manifest_sha" \
             --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --json
@@ -55,8 +56,6 @@ if [ -e "$owner_file" ] && [ "$(cat "$owner_file")" != apt ]; then
     exit 1
 fi
 printf 'apt\n' > "$owner_file"
-install -d -m 0755 "$root/libexec"
-install -m 0755 "$payload/mcd_runtime_bootstrap.py" "$payload/mcd_runtime_updater.py" "$root/libexec/"
 systemctl daemon-reload
 systemctl enable --now mcd.service mcd-updater.timer
 systemctl is-active --quiet mcd.service
