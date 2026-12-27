@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -37,7 +40,14 @@ def test_split_runtime_requires_pinned_non_overlapping_wheels(tmp_path: Path) ->
         manifest["component_wheels"][distribution] = {"version": version, "wheel": relative}
         manifest["payload_sha256"][relative] = bridge._sha256(path)
 
-    assert len(bridge._runtime_component_wheels(tmp_path, manifest)) == 2
+    installed = bridge._runtime_component_wheels(tmp_path, manifest)
+    assert {distribution for distribution, _module, _version, _path in installed} == {
+        "mcd-scheduler-core", "mcd-mautic-queue-provider", "mcd-backup-provider",
+    }
+    backup = manifest["component_wheels"].pop("mcd-backup-provider")
+    with pytest.raises(bridge.BridgeError, match="component wheel set is incomplete"):
+        bridge._runtime_component_wheels(tmp_path, manifest)
+    manifest["component_wheels"]["mcd-backup-provider"] = backup
     with ZipFile(carrier, "a") as wheel:
         wheel.writestr("mcd_scheduler_core/__init__.py", "")
     with pytest.raises(bridge.BridgeError, match="duplicates component modules"):
@@ -60,13 +70,71 @@ def test_initial_install_refuses_existing_root_and_bad_archive_pin(tmp_path: Pat
     with pytest.raises(bridge.BridgeError, match="archive checksum mismatch"):
         bridge.initialize_runtime(args)
     assert not install.exists()
-
     install.mkdir()
     saved = install / "existing-config"
     saved.write_text("keep", encoding="utf-8")
     with pytest.raises(bridge.BridgeError, match="new managed runtime directory"):
         bridge.initialize_runtime(args)
     assert saved.read_text(encoding="utf-8") == "keep"
+
+
+def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: Path, monkeypatch) -> None:
+    bridge = _load_bridge()
+    install = tmp_path / "install"
+    updates = install / "var" / "updates"
+    updates.mkdir(parents=True)
+    config = install / "etc" / "mcd.toml"
+    config.parent.mkdir()
+    config.write_text("old-config")
+    (install / "var" / bridge.STATE_NAME).write_text("old-updater-state")
+    unrelated = install / "var" / "taskstore.sqlite"
+    unrelated.write_bytes(b"task state")
+    previous_receipt = install / "var" / bridge.RECEIPT_NAME
+    previous_receipt.write_text("old-receipt")
+    runtime = install / "runtime"
+    runtime.mkdir()
+    (runtime / "old-runtime").touch()
+    staged = updates / "runtime.next-bridge-fixture"
+    staged.mkdir()
+    (staged / "new-runtime").touch()
+    previous = updates / "runtime.prev-bridge-fixture"
+    site_dir = install / "venv" / "lib" / "site-packages"
+    site_dir.mkdir(parents=True)
+    (site_dir / "mcd_agent").mkdir()
+    (site_dir / "mcd_agent" / "__init__.py").write_text("old-wheel")
+    monkeypatch.setattr(bridge, "_venv_python", lambda _: site_dir / "unavailable-python")
+    monkeypatch.setattr(bridge, "_site_dir", lambda _: site_dir)
+    snapshot = bridge._snapshot_installed_runtime_package(install)
+    pause = bridge._pause_path(install)
+    pause.write_bytes(bridge.DURABLE_PAUSE_MARKER)
+    bridge._prepare_activation_journal(
+        install, config=config, systemd_path=None, package_snapshot=snapshot,
+        stage=staged, previous_runtime=previous, target="candidate", barrier_created=True,
+    )
+    os.replace(runtime, previous)
+    os.replace(staged, runtime)
+    (site_dir / "mcd_agent" / "__init__.py").write_text("new-wheel")
+    config.write_text("new-config")
+    previous_receipt.write_text("interrupted-receipt")
+    executable = Path(bridge.__file__)
+    command = [sys.executable, "-I", str(executable), "--install-dir", str(install),
+               "--sandbox", "--no-systemd", "--recover-pending"]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == {"status": "rolled_back", "target": "candidate"}
+    assert (runtime / "old-runtime").exists()
+    assert (site_dir / "mcd_agent" / "__init__.py").read_text() == "old-wheel"
+    assert config.read_text() == "old-config"
+    assert unrelated.read_bytes() == b"task state"
+    assert previous_receipt.read_text() == "old-receipt"
+    assert not pause.exists()
+    assert json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout) == {"status": "idle"}
+    pause.write_bytes(bridge.DURABLE_PAUSE_MARKER)
+    assert json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout) == {
+        "status": "discarded_unstarted_activation",
+    }
+    pause.write_text("operator pause\n")
+    assert json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout) == {"status": "idle"}
+    assert pause.read_text() == "operator pause\n"
 
 
 def test_scheduler_status_uses_package_entrypoint_and_parses_json(tmp_path: Path) -> None:

@@ -2280,6 +2280,14 @@ def _apply_update_locked(cfg: AgentConfig, plan: dict[str, Any], lock_f) -> tupl
         _release_update_lock(lock_f)
 
 
+def run_update_tick(cfg: AgentConfig) -> dict[str, Any]:
+    """Run from the updater timer, independently of the scheduler process."""
+    if not cfg.mcd_auto_update_enabled or _update_policy(cfg) == "off":
+        return {"status": "disabled"}
+    message, retry = maybe_auto_update(cfg)
+    return {"status": "checked", "message": message, "retry_after_sec": retry}
+
+
 def maybe_auto_update(cfg: AgentConfig, *, force: bool = False) -> tuple[str | None, int]:
     state = _read_state(cfg)
     now_s = int(time.time())

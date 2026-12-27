@@ -1332,7 +1332,8 @@ def _activate_versioned_component(
 
 
 def _fetch_script_to_cache(config: AgentConfig, script: dict[str, Any], *, offline_only: bool = False,
-                           data_only: bool = False, preseed_bytes: bytes | None = None) -> Path:
+                           data_only: bool = False, preseed_bytes: bytes | None = None,
+                           installed_only: bool = False) -> Path:
     file_rel = str(script.get("file", "")).strip()
     if not file_rel:
         raise RuntimeError("custom script entry has empty file field")
@@ -1384,6 +1385,8 @@ def _fetch_script_to_cache(config: AgentConfig, script: dict[str, Any], *, offli
             return Path(installed["path"])
         if type(expected_size) is not int or expected_size < 0:
             raise RuntimeError("custom component requires an expected size")
+    if installed_only:
+        raise CustomSelectedTaskError("external_plugin_activation_changed")
     dl_dir = Path(config.custom_cache_dir) / "downloads" / key
     suffix = ".tar.gz" if entrypoint is not None or (data_only and file_rel.endswith(".tar.gz")) else (Path(file_rel).suffix or ".sh")
     cached = dl_dir / f"{key}-{expected_sha}{suffix}"
@@ -1714,6 +1717,8 @@ def external_component_preflight(
     *,
     identity: str,
     refresh: bool = True,
+    repair_cache: bool = True,
+    update_plugins: bool = False,
     _manifest_refreshed: bool = False,
 ) -> dict[str, Any]:
     """Resolve one MCC-selected component without interpreting its operations."""
@@ -1760,6 +1765,8 @@ def external_component_preflight(
             selected = catalog.get("selected")
             operation_descriptors = list(catalog.get("operations") or [])
             descriptor_metadata = dict(catalog.get("descriptor") or {})
+            if descriptor_metadata.get("descriptor_schema") == "mcd-external-plugin-v1" and not update_plugins:
+                return external_component_preflight(config, identity=identity, refresh=False, repair_cache=False)
             operation_names = _component_operation_names(operation_descriptors)
             if not isinstance(selected, dict):
                 _write_component_selection(
@@ -1943,7 +1950,8 @@ def external_component_preflight(
             selected=installed,
             require_existing_coordinates=True,
         )
-        _merge_cached_manifest(config, patched)
+        if repair_cache:
+            _merge_cached_manifest(config, patched)
     except Exception as exc:
         logging.warning("external component local preflight failed identity=%s: %s", identity, exc)
         return _component_status(
@@ -1998,6 +2006,7 @@ def external_component_capability_projection(
     config: AgentConfig,
     *,
     refresh: bool = True,
+    repair_cache: bool = True,
 ) -> dict[str, Any]:
     """Project every declared component without deriving compatibility policy."""
 
@@ -2011,6 +2020,7 @@ def external_component_capability_projection(
             config,
             identity=identity,
             refresh=refresh,
+            repair_cache=repair_cache,
             _manifest_refreshed=refresh,
         )
         for identity in external_component_identities(config)
@@ -2033,6 +2043,7 @@ def run_external_component_operation(
     identity: str,
     operation: str,
     operation_input: dict[str, Any],
+    installed_only: bool = False,
 ) -> tuple[int, str]:
     """Invoke one manifest-declared operation through the generic dispatcher."""
 
@@ -2044,9 +2055,13 @@ def run_external_component_operation(
         or not isinstance(operation_input, dict)
     ):
         return 2, "external_component_request_invalid"
-    status = external_component_preflight(config, identity=identity, refresh=True)
+    status = external_component_preflight(
+        config, identity=identity, refresh=not installed_only, repair_cache=not installed_only,
+    )
     if status.get("status") != "ready":
         return 2, str(status.get("reason") or "external_component_unavailable")
+    if installed_only and status.get("descriptor", {}).get("descriptor_schema") != "mcd-external-plugin-v1":
+        return 2, "external_plugin_unavailable"
     operation_names = set(_component_operation_names(status.get("operations")))
     if operation not in operation_names:
         return 2, "external_component_operation_unavailable"
@@ -2058,6 +2073,10 @@ def run_external_component_operation(
         )
     except RuntimeError as exc:
         return 2, str(exc)
+    if installed_only:
+        fields = external_component_operation_input_fields(config, identity=identity, operation=operation)
+        if operation_input.keys() - set(fields):
+            return 2, "external_plugin_input_invalid"
     component = str(templates[operation].get("component") or "").strip()
     return run_configured_external_operation(
         config,
@@ -2065,6 +2084,7 @@ def run_external_component_operation(
         operation=operation,
         profile={},
         operation_input=operation_input,
+        **({"installed_only": True} if installed_only else {}),
     )
 
 
@@ -2259,6 +2279,7 @@ def run_custom_script_by_key(
     expected_entrypoint: str | None = None,
     runtime_input: dict[str, Any] | None = None,
     offline_only: bool = False,
+    installed_only: bool = False,
 ) -> tuple[int, str]:
     if runtime_input is not None and not capture_result:
         return 2, "custom runtime input requires synchronous result capture"
@@ -2308,7 +2329,10 @@ def run_custom_script_by_key(
     if capture_result and _to_bool(found.get("interactive", False)):
         return 2, "custom result capture does not support interactive artifacts"
     try:
-        script_path = _fetch_script_to_cache(config, found, offline_only=True) if offline_only else _fetch_script_to_cache(config, found)
+        if installed_only:
+            script_path = _fetch_script_to_cache(config, found, offline_only=True, installed_only=True)
+        else:
+            script_path = _fetch_script_to_cache(config, found, offline_only=True) if offline_only else _fetch_script_to_cache(config, found)
     except CustomSelectedTaskError as e:
         return 2, str(e)
     except Exception as e:
@@ -2343,6 +2367,7 @@ def run_configured_external_operation(
     profile: dict[str, Any] | None,
     operation_input: dict[str, Any],
     resolved_context: dict[str, Any] | None = None,
+    installed_only: bool = False,
 ) -> tuple[int, str]:
     """Dispatch an authority-bound operation through the existing custom item.
 
@@ -2472,6 +2497,7 @@ def run_configured_external_operation(
         live_output=False,
         runtime_input=runtime_input,
         offline_only=True,
+        **({"installed_only": True} if installed_only else {}),
     )
 
 

@@ -33,7 +33,6 @@ from mcd_agent.backup import (
     backup_prune,
     backup_restore,
     backup_instance_run,
-    backup_run,
     backup_status,
     cluster_backup_files_assemble,
     cluster_backup_files_produce,
@@ -45,6 +44,7 @@ from mcd_agent.backup import (
     cluster_backup_retention_plan,
     cluster_backup_status,
 )
+from mcd_backup_provider.queue import run_queued_backup as backup_run
 from mcd_agent.admin_user import clear_hostnet_auth_mfa, hostnet_auth_mfa_status, reset_admin_password
 from mcd_agent.config import load_config
 from mcd_agent.commercial_portal import CommercialState, PortalClient
@@ -2312,6 +2312,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     api_serve.add_argument("--tls-cert")
     api_serve.add_argument("--tls-key")
     api_serve.add_argument("--max-body-bytes", type=int, default=1_048_576)
+    api_serve.add_argument("--publish-state", action="store_true", help="Send registered state and receipts from the API service")
     acme_hook = api_sub.add_parser("acme-hook", help="Certbot hook for the registered MCD API hostname")
     acme_hook.add_argument("--config", default=default_cfg)
     acme_hook.add_argument("action", choices=["present", "cleanup"])
@@ -3003,7 +3004,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
 
     upd = sub.add_parser("self-update", help="MCD self-update via MCC approved/test/dev/lts/cluster channels")
     upd.add_argument("--config", default=default_cfg)
-    upd.add_argument("op", choices=["check", "apply", "status"], nargs="?", default="status")
+    upd.add_argument("op", choices=["check", "apply", "status", "tick"], nargs="?", default="status")
     upd.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     upd.add_argument("--json", action="store_true")
 
@@ -3146,7 +3147,9 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     component_list = external_component_sub.add_parser("list", help="List projected component capabilities")
     component_list.add_argument("--config", default=default_cfg)
     component_list.add_argument("--json", action="store_true")
-    component_preflight = external_component_sub.add_parser("preflight", help="Resolve one component")
+    component_preflight = external_component_sub.add_parser(
+        "preflight", aliases=["sync"], help="Resolve and install or update one selected component",
+    )
     component_preflight.add_argument("--config", default=default_cfg)
     component_preflight.add_argument("--identity", required=True)
     component_preflight.add_argument("--offline", action="store_true")
@@ -3157,6 +3160,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     component_invoke.add_argument("--operation", required=True)
     component_invoke.add_argument("--input-json", required=True, help="JSON object file, or - for stdin")
     component_invoke.add_argument("--json", action="store_true")
+    component_invoke.add_argument("--installed-only", action="store_true", help="Use an installed external plugin without updating it")
 
     for record in dynamic_rules or []:
         rules = record.get("rules") if isinstance(record, dict) else None
@@ -3389,6 +3393,7 @@ def main() -> int:
                     tls_cert_file=args.tls_cert,
                     tls_key_file=args.tls_key,
                     max_body_bytes=args.max_body_bytes,
+                    state_config_path=args.config if args.publish_state else None,
                 )
             except (OSError, ValueError) as exc:
                 print(json.dumps({"schema": "mcd-agent-api-v1", "status": "failed", "error_code": str(exc)}, ensure_ascii=True))
@@ -3556,6 +3561,9 @@ def main() -> int:
         return 0
 
     if args.cmd == "run":
+        if os.environ.get("MCD_RUNTIME_ROLE") == "scheduler":
+            run_loop(load_config(args.config, allow_recover_from_mcc=False), scheduler_only=True)
+            return 0
         selection = reconcile_hardware_profile(config_path=args.config, install_dir="/opt/mcd")
         cfg = load_config(args.config)
         if selection.changed:
@@ -5698,6 +5706,13 @@ def main() -> int:
         return 0 if str(payload.get("status")) == "ok" else 1
 
     if args.cmd == "self-update":
+        if args.op == "tick":
+            cfg = load_config(args.config, allow_recover_from_mcc=False)
+            from mcd_agent.self_update import run_update_tick
+
+            result = run_update_tick(cfg)
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
         cfg = load_config(args.config)
         if args.op == "status":
             st = update_status(cfg)
@@ -6277,11 +6292,12 @@ def main() -> int:
             payload = external_component_capability_projection(cfg, refresh=True)
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0
-        if args.external_component_cmd == "preflight":
+        if args.external_component_cmd in {"preflight", "sync"}:
             payload = external_component_preflight(
                 cfg,
                 identity=str(args.identity or ""),
                 refresh=not bool(args.offline),
+                update_plugins=args.external_component_cmd == "sync",
             )
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if payload.get("status") == "ready" else 1
@@ -6298,6 +6314,7 @@ def main() -> int:
             identity=str(args.identity or ""),
             operation=str(args.operation or ""),
             operation_input=operation_input,
+            installed_only=args.installed_only,
         )
         if output:
             print(output)

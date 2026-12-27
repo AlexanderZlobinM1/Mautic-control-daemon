@@ -1,10 +1,10 @@
 [Unit]
 Description=MCD registered API listener
-After=network.target mcd-agent.service
+After=network.target mcd-updater-recover.service
 
 [Service]
 Type=simple
-ExecStart=/opt/mcd/venv/bin/mcd-cli api serve --config /opt/mcd/etc/mcd.toml --bind 127.0.0.1 --port 18780
+ExecStart=/opt/mcd/venv/bin/mcd-cli api serve --config /opt/mcd/etc/mcd.toml --bind 127.0.0.1 --port 18780 --publish-state
 Restart=on-failure
 RestartSec=3s
 UMask=0077

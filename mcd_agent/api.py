@@ -30,6 +30,7 @@ from urllib import error, request as http_request
 
 from mcd_agent import __version__
 from mcd_agent import api_mautic_queue
+from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
 from mcd_agent.operation_support import collect_operation_support
@@ -52,6 +53,7 @@ _SUPPORTED_OPERATIONS = {
     "capabilities",
     "config-check",
     "discover",
+    "external-plugin",
     "instances-list",
     "instances-rescan",
     "mautic-task",
@@ -525,6 +527,7 @@ class MCDAPIService:
         self.credentials = credentials or APICredentialStore(state_dir / "mcd-api-auth.db")
         self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts", state_db_path=state_path)
         self._submission_lock = threading.RLock()
+        self._plugin_lock = threading.RLock()
         self.health_provider = health_provider
         self.local_identity = _safe_identity(cfg)
         self.allow_fixture_enrollment = allow_fixture_enrollment
@@ -572,8 +575,14 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan", "mautic-task"}
+        mutating = {"instances-rescan", "mautic-task", "external-plugin"}
         operations_enabled = _SUPPORTED_OPERATIONS
+        external = external_component_capability_projection(self.cfg, refresh=False, repair_cache=False)
+        plugins = [{"identity": item["identity"], "operations": item["operations"]}
+                   for item in external["capabilities"]
+                   if item["descriptor"].get("descriptor_schema") == "mcd-external-plugin-v1"]
+        if not plugins:
+            operations_enabled = operations_enabled - {"external-plugin"}
         if not api_mautic_queue.available(self.cfg):
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
@@ -587,6 +596,7 @@ class MCDAPIService:
             "host_uid": self.identity["host_uid"],
             "agent_version": __version__,
             "operations": operations,
+            **({"external_plugins": plugins} if plugins else {}),
             "transport": {"api": API_SCHEMA, "tls_required_for_non_loopback": True},
             "observed_at": _utc_now(),
         }
@@ -610,6 +620,23 @@ class MCDAPIService:
             return self._capabilities()
         if operation == "config-check":
             return self._config_check()
+        if operation == "external-plugin":
+            identity = _as_text(value.get("identity"), field="identity", max_length=128)
+            action = _as_text(value.get("action"), field="action", max_length=128)
+            arguments = _object(value.get("arguments", {}), field="arguments")
+            rc, output = run_external_component_operation(
+                self.cfg, identity=identity, operation=action, operation_input=arguments, installed_only=True,
+            )
+            if rc:
+                code = output if re.fullmatch(r"[a-z][a-z0-9_]{0,80}", output) else "external_plugin_failed"
+                raise APIError(code, status=422)
+            try:
+                result = json.loads(output)
+            except (TypeError, ValueError) as exc:
+                raise APIError("external_plugin_result_invalid", status=502) from exc
+            if not isinstance(result, dict):
+                raise APIError("external_plugin_result_invalid", status=502)
+            return result
         if operation == "discover":
             from mcd_agent.discovery import discover_mautic
 
@@ -716,12 +743,16 @@ class MCDAPIService:
         if body.get("operation") == "mautic-task":
             with self._submission_lock:
                 return self._operation(body, headers)
+        if body.get("operation") == "external-plugin":
+            self._auth(headers, "external-plugin")
+            with self._plugin_lock:
+                return self._operation(body, headers)
         return self._operation(body, headers)
 
     def local_operation(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         if os.geteuid() != 0:
             raise APIError("local_operation_requires_root", status=403)
-        with self._submission_lock:
+        with (self._plugin_lock if body.get("operation") == "external-plugin" else self._submission_lock):
             return self._operation(body, {}, local=True)
 
     def _operation(
@@ -776,6 +807,7 @@ class MCDAPIService:
         fields = {
             "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
             "mautic-task": {"task", "arguments"},
+            "external-plugin": {"identity", "action", "arguments"},
         }
         if request.get("artifact_pins") not in (None, []) or value.keys() - fields.get(operation, set()):
             raise APIError("operation_schema_invalid")
@@ -942,6 +974,7 @@ def serve(
     tls_cert_file: str | None = None,
     tls_key_file: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    state_config_path: str | None = None,
 ) -> None:
     if (tls_cert_file is None) != (tls_key_file is None):
         raise ValueError("api_tls_cert_and_key_required_together")
@@ -954,9 +987,18 @@ def serve(
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(tls_cert_file, tls_key_file)
         server.socket = context.wrap_socket(server.socket, server_side=True)
+    state_stop = threading.Event()
+    if state_config_path:
+        from mcd_agent.communications import publish_registered_state
+
+        threading.Thread(
+            target=publish_registered_state, args=(state_config_path, state_stop),
+            name="mcd-state-publisher", daemon=True,
+        ).start()
     try:
         server.serve_forever()
     finally:
+        state_stop.set()
         server.server_close()
         service.credentials.close()
 
@@ -989,6 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tls-cert")
     parser.add_argument("--tls-key")
     parser.add_argument("--max-body-bytes", type=int, default=DEFAULT_MAX_BODY_BYTES)
+    parser.add_argument("--publish-state", action="store_true")
     args = parser.parse_args(argv)
     try:
         cfg = load_config(args.config, allow_recover_from_mcc=False)
@@ -999,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             tls_cert_file=args.tls_cert,
             tls_key_file=args.tls_key,
             max_body_bytes=args.max_body_bytes,
+            state_config_path=args.config if args.publish_state else None,
         )
     except (OSError, ValueError) as exc:
         print(json.dumps({"schema": API_SCHEMA, "status": "failed", "error_code": str(exc)}, ensure_ascii=True))

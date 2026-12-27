@@ -24,7 +24,7 @@ mcd-commercial-key = "mcd_agent.commercial_manual_activation:main"
 mcd-commercial-endpoint-cutover = "mcd_agent.commercial_endpoint_cutover:main"
 
 [tool.setuptools.packages.find]
-include = ["mcd_agent*", "mcd_scheduler_core*", "mcd_mautic_queue_provider*"]
+include = ["mcd_agent*", "mcd_scheduler_core*", "mcd_mautic_queue_provider*", "mcd_backup_provider*"]
 
 [tool.setuptools]
 py-modules = ["sitecustomize"]

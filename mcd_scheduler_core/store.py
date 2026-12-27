@@ -149,6 +149,43 @@ class SQLiteTaskStore:
         )
 
     @serialize_store_access
+    def has_serial_work(self, lane: str, task_type: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM manual_requests WHERE root=? AND task_type=? "
+            "AND status IN ('pending','launched') LIMIT 1",
+            (lane, task_type),
+        ).fetchone() is not None
+
+    @serialize_store_access
+    def claim_serial_request(self, lane: str, task_type: str) -> dict[str, Any] | None:
+        """Claim FIFO work for the caller holding the lane's exclusive lease."""
+        now = time.time()
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.conn.execute(
+                "UPDATE manual_requests SET status='failed', note='execution_outcome_unknown', finished_at=? "
+                "WHERE root=? AND task_type=? AND status='launched'",
+                (now, lane, task_type),
+            )
+            row = self.conn.execute(
+                "SELECT id,command_str FROM manual_requests WHERE root=? AND task_type=? "
+                "AND status='pending' ORDER BY requested_at,id LIMIT 1",
+                (lane, task_type),
+            ).fetchone()
+            if row is None:
+                return None
+            self.conn.execute(
+                "UPDATE manual_requests SET status='launched', launched_at=? WHERE id=?",
+                (now, row["id"]),
+            )
+            return dict(row)
+
+    @serialize_store_access
+    def manual_request_outcome(self, request_id: int) -> tuple[str, str | None] | None:
+        row = self.conn.execute("SELECT status,note FROM manual_requests WHERE id=?", (request_id,)).fetchone()
+        return (str(row["status"]), row["note"]) if row is not None else None
+
+    @serialize_store_access
     def get_manual_request_status(self, req_id: int) -> str | None:
         row = self.conn.execute("SELECT status FROM manual_requests WHERE id=? LIMIT 1", (int(req_id),)).fetchone()
         return str(row["status"]) if row else None

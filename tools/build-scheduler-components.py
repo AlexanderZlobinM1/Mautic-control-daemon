@@ -20,6 +20,7 @@ from zipfile import ZipFile
 COMPONENTS = {
     "scheduler-core": "mcd_scheduler_core",
     "mautic-queue-provider": "mcd_mautic_queue_provider",
+    "backup-provider": "mcd_backup_provider",
 }
 
 

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcd-backup-provider"
+version = "0.1.0a1"
+description = "MCD backup and restore implementation and serial task lane"
+requires-python = ">=3.10"
+dependencies = ["mcd-scheduler-core>=1.8.0a5,<1.9"]
+
+[tool.setuptools]
+packages = ["mcd_backup_provider"]

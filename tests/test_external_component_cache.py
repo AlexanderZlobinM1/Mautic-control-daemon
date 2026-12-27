@@ -497,3 +497,37 @@ def test_generic_dispatch_uses_manifest_component_and_operation(tmp_path, monkey
         "profile": {},
         "operation_input": {"opaque": {"value": 1}},
     }]
+
+
+def test_installed_plugin_uses_active_revision_without_network_or_cache_writes(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    identity = "plugin-filesystem-component"
+    raw = _archive("1.0.2")
+    row = _row("1.0.2", raw)
+    _write_manifest(config, row, include_size=True)
+    monkeypatch.setattr(custom.urllib.request, "urlopen", lambda *_a, **_k: BytesIO(raw))
+    monkeypatch.setattr(custom, "fetch_custom_manifest", lambda *_a, **_k: _cache_manifest(config))
+    payload = {**_catalog(row), "descriptor": {"descriptor_schema": "mcd-external-plugin-v1"}}
+    monkeypatch.setattr(custom, "fetch_external_component_catalog", lambda *_a, **_k: payload)
+    assert custom.external_component_preflight(config, identity=identity)["status"] == "unavailable"
+    assert custom.external_component_preflight(config, identity=identity, update_plugins=True)["status"] == "ready"
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("installed operations must never refresh or activate the catalog")
+
+    monkeypatch.setattr(custom, "fetch_custom_manifest", forbidden)
+    monkeypatch.setattr(custom, "fetch_external_component_catalog", forbidden)
+    monkeypatch.setattr(custom, "_merge_cached_manifest", forbidden)
+    monkeypatch.setattr(custom, "_activate_versioned_component", forbidden)
+    monkeypatch.setattr(custom, "_run_capture_result", lambda *_a, **_k: (0, '{"status":"ok"}'))
+    operation = OPERATIONS[0]
+    assert custom.run_external_component_operation(
+        config, identity=identity, operation=operation, operation_input={}, installed_only=True,
+    ) == (0, '{"status":"ok"}')
+    assert custom.run_external_component_operation(
+        config, identity=identity, operation=operation, operation_input={"undeclared": True}, installed_only=True,
+    ) == (2, "external_plugin_input_invalid")
+
+    new = _row("1.0.3", _archive("1.0.3"))
+    with pytest.raises(custom.CustomSelectedTaskError, match="external_plugin_activation_changed"):
+        custom._fetch_script_to_cache(config, new, offline_only=True, installed_only=True)

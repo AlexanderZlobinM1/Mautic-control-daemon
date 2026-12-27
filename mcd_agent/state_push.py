@@ -3062,6 +3062,8 @@ class MCCStatePusher:
         self,
         payload: dict[str, Any],
         timeout_sec: int = _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
+        *,
+        registered_only: bool = False,
     ) -> tuple[bool, str]:
         from mcd_agent.api import APIReceiptStore, post_registration_message, registration_for_state
 
@@ -3082,6 +3084,8 @@ class MCCStatePusher:
                 if receipt_dir.is_dir():
                     APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path).retry_pending(registered)
             return delivered, message
+        if registered_only:
+            return False, "registration unavailable"
         if not self.enabled():
             return False, "push disabled"
         payload_hash = _hash_payload(payload)
@@ -3198,6 +3202,7 @@ def push_state_now(
     profile_name: str | None = None,
     include_signals: bool = False,
     runtime_store: Any | None = None,
+    registered_only: bool = False,
 ) -> tuple[bool, str]:
     owned_runtime_store = None
     if runtime_store is None:
@@ -3216,8 +3221,11 @@ def push_state_now(
         from mcd_agent.instance_inventory_reconcile import reconcile_recorded_deletions
         reconcile_recorded_deletions(cfg)
         inv = InstanceInventory(cfg.state_db_path)
-        ensure_seeded(inv, cfg)
-        installs = inv.list_all_instances()
+        try:
+            ensure_seeded(inv, cfg)
+            installs = inv.list_all_instances()
+        finally:
+            inv.close()
         now_ts = datetime.now(timezone.utc).timestamp()
         profile_event = read_pending_profile_event(cfg)
         payload = pusher.build_payload(
@@ -3227,7 +3235,7 @@ def push_state_now(
             include_signals=include_signals,
             profile_event=profile_event,
         )
-        ok, msg = pusher.send(payload)
+        ok, msg = pusher.send(payload, registered_only=True) if registered_only else pusher.send(payload)
         if profile_event:
             clear_pending_profile_event(
                 cfg,

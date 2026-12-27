@@ -112,7 +112,6 @@ from mcd_agent.backup import (
     backup_lock_active,
     backup_profile_apply_sync,
     backup_profile_sync_from_config,
-    backup_run,
     backup_status,
     backup_storage_probe,
     cluster_backup_authority_status,
@@ -128,6 +127,7 @@ from mcd_agent.cluster_routing import (
     cluster_route_allows,
     cluster_route_authority_status,
 )
+from mcd_backup_provider.queue import backup_queue_pending, recover_backup_queue, run_queued_backup as backup_run
 from mcd_agent.cluster_assets import guard_cluster_assets
 from mcd_agent.custom_scripts import cached_custom_manifest_keys, cleanup_custom_cache, fetch_custom_manifest
 from mcd_agent.commercial_detector import PORTAL_LOCAL_FACTS_CAPABILITIES, build_applicability_facts_snapshot, read_normalized_local_facts
@@ -18144,6 +18144,7 @@ def run_loop(
     config: AgentConfig,
     single_cycle: bool = False,
     *,
+    scheduler_only: bool = False,
     _test_stop_event: threading.Event | None = None,
     _commercial_worker_factory: Callable[[threading.Event], SelfHostedPortalWorker | None] | None = None,
 ) -> None:
@@ -18155,12 +18156,14 @@ def run_loop(
         reset_receipt = state_recovery.wait_for_state_database(
             config.state_db_path, _initialize_recovery_state_schema,
             stop_event=_test_stop_event, single_cycle=single_cycle,
-            allow_reset=normalized_state_backend(config) == "sqlite")
+            allow_reset=not scheduler_only and normalized_state_backend(config) == "sqlite")
     except state_recovery.RecoveryDeferred as exc:
         if exc.reason == "state_recovery_stopped":
             return
         raise
     reset_pending = bool(reset_receipt and reset_receipt.get("phase") == "runtime_sync_pending")
+    if scheduler_only and reset_pending:
+        raise state_recovery.RecoveryDeferred("local_scheduler_state_recovery_required")
     logging.info("MCD loop started")
     # Per-root context metadata is reset before each root pass below.  Keep a
     # function-scope default as well because the first pass may reach the
@@ -18202,11 +18205,12 @@ def run_loop(
     inventory = InstanceInventory(config.state_db_path)
     seeded = ensure_seeded(inventory, config)
     logging.info("Instance inventory loaded: %s", seeded)
-    try:
-        rows, source = fetch_custom_manifest(config, use_cache_on_error=True)
-        logging.info("Custom scripts manifest loaded: source=%s count=%s", source, len(rows))
-    except Exception as e:
-        logging.warning("Custom scripts manifest prefetch failed: %s", e)
+    if not scheduler_only:
+        try:
+            rows, source = fetch_custom_manifest(config, use_cache_on_error=True)
+            logging.info("Custom scripts manifest loaded: source=%s count=%s", source, len(rows))
+        except Exception as e:
+            logging.warning("Custom scripts manifest prefetch failed: %s", e)
 
     running = _SchedulerRuntimeRegistry(_load_orphans_from_store(store))
     popens: dict[str, subprocess.Popen[bytes]] = {}
@@ -18250,6 +18254,9 @@ def run_loop(
             if exc.reason == "state_recovery_stopped":
                 return
             raise
+    elif scheduler_only:
+        recover_after_update = False
+        bootstrap_status = "local"
     else:
         recover_after_update = _mcd_runtime_update_recovery_needed(store)
         bootstrap_status = _bootstrap_remote_runtime_before_local_baseline(
@@ -18518,7 +18525,7 @@ def run_loop(
     # Always perform an initial runtime-overrides sync after daemon start/restart.
     # This is required even when periodic polling is disabled to avoid running
     # with stale local-only runtime after self-update/service restart.
-    startup_runtime_sync_pending = bool(config.mcc_url and config.mcc_token)
+    startup_runtime_sync_pending = not scheduler_only and bool(config.mcc_url and config.mcc_token)
     next_profile_guard_at = 0.0
     last_runtime_overrides_fp = ""
     last_runtime_overrides_error = ""
@@ -18531,7 +18538,9 @@ def run_loop(
     pusher = MCCStatePusher(config, runtime_store=store)
     commercial_stop_event = threading.Event()
     commercial_thread: threading.Thread | None = None
-    commercial_mode, commercial_mode_reason = _commercial_state_eligibility(config)
+    commercial_mode, commercial_mode_reason = (
+        (False, "standalone_scheduler") if scheduler_only else _commercial_state_eligibility(config)
+    )
     commercial_worker_retry_after = 0.0
     if not commercial_mode:
         logging.info("commercial Portal worker capability inactive: %s", commercial_mode_reason)
@@ -21540,11 +21549,12 @@ def run_loop(
             name="mcd-campaign-rebuild-liveness",
             daemon=True,
         ).start()
-        threading.Thread(
-            target=_runtime_poll_control_worker,
-            name="mcd-runtime-poll-control",
-            daemon=True,
-        ).start()
+        if not scheduler_only:
+            threading.Thread(
+                target=_runtime_poll_control_worker,
+                name="mcd-runtime-poll-control",
+                daemon=True,
+            ).start()
         threading.Thread(
             target=_host_manual_job_worker,
             name="mcd-host-manual-jobs",
@@ -21676,7 +21686,9 @@ def run_loop(
             popens=popens,
             segment_loop=segment_super_priority_loop,
         )
-        current_commercial_mode, current_commercial_reason = _commercial_state_eligibility(config)
+        current_commercial_mode, current_commercial_reason = (
+            (False, "standalone_scheduler") if scheduler_only else _commercial_state_eligibility(config)
+        )
         if current_commercial_mode != commercial_profile_seen:
             commercial_profile_seen = current_commercial_mode
         if not current_commercial_mode and commercial_reason_seen != current_commercial_reason:
@@ -21776,13 +21788,14 @@ def run_loop(
             last_launch_guard_prune_ts = now
 
         runtime_overrides_sync_lock.acquire()
+        legacy_runtime_exchange = not scheduler_only and bool(config.mcc_url and config.mcc_token)
         local_runtime = local_runtime_overrides(config)
         local_fp = overrides_fingerprint(local_runtime)
         host_scope_key = _runtime_sync_v3_scope_key(config, store)
         pending_local_runtime = None
         local_runtime_push_accepted_this_tick = False
         v3_conflict_active = _runtime_sync_v3_conflict_active(_runtime_sync_v3_state(store))
-        if config.mcc_url and config.mcc_token and not v3_conflict_active:
+        if legacy_runtime_exchange and not v3_conflict_active:
             pending_local_runtime = _queue_local_runtime_delta(
                 store,
                 local_runtime,
@@ -21790,7 +21803,7 @@ def run_loop(
             )
             if pending_local_runtime is not None:
                 local_runtime_push_pending = True
-        if config.mcc_url and config.mcc_token and (
+        if legacy_runtime_exchange and (
             pending_local_runtime is not None or local_fp != last_local_runtime_fp
         ):
             if pending_local_runtime is None:
@@ -21952,7 +21965,7 @@ def run_loop(
                 elif p_status != "disabled":
                     local_runtime_push_pending = True
                     logging.warning("runtime-overrides local push failed: %s", pushed.get("reason", "unknown"))
-        elif not (config.mcc_url and config.mcc_token):
+        elif not legacy_runtime_exchange:
             store.put_runtime_sync("local_runtime", local_runtime)
             store.put_runtime_sync(
                 _LOCAL_RUNTIME_METADATA_KEY,
@@ -21976,14 +21989,14 @@ def run_loop(
         should_runtime_poll = runtime_poll_enabled and now >= next_runtime_overrides_poll_at
         v3_conflict_hold = False
         v3_conflict_active = _runtime_sync_v3_conflict_active(_runtime_sync_v3_state(store))
-        if config.mcc_url and config.mcc_token and not local_runtime_push_pending and not v3_conflict_active:
+        if legacy_runtime_exchange and not local_runtime_push_pending and not v3_conflict_active:
             # Re-sample immediately before the remote fetch. A file edit can
             # arrive after the normal local-change block above; queue it
             # durably before the poll may refresh the baseline.
             pre_poll_runtime = local_runtime_overrides(config)
             if _queue_local_runtime_delta(store, pre_poll_runtime, allow_unproven=False) is not None:
                 local_runtime_push_pending = True
-        if config.mcc_url and config.mcc_token and (
+        if legacy_runtime_exchange and (
             (startup_runtime_sync_pending or runtime_overrides_sync_requested or should_runtime_poll)
             and not local_runtime_push_accepted_this_tick
             and not local_runtime_push_pending
@@ -22592,7 +22605,7 @@ def run_loop(
                 logging.warning("cluster-assets guard failed: %s", e)
             next_cluster_assets_guard_at = now + max(60, int(getattr(config, "cluster_assets_interval_sec", 600) or 600))
 
-        if now >= next_update_check_at:
+        if not scheduler_only and now >= next_update_check_at:
             update_backup_locked = False
             if config.backup_enabled:
                 try:
@@ -22620,7 +22633,8 @@ def run_loop(
                     next_update_check_at = now + max(120, int(config.mcd_update_check_interval_sec))
 
         if (
-            config.service_profiles_enabled
+            not scheduler_only
+            and config.service_profiles_enabled
             and config.service_profiles_auto_apply
             and now >= next_service_profile_apply_at
         ):
@@ -22650,7 +22664,7 @@ def run_loop(
                 logging.warning("service-profile auto-apply failed: %s", e)
                 next_service_profile_apply_at = now + max(300, int(config.service_profiles_poll_interval_sec or 3600))
 
-        if now >= next_security_blocklist_sync_at:
+        if not scheduler_only and now >= next_security_blocklist_sync_at:
             poll_sec = 300
             try:
                 security_sync = sync_security_blocklist_once(config)
@@ -22867,7 +22881,13 @@ def run_loop(
                     last_backup_schedule_ts = schedule_now
                     last_backup_schedule_day = run_day
 
-        if pusher.enabled() and should_poll_alert(now, pusher.last_alert_poll_ts, config.mcc_push_alert_poll_interval_sec):
+        if (backup_thread is None or not backup_thread.is_alive()) and backup_queue_pending(store):
+            backup_thread = threading.Thread(
+                target=recover_backup_queue, args=(config,), name="mcd-backup-queue-recovery", daemon=True,
+            )
+            backup_thread.start()
+
+        if (scheduler_only or pusher.enabled()) and should_poll_alert(now, pusher.last_alert_poll_ts, config.mcc_push_alert_poll_interval_sec):
             try:
                 signals_payload = collect_signals(window_min=config.mcc_push_alert_window_min, cfg=config)
                 web_observation = collect_web_availability(config, installs)
@@ -24225,7 +24245,7 @@ def run_loop(
                 now_ts=time.time(),
             )
 
-        if pusher.enabled():
+        if not scheduler_only and pusher.enabled():
             previous_roots = {str(item.root) for item in installs}
             installs, instances_snapshot_complete = _inventory_snapshot_for_push(inventory, installs)
             current_roots = {str(item.root) for item in installs}
@@ -24263,7 +24283,8 @@ def run_loop(
                     )
 
         if (
-            bool(getattr(config, "mcc_profile_guard_enabled", False))
+            not scheduler_only
+            and bool(getattr(config, "mcc_profile_guard_enabled", False))
             and config.mcc_url
             and config.mcc_token
             and now >= next_profile_guard_at
@@ -27115,7 +27136,7 @@ def run_loop(
                 ):
                     jobs_last_run[(root, job.name)] = time.time()
 
-        if pusher.enabled():
+        if not scheduler_only and pusher.enabled():
             try:
                 monitor_signals = collect_monitor_signals(
                     config,

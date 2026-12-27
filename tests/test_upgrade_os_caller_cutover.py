@@ -234,7 +234,7 @@ def test_cutover_sources_contain_no_concrete_package_service_or_certificate_fall
             "mcd_agent/mautic_image_install.py",
             "mcd_agent/amazon_mailer_dep.py",
             "mcd_agent/maintenance_mode.py",
-            "mcd_agent/backup.py",
+            "mcd_backup_provider/backup.py",
         )
     }
     for relative, source in sources.items():

@@ -558,3 +558,38 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
     assert receipt["status"] == "succeeded"
     assert receipt["result"] == {"queue_status": "done"}
     assert reopened.request("POST", "/api/v1/agent/operations", **kwargs) == (200, receipt)
+
+
+def test_optional_external_plugin_capabilities_and_authenticated_dispatch(monkeypatch, tmp_path):
+    service = _service(tmp_path)
+    token, _ = service.credentials.issue_credential(
+        host_uid=service.identity["host_uid"], capabilities=["capabilities", "external-plugin"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    route = "/api/v1/agent/capabilities"
+    assert "external_plugins" not in service.request("GET", route, headers=headers)[1]
+
+    projection = {"capabilities": [{"identity": "wazuh-component", "operations": [{"id": "status"}],
+                                    "descriptor": {"descriptor_schema": "mcd-external-plugin-v1"}}]}
+    calls = []
+
+    def installed(_cfg, **kwargs):
+        calls.append(kwargs)
+        return 0, '{"status":"ok"}'
+
+    monkeypatch.setattr("mcd_agent.api.external_component_capability_projection", lambda *_a, **_k: projection)
+    monkeypatch.setattr("mcd_agent.api.run_external_component_operation", installed)
+    assert service.request("GET", route, headers=headers)[1]["external_plugins"] == [
+        {"identity": "wazuh-component", "operations": [{"id": "status"}]},
+    ]
+    body = {
+        "schema": "mcd-agent-operation-request-v1", "operation": "external-plugin",
+        "operation_id": "wazuh-status", "idempotency_key": "wazuh-status",
+        "input": {"identity": "wazuh-component", "action": "status"},
+    }
+    with pytest.raises(APIError, match="unauthorized"):
+        service.request("POST", "/api/v1/agent/operations", body=body)
+    status, receipt = service.request("POST", "/api/v1/agent/operations", headers=headers, body=body)
+    assert status == 200 and receipt["result"] == {"status": "ok"}
+    assert service.request("POST", "/api/v1/agent/operations", headers=headers, body=body) == (status, receipt)
+    assert calls == [{"identity": "wazuh-component", "operation": "status", "operation_input": {}, "installed_only": True}]

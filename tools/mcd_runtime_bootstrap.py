@@ -69,12 +69,15 @@ REQUIRED_RUNTIME_FILES = {
     "mcd_agent/mcd_control.py",
 }
 RECEIPT_SCHEMA = "mcd-runtime-bootstrap-receipt-v1"
+RECEIPT_NAME = "runtime-bootstrap-receipt.json"
 COMPONENT_MODULES = {
     "mcd-scheduler-core": "mcd_scheduler_core",
     "mcd-mautic-queue-provider": "mcd_mautic_queue_provider",
+    "mcd-backup-provider": "mcd_backup_provider",
 }
 STATE_NAME = "mcd-self-update.json"
 SERVICE_DROPIN_NAME = "99-mcd-runtime-package.conf"
+DURABLE_PAUSE_MARKER = b"mcd-runtime-bootstrap-durable\n"
 FORBIDDEN_TOP_LEVEL = {
     ".git",
     ".pytest_cache",
@@ -456,7 +459,8 @@ def _runtime_component_wheels(stage: Path, manifest: dict[str, Any]) -> list[tup
         raise BridgeError("runtime component wheel set is incomplete")
     pins = manifest.get("payload_sha256", {})
     result = []
-    for distribution, module in COMPONENT_MODULES.items():
+    for distribution in sorted(rows):
+        module = COMPONENT_MODULES[distribution]
         item = rows[distribution]
         if not isinstance(item, dict) or set(item) != {"version", "wheel"}:
             raise BridgeError("runtime component wheel descriptor is invalid")
@@ -556,6 +560,175 @@ def _restore_installed_runtime_package(install_dir: Path, snapshot: Path) -> Non
     for entry in sorted(snapshot.iterdir(), key=lambda item: item.name):
         if entry.name != "site-dir":
             _copy_runtime_entry(entry, site_dir / entry.name)
+
+
+def _activation_journal(install_dir: Path) -> Path:
+    return install_dir / "var" / "updates" / "runtime-activation.json"
+
+
+def _flush_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _flush_tree(root: Path) -> None:
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as handle:
+                os.fsync(handle.fileno())
+    for path in sorted(root.rglob("*"), reverse=True):
+        if path.is_dir() and not path.is_symlink():
+            _flush_directory(path)
+    _flush_directory(root)
+
+
+def _write_durable(path: Path, data: bytes, mode: int = 0o600) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            _flush_directory(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _activation_path(root: Path, value: str, prefix: str = "") -> Path:
+    path = root / value
+    if path.resolve().parent != root or path.name != value or not value.startswith(prefix):
+        raise BridgeError("runtime activation journal path is invalid")
+    return path
+
+
+def _prepare_activation_journal(
+    install_dir: Path, *, config: Path, systemd_path: Path | None, package_snapshot: Path,
+    stage: Path, previous_runtime: Path, target: str, barrier_created: bool,
+) -> dict[str, Any]:
+    journal_path = _activation_journal(install_dir)
+    if journal_path.exists() or not config.is_relative_to(install_dir / "etc"):
+        raise BridgeError("runtime activation journal or configuration is not eligible")
+    updates = journal_path.parent
+    records = Path(tempfile.mkdtemp(prefix="activation-snapshot-", dir=updates))
+    runtime = install_dir / "runtime"
+    try:
+        for name, path in {
+            "config": config,
+            "state": install_dir / "var" / STATE_NAME,
+            "dropin": systemd_path,
+            "receipt": install_dir / "var" / RECEIPT_NAME,
+        }.items():
+            if path is not None and path.is_file():
+                _write_durable(records / name, path.read_bytes(), path.stat().st_mode & 0o777)
+        _flush_tree(package_snapshot)
+        _flush_directory(updates)
+        journal = {
+            "schema": "mcd-runtime-activation-v1", "phase": "prepared", "target": target,
+            "config": config.relative_to(install_dir / "etc").as_posix(),
+            "dropin": str(systemd_path) if systemd_path else None,
+            "stage": stage.name, "previous_runtime": previous_runtime.name,
+            "had_runtime": runtime.exists() or runtime.is_symlink(),
+            "package_snapshot": package_snapshot.name, "records": records.name,
+            "barrier_created": barrier_created,
+        }
+        _write_durable(journal_path, json.dumps(journal, sort_keys=True).encode())
+        return journal
+    except Exception:
+        if not journal_path.exists():
+            shutil.rmtree(records, ignore_errors=True)
+        raise
+
+
+def _recover_activation_locked(install_dir: Path, systemd_dir: Path, service_name: str) -> dict[str, Any]:
+    journal_path = _activation_journal(install_dir)
+    if not journal_path.exists():
+        pause = _pause_path(install_dir)
+        if pause.is_file() and not pause.is_symlink() and pause.read_bytes() == DURABLE_PAUSE_MARKER:
+            pause.unlink()
+            _flush_directory(pause.parent)
+            return {"status": "discarded_unstarted_activation"}
+        return {"status": "idle"}
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    phase = journal.get("phase")
+    if journal.get("schema") != "mcd-runtime-activation-v1" or phase not in {"prepared", "committed", "restored"}:
+        raise BridgeError("runtime activation journal is invalid")
+    updates = journal_path.parent
+    previous_runtime = _activation_path(updates, journal["previous_runtime"], "runtime.prev-bridge-")
+    stage = _activation_path(updates, journal["stage"], "runtime.next-bridge-")
+    package_snapshot = _activation_path(updates, journal["package_snapshot"], "installed-runtime-")
+    records = _activation_path(updates, journal["records"], "activation-snapshot-")
+    if phase == "prepared":
+        config = (install_dir / "etc" / journal["config"]).resolve()
+        dropin = _systemd_dropin_path(systemd_dir, service_name) if journal.get("dropin") else None
+        if (not config.is_relative_to(install_dir / "etc")
+                or (dropin is not None and str(dropin) != journal["dropin"])):
+            raise BridgeError("runtime activation journal does not match the installed unit")
+        site_dir = Path((package_snapshot / "site-dir").read_text().strip()).resolve()
+        if not site_dir.is_relative_to(install_dir / "venv") or not (records / "config").is_file():
+            raise BridgeError("runtime activation snapshot is invalid")
+        runtime = install_dir / "runtime"
+        if previous_runtime.exists() or previous_runtime.is_symlink():
+            _remove_runtime_entry(runtime)
+            os.replace(previous_runtime, runtime)
+            _flush_directory(runtime.parent)
+            _flush_directory(updates)
+        elif not journal["had_runtime"] and not stage.exists():
+            _remove_runtime_entry(runtime)
+            _flush_directory(runtime.parent)
+        _restore_installed_runtime_package(install_dir, package_snapshot)
+        _flush_installed_packages(site_dir)
+        for name, path in {
+            "config": config,
+            "state": install_dir / "var" / STATE_NAME,
+            "receipt": install_dir / "var" / RECEIPT_NAME,
+            "dropin": dropin,
+        }.items():
+            if path is None:
+                continue
+            original = records / name
+            if original.is_file():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_durable(path, original.read_bytes(), original.stat().st_mode & 0o777)
+            elif path.exists():
+                path.unlink()
+                _flush_directory(path.parent)
+        phase = "restored"
+        _write_durable(journal_path, json.dumps({**journal, "phase": phase}, sort_keys=True).encode())
+    for path in (stage, previous_runtime, package_snapshot, records):
+        _remove_runtime_entry(path)
+    pause = _pause_path(install_dir)
+    if journal["barrier_created"] and pause.is_file() and not pause.is_symlink() and pause.read_bytes() == DURABLE_PAUSE_MARKER:
+        pause.unlink()
+        _flush_directory(pause.parent)
+    result = {"status": "rolled_back" if phase == "restored" else "committed", "target": journal["target"]}
+    if phase == "restored":
+        _write_durable(install_dir / "var" / "runtime-recovery-receipt.json", json.dumps(result, sort_keys=True).encode())
+    journal_path.unlink()
+    _flush_directory(updates)
+    return result
+
+
+def _flush_installed_packages(site_dir: Path) -> None:
+    for path in site_dir.iterdir():
+        if _is_agent_runtime_entry(path) and not path.is_symlink():
+            if path.is_dir():
+                _flush_tree(path)
+            elif path.is_file():
+                with path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+    _flush_directory(site_dir)
+
+
+def recover_pending_activation(install_dir: Path, systemd_dir: Path, service_name: str) -> dict[str, Any]:
+    if not _activation_journal(install_dir).exists() and not _pause_path(install_dir).is_file():
+        return {"status": "idle"}
+    with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"), _exclusive_lock(_pause_lock_path(install_dir)):
+        return _recover_activation_locked(install_dir, systemd_dir, service_name)
 
 
 def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *,
@@ -1078,14 +1251,17 @@ def _exclusive_lock(path: Path) -> Iterator[Any]:
 
 
 @contextmanager
-def _scheduler_barrier(install_dir: Path) -> Iterator[bool]:
+def _scheduler_barrier(install_dir: Path, *, durable: bool = False) -> Iterator[bool]:
     pause = _pause_path(install_dir)
     lock = _pause_lock_path(install_dir)
     with _exclusive_lock(lock):
         existed = pause.exists()
         if not existed:
             pause.parent.mkdir(parents=True, exist_ok=True)
-            pause.write_text("mcd-runtime-bootstrap\n", encoding="utf-8")
+            if durable:
+                _write_durable(pause, DURABLE_PAUSE_MARKER)
+            else:
+                pause.write_text("mcd-runtime-bootstrap\n", encoding="utf-8")
         try:
             yield not existed
         finally:
@@ -1338,6 +1514,10 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
     archive = Path(args.archive).resolve()
     config = Path(args.config or (install_dir / "etc" / "mcd.toml")).resolve()
     systemd_dir = Path(args.systemd_dir).resolve()
+    journal_path = _activation_journal(install_dir)
+    durable_recovery = bool(getattr(args, "durable_recovery", False) or (install_dir / "libexec" / "mcd_runtime_bootstrap.py").is_file())
+    if journal_path.exists():
+        raise BridgeError("pending runtime activation must be recovered before another update")
     if not archive.is_file():
         raise BridgeError(f"runtime archive not found: {archive}")
     actual_archive_sha = _sha256(archive)
@@ -1351,6 +1531,8 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         return replay
     forbidden_dir = install_dir / "src"
     runtime_dir = install_dir / "runtime"
+    if durable_recovery and (runtime_dir.is_symlink() or forbidden_dir.exists() or forbidden_dir.is_symlink()):
+        raise BridgeError("durable activation requires an installed runtime-only layout")
     old_runtime_version = _installed_distribution_version(install_dir)
 
     profile_authority = _capture_profile_authority(install_dir, config)
@@ -1375,6 +1557,8 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
     config_migration: dict[str, Any] = {"changed": False, "replacements": []}
 
     with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
+        if journal_path.exists():
+            raise BridgeError("pending runtime activation must be recovered before another update")
         if not args.sandbox:
             _backup_lock_probe(install_dir, config)
         manifest = _extract_archive(archive, stage)
@@ -1428,9 +1612,16 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 raise BridgeError("same-version activation requires a runtime or forbidden-tree cleanup target")
 
-        with _scheduler_barrier(install_dir) as barrier_created:
+        with _scheduler_barrier(install_dir, durable=durable_recovery) as barrier_created:
+            activation_journal: dict[str, Any] | None = None
             try:
                 package_snapshot = _snapshot_installed_runtime_package(install_dir)
+                if durable_recovery:
+                    activation_journal = _prepare_activation_journal(
+                        install_dir, config=config, package_snapshot=package_snapshot,
+                        systemd_path=None if args.no_systemd else _systemd_dropin_path(systemd_dir, args.service_name),
+                        stage=stage, previous_runtime=old_runtime, target=target, barrier_created=barrier_created,
+                    )
                 package_result = _install_runtime(install_dir, stage, manifest, custom_cache_dir=getattr(args, "custom_cache_dir", None))
                 preserved_runtime_cache = _preserve_runtime_cache(runtime_dir, stage)
 
@@ -1441,6 +1632,9 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                     previous_runtime_moved = True
                 os.replace(stage, runtime_dir)
                 runtime_switched = True
+                if activation_journal:
+                    _flush_directory(runtime_dir.parent)
+                    _flush_directory(updates_dir)
 
                 config_migration = _migrate_runtime_config_includes(config, install_dir, runtime_dir)
 
@@ -1513,10 +1707,22 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                 receipt_path = _write_receipt(install_dir, receipt)
                 receipt["receipt"] = str(receipt_path)
                 _write_receipt(install_dir, receipt)
-                if old_runtime.exists():
+                if activation_journal:
+                    _flush_tree(runtime_dir)
+                    _flush_installed_packages(Path(package_result["site_dir"]))
+                    _write_durable(receipt_path, receipt_path.read_bytes())
+                    _write_durable(journal_path, json.dumps({**activation_journal, "phase": "committed"}).encode())
+                    _recover_activation_locked(install_dir, systemd_dir, args.service_name)
+                elif old_runtime.exists():
                     shutil.rmtree(old_runtime, ignore_errors=True)
                 return receipt
             except Exception:
+                if durable_recovery and journal_path.exists():
+                    recovered = _recover_activation_locked(install_dir, systemd_dir, args.service_name)
+                    if recovered["status"] == "rolled_back" and not args.no_systemd:
+                        _systemd_reload(args.systemctl)
+                        _restart_and_health(args.systemctl, args.service_name, args.health_timeout_sec)
+                    raise
                 if runtime_switched and runtime_dir.exists():
                     shutil.rmtree(runtime_dir)
                 if previous_runtime_moved and old_runtime.exists():
@@ -1543,10 +1749,11 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                     os.replace(temporary, state_path)
                 raise
             finally:
-                if stage.exists():
-                    shutil.rmtree(stage, ignore_errors=True)
-                if package_snapshot is not None and package_snapshot.exists():
-                    shutil.rmtree(package_snapshot, ignore_errors=True)
+                if not journal_path.exists():
+                    if stage.exists():
+                        shutil.rmtree(stage, ignore_errors=True)
+                    if package_snapshot is not None and package_snapshot.exists():
+                        shutil.rmtree(package_snapshot, ignore_errors=True)
 
 
 def _install_runtime_probe(
@@ -1691,11 +1898,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--initialize-from-config", type=Path, help="Install into a fresh root using this pinned initial config")
     parser.add_argument("--check-initial", action="store_true", help="Validate the pinned initial install without writing the managed root")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--durable-recovery", action="store_true", help="Journal activations for local restart recovery")
+    parser.add_argument("--recover-pending", action="store_true", help="Recover an interrupted activation from its local journal")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.recover_pending:
+        try:
+            result = recover_pending_activation(Path(args.install_dir).resolve(), Path(args.systemd_dir).resolve(), args.service_name)
+            if result["status"] == "rolled_back" and not (args.sandbox and args.no_systemd):
+                _systemd_reload(args.systemctl)
+        except (OSError, ValueError, BridgeError) as exc:
+            print(json.dumps({"status": "failed", "reason": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.capture_profile_authority:
         install_dir = Path(args.install_dir).resolve()
         config = Path(args.config or (install_dir / "etc" / "mcd.toml")).resolve()

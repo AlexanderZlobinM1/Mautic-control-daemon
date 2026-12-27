@@ -5,6 +5,41 @@ main `mcd-agent` package contains only the distro-neutral task scheduler core.
 It does not contain implementations of Mautic, host, backup, plugin, reporting,
 commercial or infrastructure operations.
 
+## Services and update ownership
+
+The scheduler core and the communications daemon run as separate services.
+The daemon serves authenticated HTTPS, receives events and delivers config
+changes, facts, progress and receipts to MCC. Both the daemon and local CLI
+submit typed requests through the same permission-checked Unix socket.
+The core has one durable task store and continues local scheduling while the
+daemon or MCC is unavailable. Installed providers plan domain-specific
+work locally and use the core's task lifecycle. Providers need no individual
+always-running services.
+
+The core discovers installed plugins and invokes their typed operations
+through the same task executor. The updater installs and updates each plugin
+from an independently versioned artifact. Wazuh integration is optional and
+has its own external plugin source and package. Backup work uses a separate
+provider and execution lane, with one scheduler and task store for scheduled
+and manual runs.
+
+For the external-component catalog, `descriptor_schema: mcd-external-plugin-v1`
+opts a published component into typed plugin dispatch. The management command
+`mcd-cli external-component sync --identity <id>` activates the selected
+component. API `external-plugin` and CLI `external-component invoke
+--installed-only` use the active local revision. The dispatcher neither
+downloads nor activates a revision during these calls. Each declared operation
+is described in capabilities only while its installed component is valid.
+
+The updater has its own package and runs via a timer and at boot for recovery.
+It stages and checks component versions independently of either service.
+Compatible components can change individually. A dependency change activates
+the required compatible set together. The updater journals the switch before
+activation and can roll back from locally retained packages even when both
+services and the network are unavailable. A stable launcher also keeps the
+previous updater runnable if self-update fails. Config and task state live
+outside the replaceable package set.
+
 ## What remains in the main package
 
 The core accepts typed tasks and owns only their lifecycle:
