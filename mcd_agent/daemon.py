@@ -74,6 +74,7 @@ from mcd_mautic_queue_provider.campaign_progress import (
 )
 from mcd_scheduler_core.attempts import register_attempt, retry_available
 from mcd_scheduler_core.dispatch import (
+    PriorityTaskRegistry,
     RunningRegistry as _SchedulerRuntimeRegistry,
     available_slots,
     dispatch_manual_request,
@@ -84,6 +85,7 @@ from mcd_scheduler_core.model import running_task_from_row as _running_task_from
 from mcd_scheduler_core.process import is_pid_alive as _is_pid_alive, pid_cmdline_args as _pid_cmdline_args
 from mcd_scheduler_core.process import process_identity, process_progress as _import_process_liveness_signal
 from mcd_scheduler_core.process import spawn_command as _spawn_command
+from mcd_scheduler_core.process import spawn_if_admitted, task_ownership_env as _task_ownership_env
 from mcd_scheduler_core.process import task_identity_evidence, terminate_observed_task
 from mcd_scheduler_core.rings import move_ring_entities_to_front as _move_ring_entities_to_front
 from mcd_scheduler_core.rings import unique_positive_ids as _unique_positive_ids
@@ -13426,16 +13428,12 @@ def _terminate_external_task_group(
     )
 
 
-def _task_ownership_env(
-    *, root: str, task_key: str, task_type: str, entity_id: int | None, timeout_sec: int
-) -> dict[str, object]:
-    return {
-        "key": task_key,
-        "root": root,
-        "type": task_type,
-        "entity_id": "" if entity_id is None else int(entity_id),
-        "timeout_sec": max(0, int(timeout_sec or 0)),
-    }
+def _spawn_scheduler_task(config: AgentConfig, **kwargs: Any) -> subprocess.Popen[bytes] | None:
+    return spawn_if_admitted(
+        scheduler_admission_lock(config),
+        lambda: scheduler_pause_path(config).exists(),
+        lambda: _spawn_command(**kwargs),
+    )
 
 
 def _campaign_dispatch_begin(root: str, task_type: str, running: Mapping | None = None) -> bool:
@@ -13606,61 +13604,12 @@ def _task_locked_args(
     return campaign_locked_args
 
 
-class _PriorityTaskExecutor:
-    def __init__(self) -> None:
-        self._active: dict[str, tuple[str, str, str]] = {}
-        self._last_started: dict[str, float] = {}
-        self._last_finished: dict[str, float] = {}
-        self._guard = threading.RLock()
-
-    def is_active(self, root: str, task_type: str, entity_id: int) -> bool:
-        key = _task_key(root, task_type, entity_id)
-        with self._guard:
-            return key in self._active
-
+class _PriorityTaskExecutor(PriorityTaskRegistry):
     def has_active_campaign_work(self, root: str) -> bool:
-        with self._guard:
-            return any(
-                active_root == root and active_type.startswith("campaign_")
-                for active_root, active_type, _capacity_lane in self._active.values()
-            )
-
-    def has_active_task_type(self, task_type: str) -> bool:
-        with self._guard:
-            return any(
-                active_type == task_type
-                for _active_root, active_type, _capacity_lane in self._active.values()
-            )
-
-    def active_count(self, root: str | None = None, task_types: set[str] | None = None) -> int:
-        with self._guard:
-            return sum(
-                1
-                for active_root, active_type, _capacity_lane in self._active.values()
-                if (root is None or active_root == root)
-                and (task_types is None or active_type in task_types)
-            )
-
-    def active_items(
-        self,
-        task_types: set[str] | None = None,
-    ) -> list[tuple[str, str, str, str]]:
-        with self._guard:
-            return [
-                (key, active_root, active_type, capacity_lane)
-                for key, (active_root, active_type, capacity_lane) in self._active.items()
-                if task_types is None or active_type in task_types
-            ]
-
-    def last_finished(self, root: str, task_type: str, entity_id: int) -> float:
-        key = _task_key(root, task_type, entity_id)
-        with self._guard:
-            return float(self._last_finished.get(key, 0.0) or 0.0)
-
-    def last_started(self, root: str, task_type: str, entity_id: int) -> float:
-        key = _task_key(root, task_type, entity_id)
-        with self._guard:
-            return float(self._last_started.get(key, 0.0) or 0.0)
+        return any(
+            active_root == root and active_type.startswith("campaign_")
+            for _, active_root, active_type, _ in self.active_items()
+        )
 
     @_scheduler_runtime_serialized
     @instance_admission_gate(blocked=lambda: False)
@@ -13706,12 +13655,6 @@ class _PriorityTaskExecutor:
             # other.  Configured lane budgets remain independent; these gates
             # apply only to the explicit host/instance ceilings.
             with _SCHEDULER_RUNTIME_LOCK, self._guard:
-                previous = float(self._last_started.get(key, 0.0) or 0.0)
-                active_for_lane = sum(
-                    1
-                    for active_root, _active_type, active_lane in self._active.values()
-                    if active_root == root and active_lane == lane
-                )
                 campaign_capacity = (
                     _campaign_priority_capacity(config)
                     if task_type in _CAMPAIGN_EXACT_TASK_TYPES
@@ -13720,7 +13663,7 @@ class _PriorityTaskExecutor:
                 )
                 active_campaign_total = sum(
                     1
-                    for active_root, active_type, _active_lane in self._active.values()
+                    for _, active_root, active_type, _ in self.active_items()
                     if (
                         active_root == root
                         and active_type in _CAMPAIGN_EXACT_TASK_TYPES
@@ -13746,37 +13689,41 @@ class _PriorityTaskExecutor:
                         priority_executor=self,
                         store=store,
                     )
-                admitted = (
-                    key not in self._active
-                    and _launch_allowed(
-                        config,
-                        root,
-                        task_type,
-                        entity_id,
-                        now_ts=now,
-                        min_repeat_sec=interval,
-                    )
-                    and not (previous > 0 and now - previous < interval)
-                    and active_for_lane < max(1, int(max_parallel or 1))
-                    and _scheduler_shared_admission_allowed(root, task_type)
-                    and (
-                        campaign_capacity is None
-                        or active_campaign_total < campaign_capacity
-                    )
-                    and (
-                        task_type in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-                        or host_slots is None
-                        or host_slots > 0
-                    )
-                    and (
-                        task_type in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-                        or instance_slots is None
-                        or instance_slots > 0
-                    )
+                admitted = self.reserve(
+                    key=key,
+                    root=root,
+                    task_type=task_type,
+                    lane=lane,
+                    now=now,
+                    interval=interval,
+                    max_parallel=max(1, int(max_parallel or 1)),
+                    admit=lambda: (
+                        _launch_allowed(
+                            config,
+                            root,
+                            task_type,
+                            entity_id,
+                            now_ts=now,
+                            min_repeat_sec=interval,
+                        )
+                        and _scheduler_shared_admission_allowed(root, task_type)
+                        and (
+                            campaign_capacity is None
+                            or active_campaign_total < campaign_capacity
+                        )
+                        and (
+                            task_type in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
+                            or host_slots is None
+                            or host_slots > 0
+                        )
+                        and (
+                            task_type in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
+                            or instance_slots is None
+                            or instance_slots > 0
+                        )
+                    ),
                 )
                 if admitted:
-                    self._active[key] = (root, task_type, lane)
-                    self._last_started[key] = now
                     _ENTITY_LAUNCH_GUARD[_entity_launch_guard_key(root, task_type, entity_id)] = now
                     _mark_scheduler_shared_admission(root, task_type)
         finally:
@@ -13808,20 +13755,20 @@ class _PriorityTaskExecutor:
                         else (getattr(config, "command_timeout_sec", 0) or 0)
                     ),
                 )
-                with scheduler_admission_lock(config):
-                    if scheduler_pause_path(config).exists():
-                        return
-                    proc = _spawn_command(
+                proc = _spawn_scheduler_task(
+                    config,
+                    root=root,
+                    args=locked_args,
+                    ownership=_task_ownership_env(
                         root=root,
-                        args=locked_args,
-                        ownership=_task_ownership_env(
-                            root=root,
-                            task_key=key,
-                            task_type=task_type,
-                            entity_id=entity_id,
-                            timeout_sec=timeout,
-                        ),
-                    )
+                        task_key=key,
+                        task_type=task_type,
+                        entity_id=entity_id,
+                        timeout_sec=timeout,
+                    ),
+                )
+                if proc is None:
+                    return
                 if task_type == "campaign_native_fallback" and running is not None and store is not None:
                     fallback_task = RunningTask(
                         row_id=0, root=root, task_key=key, task_type=task_type, entity_id=entity_id,
@@ -13892,12 +13839,11 @@ class _PriorityTaskExecutor:
                             entity_id,
                             exc,
                         )
-                with self._guard:
-                    self._active.pop(key, None)
-                    if completed:
-                        self._last_finished[key] = time.time()
-                    elif rc == _TASK_LOCK_BUSY_RC:
-                        self._last_started.pop(key, None)
+                self.release(
+                    key,
+                    finished_at=time.time() if completed else None,
+                    lock_busy=rc == _TASK_LOCK_BUSY_RC,
+                )
                 if on_complete is not None:
                     try:
                         on_complete(rc)
@@ -16095,22 +16041,22 @@ def _submit_if_slot_uncoordinated(
     # The updater creates the persisted barrier under this same lock. Holding
     # it through the final pause check and spawn closes the check-to-spawn race
     # for every lane, including super/priority/manual/import admissions.
-    with scheduler_admission_lock(config):
-        if scheduler_pause_path(config).exists():
-            return False
-        proc = _spawn_command(
+    proc = _spawn_scheduler_task(
+        config,
+        root=root,
+        args=args,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        ownership=_task_ownership_env(
             root=root,
-            args=args,
-            stdout_path=stdout_path,
-            stderr_path=stderr_path,
-            ownership=_task_ownership_env(
-                root=root,
-                task_key=key,
-                task_type=task_type,
-                entity_id=entity_id,
-                timeout_sec=timeout_sec,
-            ),
-        )
+            task_key=key,
+            task_type=task_type,
+            entity_id=entity_id,
+            timeout_sec=timeout_sec,
+        ),
+    )
+    if proc is None:
+        return False
     if task_type == "segment" and _SEGMENT_DISPATCH_WAKEUP is not None:
         threading.Thread(
             target=_wait_for_segment_process_exit,
@@ -16185,22 +16131,22 @@ def _respawn_task(
     try:
         try:
             args = task.command_str.split(_CMD_SEP)
-            with scheduler_admission_lock(config):
-                if scheduler_pause_path(config).exists():
-                    return False
-                proc = _spawn_command(
+            proc = _spawn_scheduler_task(
+                config,
+                root=task.root,
+                args=args,
+                stdout_path=task.stdout_path,
+                stderr_path=task.stderr_path,
+                ownership=_task_ownership_env(
                     root=task.root,
-                    args=args,
-                    stdout_path=task.stdout_path,
-                    stderr_path=task.stderr_path,
-                    ownership=_task_ownership_env(
-                        root=task.root,
-                        task_key=task.task_key,
-                        task_type=task.task_type,
-                        entity_id=task.entity_id,
-                        timeout_sec=task.timeout_sec,
-                    ),
-                )
+                    task_key=task.task_key,
+                    task_type=task.task_type,
+                    entity_id=task.entity_id,
+                    timeout_sec=task.timeout_sec,
+                ),
+            )
+            if proc is None:
+                return False
         except Exception as e:  # pragma: no cover - defensive
             logging.warning("[%s] respawn failed %s: %s", task.root, task.task_type, e)
             return False

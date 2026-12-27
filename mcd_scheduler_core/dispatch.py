@@ -1,9 +1,10 @@
 """Shared ordering and in-memory registry mechanics for dispatcher lanes."""
 
 from collections.abc import Callable, Iterable, Mapping
+from threading import RLock
 from typing import Literal, Protocol
 
-from mcd_scheduler_core.model import RunningTask
+from mcd_scheduler_core.model import RunningTask, task_key
 
 
 class RunningRegistry(dict[str, RunningTask]):
@@ -14,6 +15,74 @@ class RunningRegistry(dict[str, RunningTask]):
 
     def items(self):  # type: ignore[override]
         return list(super().items())
+
+
+class PriorityTaskRegistry:
+    """Reserve workers by opaque task and lane, independently of provider policy."""
+
+    def __init__(self) -> None:
+        self._active: dict[str, tuple[str, str, str]] = {}
+        self._last_started: dict[str, float] = {}
+        self._last_finished: dict[str, float] = {}
+        self._guard = RLock()
+
+    def is_active(self, root: str, task_type: str, entity_id: int) -> bool:
+        with self._guard:
+            return task_key(root, task_type, entity_id) in self._active
+
+    def has_active_task_type(self, task_type: str) -> bool:
+        return bool(self.active_count(task_types={task_type}))
+
+    def active_count(self, root: str | None = None, task_types: set[str] | None = None) -> int:
+        with self._guard:
+            return sum(
+                1
+                for active_root, active_type, _ in self._active.values()
+                if (root is None or active_root == root)
+                and (task_types is None or active_type in task_types)
+            )
+
+    def active_items(self, task_types: set[str] | None = None) -> list[tuple[str, str, str, str]]:
+        with self._guard:
+            return [
+                (key, root, task_type, lane)
+                for key, (root, task_type, lane) in self._active.items()
+                if task_types is None or task_type in task_types
+            ]
+
+    def last_started(self, root: str, task_type: str, entity_id: int) -> float:
+        with self._guard:
+            return float(self._last_started.get(task_key(root, task_type, entity_id), 0.0) or 0.0)
+
+    def last_finished(self, root: str, task_type: str, entity_id: int) -> float:
+        with self._guard:
+            return float(self._last_finished.get(task_key(root, task_type, entity_id), 0.0) or 0.0)
+
+    def reserve(
+        self, *, key: str, root: str, task_type: str, lane: str, now: float,
+        interval: int, max_parallel: int, admit: Callable[[], bool],
+    ) -> bool:
+        with self._guard:
+            previous = self._last_started.get(key, 0.0)
+            if key in self._active or (previous > 0 and now - previous < interval):
+                return False
+            active_for_lane = sum(
+                1 for active_root, _, active_lane in self._active.values()
+                if active_root == root and active_lane == lane
+            )
+            if active_for_lane >= max_parallel or not admit():
+                return False
+            self._active[key] = (root, task_type, lane)
+            self._last_started[key] = now
+            return True
+
+    def release(self, key: str, *, finished_at: float | None = None, lock_busy: bool = False) -> None:
+        with self._guard:
+            self._active.pop(key, None)
+            if finished_at is not None:
+                self._last_finished[key] = finished_at
+            elif lock_busy:
+                self._last_started.pop(key, None)
 
 
 class ManualRequestStore(Protocol):

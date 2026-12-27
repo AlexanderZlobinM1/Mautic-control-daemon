@@ -116,12 +116,13 @@ or distro implementation. The machine-readable source of this boundary is
 
 ## Current extraction and release gate
 
-The scheduler component built as `1.8.0a5` owns SQLite connection policy,
+The scheduler component built as `1.8.0a6` owns SQLite connection policy,
 task rows and bound requests, local process launch, running-row
 reconciliation and its receipt, round-robin ordering, slot arithmetic and
 the manual queue's FIFO and durable dispatch outcome. It also owns running
-attempt registration, process ownership and signalling, and the shared
-watchdog progress lease and confirmation window. The Mautic component owns
+attempt registration, priority-lane reservations and cooldowns, process ownership
+and signalling, the final check-and-spawn under the update admission lease,
+and the shared watchdog progress lease and confirmation window. The Mautic component owns
 campaign and segment ranking, campaign progress queries, import monitor
 classification, retry cadence, the instance limits for campaign and segment
 work, and the existing MySQL-hybrid task-store adapter. The provider also retains compatibility reports and

@@ -1,7 +1,7 @@
 """Generic Linux process probes used before scheduler re-adoption."""
 
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 import os
 from pathlib import Path
 import signal
@@ -9,6 +9,30 @@ import subprocess
 import time
 
 from mcd_scheduler_core.model import RunningTask
+
+
+def spawn_if_admitted(
+    admission_lock: AbstractContextManager[None],
+    is_paused: Callable[[], bool],
+    spawn: Callable[[], subprocess.Popen[bytes]],
+) -> subprocess.Popen[bytes] | None:
+    """Keep the persisted pause check and the process launch in one lease."""
+    with admission_lock:
+        if is_paused():
+            return None
+        return spawn()
+
+
+def task_ownership_env(
+    *, root: str, task_key: str, task_type: str, entity_id: int | None, timeout_sec: int,
+) -> dict[str, object]:
+    return {
+        "key": task_key,
+        "root": root,
+        "type": task_type,
+        "entity_id": "" if entity_id is None else int(entity_id),
+        "timeout_sec": max(0, int(timeout_sec or 0)),
+    }
 
 
 def spawn_command(

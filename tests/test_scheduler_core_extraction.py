@@ -1,12 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
-from contextlib import closing
+from threading import Barrier
 
 import pytest
 
 from mcd_agent.daemon import RunningTask, TaskStore
 from mcd_scheduler_core import sqlite_lifecycle
-from mcd_scheduler_core.dispatch import dispatch_manual_request
+from mcd_scheduler_core.dispatch import PriorityTaskRegistry, dispatch_manual_request
 from mcd_scheduler_core.model import RunningTask as CoreRunningTask
 from mcd_scheduler_core.store import SQLiteTaskStore
 from mcd_scheduler_core.watchdog import confirm_stall, observe_progress
@@ -80,6 +82,30 @@ def test_core_manual_queue_retains_pending_request_while_provider_lane_is_busy(t
         assert result == "launched"
         assert store.get_manual_request_status(request) == "launched"
         assert released == [request]
+
+
+def test_priority_registry_reserves_one_worker_per_lane_and_releases_a_busy_lock():
+    registry = PriorityTaskRegistry()
+    start = Barrier(2)
+
+    def reserve(key: str, *, lane: str = "ordinary", now: float = 100.0) -> bool:
+        return registry.reserve(
+            key=key, root="/fixture", task_type="opaque-operation", lane=lane,
+            now=now, interval=60, max_parallel=1, admit=lambda: True,
+        )
+
+    def race(key: str) -> bool:
+        start.wait(timeout=5)
+        return reserve(key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(race, ("first", "second"))) == [False, True]
+    winner, = registry.active_items()
+    assert reserve("separate", lane="expedited")
+    registry.release(winner[0], lock_busy=True)
+    assert reserve(winner[0], now=101.0)
+    registry.release(winner[0], finished_at=102.0)
+    assert not reserve(winner[0], now=103.0)
 
 
 def test_watchdog_initial_sample_preserves_old_progress_and_later_motion_clears_grace():
