@@ -20,7 +20,9 @@ import sys
 import time
 
 from mcd_agent import __version__, state_recovery
-from mcd_agent.api import APIError, APICredentialStore, registration_acme_hook, serve as serve_mcd_api
+from mcd_agent.api import (
+    APIError, APICredentialStore, MCDAPIService, registration_acme_hook, registration_for_state, serve as serve_mcd_api,
+)
 from mcd_agent.enrollment import EnrollmentError, enroll_from_bootstrap
 from mcd_agent.mautic_upgrade_runtime import owns_admission as _owns_upgrade_admission
 from mcd_agent.backup import (
@@ -697,10 +699,11 @@ def _resolve_registered_command_runtime(cfg, instance_uid: str) -> tuple[str, st
     return root, php, user
 
 
-def _select_instance_for_ops(cfg, root: str | None):
-    inv = InstanceInventory(cfg.state_db_path)
+def _select_instance_for_ops(cfg, root: str | None, *, cached_only: bool = False):
+    inv = InstanceInventory(cfg.state_db_path, read_only=cached_only)
     try:
-        ensure_seeded(inv, cfg)
+        if not cached_only:
+            ensure_seeded(inv, cfg)
         installs = inv.list_instances()
         target = str(root or "").strip()
         if target:
@@ -713,6 +716,7 @@ def _select_instance_for_ops(cfg, root: str | None):
                 if (
                     inst.root == local_target
                     or instance_uid_matches(local_target, inst.instance_uid, host_name)
+                    or (cached_only and (inst.instance_code or "").lower() == folded_target)
                     or str(inst.name or "").strip().lower().rstrip(".") == folded_target
                     or str(inst.primary_domain or "").strip().lower().rstrip(".") == folded_target
                     or folded_target in {domain.rstrip(".") for domain in domains}
@@ -2320,6 +2324,21 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     api_enroll.add_argument("--host-uid", required=True)
     api_enroll.add_argument("--agent-id", required=True)
     api_enroll.add_argument("--timeout-sec", type=int, default=20)
+    api_registration = api_sub.add_parser("registration", help="Read the local registration bindings")
+    api_registration.add_argument("--config", default=default_cfg)
+
+    operations = sub.add_parser("operations", help="Submit a typed operation to the local MCD scheduler")
+    operations_sub = operations.add_subparsers(dest="operations_op", required=True)
+    operations_run = operations_sub.add_parser("run")
+    operations_run.add_argument("--config", default=default_cfg)
+    operations_run.add_argument("--action", required=True, choices=["mautic-task"])
+    operations_run.add_argument("--instance", help="Local instance name, domain or code")
+    operations_run.add_argument("--input-stdin", action="store_true", required=True)
+    operations_run.add_argument("--execute", action="store_true", required=True)
+    operations_run.add_argument("--operation-id")
+    operations_status = operations_sub.add_parser("status")
+    operations_status.add_argument("--config", default=default_cfg)
+    operations_status.add_argument("--operation-id", required=True)
 
     integrity = sub.add_parser("runtime-integrity", help="Verify release/package/service runtime parity")
     integrity.add_argument("--config", default=default_cfg)
@@ -3350,6 +3369,17 @@ def main() -> int:
 
     if args.cmd == "api":
         cfg = load_config(args.config, allow_recover_from_mcc=False)
+        if args.api_cmd == "registration":
+            if os.geteuid() != 0:
+                print(json.dumps({"status": "failed", "error_code": "local_operation_requires_root"}))
+                return 1
+            registration = registration_for_state(cfg.state_db_path)
+            if not registration:
+                print(json.dumps({"status": "failed", "error_code": "registration_incomplete"}))
+                return 1
+            keys = ("registration_id", "host_uid", "agent_id", "generation", "api_url")
+            print(json.dumps({"status": "enrolled", **{key: registration[key] for key in keys}}))
+            return 0
         if args.api_cmd == "serve":
             try:
                 serve_mcd_api(
@@ -3400,6 +3430,42 @@ def main() -> int:
                 return 1
             print(json.dumps(result.safe_dict(), ensure_ascii=True, sort_keys=True))
             return 0
+
+    if args.cmd == "operations":
+        from uuid import uuid4
+
+        service = None
+        try:
+            if os.geteuid() != 0:
+                raise APIError("local_operation_requires_root", status=403)
+            cfg = load_config(args.config, allow_recover_from_mcc=False)
+            service = MCDAPIService(cfg)
+            if args.operations_op == "status":
+                receipt = service.receipts.get(args.operation_id)
+                if receipt is None:
+                    raise APIError("receipt_not_found", status=404)
+                status, result = 200, service.receipts.observe_queue(receipt)
+            else:
+                data = sys.stdin.read(8193)
+                if len(data) > 8192:
+                    raise APIError("operation_input_too_large", status=413)
+                payload = json.loads(data)
+                inst = _select_instance_for_ops(cfg, args.instance, cached_only=True)
+                operation_id = args.operation_id or str(uuid4())
+                status, result = service.local_operation({
+                    "schema": "mcd-agent-operation-request-v1", "operation": args.action,
+                    "operation_id": operation_id, "run_id": operation_id, "idempotency_key": operation_id,
+                    "scope": {"host_uid": service.identity["host_uid"], "instance_uid": inst.instance_uid},
+                    "input": payload, "artifact_pins": [],
+                })
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            status = exc.status if isinstance(exc, APIError) else 422
+            result = {"status": "failed", "error_code": exc.code if isinstance(exc, APIError) else "operation_input_invalid"}
+        finally:
+            if service is not None:
+                service.credentials.close()
+        print(json.dumps(result, ensure_ascii=True))
+        return 0 if status < 300 else 1
 
     if args.cmd == "runtime-integrity":
         try:

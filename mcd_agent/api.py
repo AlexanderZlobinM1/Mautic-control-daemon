@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
+from mcd_agent import api_mautic_queue
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
 from mcd_agent.operation_support import collect_operation_support
@@ -53,6 +54,7 @@ _SUPPORTED_OPERATIONS = {
     "discover",
     "instances-list",
     "instances-rescan",
+    "mautic-task",
     "operation-support",
 }
 
@@ -398,10 +400,11 @@ def registration_acme_hook(
 class APIReceiptStore:
     """Atomic, durable JSON receipts for API operations."""
 
-    def __init__(self, directory: str | Path) -> None:
+    def __init__(self, directory: str | Path, *, state_db_path: str | Path | None = None) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.state_db_path = Path(state_db_path) if state_db_path else None
 
     def _path(self, operation_id: str) -> Path:
         return self.directory / f"{_sha256_text(operation_id)}.json"
@@ -429,7 +432,7 @@ class APIReceiptStore:
             os.replace(tmp, path)
 
     def deliver(self, registration: Mapping[str, Any], receipt: Mapping[str, Any]) -> None:
-        if (receipt.get("status") not in {"succeeded", "failed"}
+        if (receipt.get("status") not in {"succeeded", "failed", "cancelled", "blocked"}
                 or receipt.get("generation") != registration["generation"]
                 or receipt.get("host_uid") != registration["host_uid"]):
             return
@@ -439,6 +442,7 @@ class APIReceiptStore:
         ack = self._path(operation_id).with_suffix(".ack")
         if ack.exists():
             return
+        ack.with_suffix(".attempt").touch(mode=0o600)
         delivered, _message = post_registration_message(
             registration, f"{API_PREFIX}/receipts/{operation_id}",
             receipt,
@@ -447,20 +451,51 @@ class APIReceiptStore:
         if delivered:
             ack.touch(mode=0o600)
 
+    def observe_queue(self, receipt: dict[str, Any]) -> dict[str, Any]:
+        if (self.state_db_path is None or receipt.get("operation") != "mautic-task"
+                or receipt.get("status") != "accepted"):
+            return receipt
+        row = api_mautic_queue.read_queue_row(self.state_db_path, api_mautic_queue.request_key(receipt))
+        if row is None:
+            return receipt
+        status = row["status"]
+        if status in {"pending", "launched"}:
+            return {**receipt, "status": "queued" if status == "pending" else "running"}
+        if not row["finished_at"]:
+            return receipt
+        terminal = {"done": "succeeded", "cancelled": "cancelled", "skipped": "blocked"}.get(status, "failed")
+        result = {**receipt, "status": terminal, "completed_at": datetime.fromtimestamp(
+            row["finished_at"], tz=timezone.utc).isoformat().replace("+00:00", "Z")}
+        result["result"] = {"queue_status": status}
+        if terminal != "succeeded":
+            result["error_code"] = {
+                "skipped": "mautic_task_admission_rejected", "lost": "mautic_task_process_lost",
+                "timeout": "mautic_task_timeout", "cancelled": "mautic_task_cancelled",
+            }.get(status, "mautic_task_failed")
+        self.put(result)
+        return result
+
     def retry_pending(self, registration: Mapping[str, Any]) -> None:
-        for path in self.directory.glob("*.json"):
+        def attempted_at(path: Path) -> float:
+            try:
+                return path.with_suffix(".attempt").stat().st_mtime
+            except FileNotFoundError:
+                return 0
+
+        for path in sorted(self.directory.glob("*.json"), key=attempted_at):
             if path.with_suffix(".ack").exists():
                 continue
             try:
                 receipt = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if (isinstance(receipt, dict) and receipt.get("status") in {"succeeded", "failed"}
-                    and receipt.get("generation") == registration["generation"]
+            if (isinstance(receipt, dict) and receipt.get("generation") == registration["generation"]
                     and receipt.get("host_uid") == registration["host_uid"]):
-                self.deliver(registration, receipt)
-                # Bound network work per regular push.
-                return
+                receipt = self.observe_queue(receipt)
+                if receipt.get("status") in {"succeeded", "failed", "cancelled", "blocked"}:
+                    self.deliver(registration, receipt)
+                    # Bound network work per regular push.
+                    return
 
 
 @dataclass(frozen=True)
@@ -488,7 +523,8 @@ class MCDAPIService:
         state_path = str(getattr(cfg, "state_db_path", "") or "")
         state_dir = Path(state_path).resolve().parent if state_path else Path("/tmp")
         self.credentials = credentials or APICredentialStore(state_dir / "mcd-api-auth.db")
-        self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts")
+        self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts", state_db_path=state_path)
+        self._submission_lock = threading.RLock()
         self.health_provider = health_provider
         self.local_identity = _safe_identity(cfg)
         self.allow_fixture_enrollment = allow_fixture_enrollment
@@ -536,10 +572,14 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan"}
+        mutating = {"instances-rescan", "mautic-task"}
+        operations_enabled = _SUPPORTED_OPERATIONS
+        if not api_mautic_queue.available(self.cfg):
+            operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
-            {"operation": name, "scope": "host" if name != "operation-support" else "host_or_instance", "mutates_state": name in mutating}
-            for name in sorted(_SUPPORTED_OPERATIONS)
+            {"operation": name, "scope": {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host"),
+             "mutates_state": name in mutating}
+            for name in sorted(operations_enabled)
         ]
         return {
             "schema": "mcd-agent-capabilities-v1",
@@ -673,8 +713,23 @@ class MCDAPIService:
         }
 
     def operation(self, body: Mapping[str, Any], headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+        if body.get("operation") == "mautic-task":
+            with self._submission_lock:
+                return self._operation(body, headers)
+        return self._operation(body, headers)
+
+    def local_operation(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if os.geteuid() != 0:
+            raise APIError("local_operation_requires_root", status=403)
+        with self._submission_lock:
+            return self._operation(body, {}, local=True)
+
+    def _operation(
+        self, body: Mapping[str, Any], headers: Mapping[str, str], *, local: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
         request = _object(body, field="body")
-        self._auth(headers)
+        if not local:
+            self._auth(headers)
         if request.get("schema") != "mcd-agent-operation-request-v1":
             raise APIError("operation_schema_invalid")
         if request.keys() - {"schema", "operation", "operation_id", "run_id", "idempotency_key",
@@ -683,7 +738,7 @@ class MCDAPIService:
         operation = _as_text(request.get("operation"), field="operation", max_length=128)
         if operation not in _SUPPORTED_OPERATIONS:
             raise APIError("unsupported_operation", status=422)
-        auth = self._auth(headers, operation)
+        auth = {"generation": 0} if local else self._auth(headers, operation)
         operation_id = _as_text(request.get("operation_id"), field="operation_id")
         if not _ID_RE.fullmatch(operation_id):
             raise APIError("operation_id_invalid")
@@ -714,20 +769,27 @@ class MCDAPIService:
                 raise APIError("registration_generation_mismatch", status=403)
             if existing.get("request_sha256") != request_hash:
                 raise APIError("operation_id_reuse_mismatch", status=409)
-            return 200, existing
+            observed = self.receipts.observe_queue(existing)
+            if operation == "mautic-task" and observed["status"] == "accepted":
+                return self._submit_mautic_task(observed, value)
+            return (202 if observed["status"] in {"accepted", "queued", "running"} else 200), observed
         fields = {
             "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
+            "mautic-task": {"task", "arguments"},
         }
         if request.get("artifact_pins") not in (None, []) or value.keys() - fields.get(operation, set()):
             raise APIError("operation_schema_invalid")
         if scope.get("instance_uid") is not None:
-            if operation != "operation-support":
+            if operation not in {"operation-support", "mautic-task"}:
                 raise APIError("operation_schema_invalid")
             instance_uid = _as_text(scope["instance_uid"], field="scope.instance_uid")
             if value.get("instance_uid", instance_uid) != instance_uid:
                 raise APIError("instance_binding_mismatch", status=403)
-            value["instance_uid"] = instance_uid
+            if operation == "operation-support":
+                value["instance_uid"] = instance_uid
         elif "instance_uid" in value or "expected_root" in value or "expected_domain" in value:
+            raise APIError("operation_schema_invalid")
+        if operation == "mautic-task" and scope.get("instance_uid") is None:
             raise APIError("operation_schema_invalid")
         if not self.credentials.claim_operation_key(auth["generation"], idempotency_key, operation_id):
             raise APIError("idempotency_key_already_claimed", status=409)
@@ -748,6 +810,11 @@ class MCDAPIService:
         }
         if "instance_uid" in scope:
             receipt["instance_uid"] = scope["instance_uid"]
+        if operation == "mautic-task":
+            receipt["status"] = "accepted"
+            receipt.pop("started_at")
+            self.receipts.put(receipt)
+            return self._submit_mautic_task(receipt, value)
         self.receipts.put(receipt)
         try:
             result = self._execute_typed_operation(operation, value)
@@ -764,6 +831,21 @@ class MCDAPIService:
         if registration and registration["generation"] == auth["generation"]:
             self.receipts.deliver(registration, receipt)
         return code, receipt
+
+    def _submit_mautic_task(self, receipt: dict[str, Any], value: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            api_mautic_queue.enqueue(self.cfg, receipt["instance_uid"], value, api_mautic_queue.request_key(receipt))
+        except ValueError as exc:
+            code = str(exc)
+            if not re.fullmatch(r"[a-z0-9_]{1,80}", code):
+                code = "mautic_task_rejected"
+            receipt.update(status="blocked", completed_at=_utc_now(), error_code=code)
+            self.receipts.put(receipt)
+            return 422, receipt
+        except (OSError, sqlite3.Error):
+            # The scheduler commit can have succeeded despite an interrupted local call.
+            return 202, self.receipts.observe_queue(receipt)
+        return 202, self.receipts.observe_queue(receipt)
 
     def request(self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: Any = None) -> tuple[int, dict[str, Any]]:
         headers = headers or {}
@@ -795,7 +877,7 @@ class MCDAPIService:
                 raise APIError("receipt_not_found", status=404)
             if receipt.get("generation") != auth["generation"] or receipt.get("operation") not in auth["capabilities"]:
                 raise APIError("receipt_not_found", status=404)
-            return 200, receipt
+            return 200, self.receipts.observe_queue(receipt)
         raise APIError("route_not_found", status=404)
 
 

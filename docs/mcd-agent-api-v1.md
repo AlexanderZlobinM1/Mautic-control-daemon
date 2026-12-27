@@ -147,6 +147,37 @@ monolithic archive and bridge require domain modules in `mcd-agent`.
 They cannot certify the scheduler-only 1.8 package boundary documented in
 [mcd-1.8-core-boundary.md](mcd-1.8-core-boundary.md).
 
+### Queued Mautic commands
+
+`mautic-task` accepts instance scope and typed `input`. The request uses
+the existing operation envelope and exact registered `scope.instance_uid`.
+The phase-one adapter recognizes these inputs:
+
+| `task` | `arguments` |
+|---|---|
+| `segments-update` | `{"segment_id":17}` |
+| `campaigns-rebuild` | `{"campaign_id":17}` |
+| `campaign-trigger` | `{"campaign_id":17}` |
+| `cache-clear` | `{}` |
+| `cache-warm` | `{}` |
+
+MCD resolves the cached instance and constructs the existing local Mautic
+executor's arguments. The ordinary TaskStore manual queue persists the
+request using the registration generation and API operation ID. The
+scheduler checks that the instance still owns the addressed root before
+dispatch. A replay returns the same queue item. POST returns HTTP 202
+while the operation is accepted, queued or running. Status and terminal
+receipt are derived from the scheduler record. Pending receipts reconcile
+and send through the ordinary agent report cycle.
+
+Local root can submit the same JSON input to `mcd-cli operations run
+--action mautic-task --input-stdin --execute`. It selects the sole instance
+or an explicit local `--instance` selector. `--operation-id` provides
+repeatable local submission and `operations status --operation-id <id>`
+reads the same scheduler receipt. Initial qualification covers the SQLite
+scheduler, native host-installed Mautic and one local target. The API omits
+this capability on MySQL-hybrid and rejects non-host runtime bindings.
+
 ## Read endpoints
 
 All read endpoints require the scoped bearer credential.

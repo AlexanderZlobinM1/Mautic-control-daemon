@@ -157,6 +157,18 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertEqual(metadata["remote_ref"], "refs/heads/main")
         remote.assert_called_once_with(Path("/tmp/source"), "refs/heads/main")
 
+    def test_monolithic_lane_cannot_package_the_scheduler_core_version(self) -> None:
+        builder = self._builder_module()
+        commit = "3" * 40
+        with (
+            patch.object(builder, "_git_commit", return_value=commit),
+            patch.object(builder, "_remote_branch_commit", return_value=commit),
+            patch.object(builder, "_source_version", return_value="1.8.0"),
+        ):
+            for lane in ("stable", "dev"):
+                with self.assertRaisesRegex(RuntimeError, "scheduler-core package"):
+                    builder._canonical_source_commit(Path("/tmp/source"), commit, lane)
+
     def test_runtime_manifest_is_hash_bound_and_rejects_checkout_material(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mcd-runtime-manifest-") as tmp:
             root = Path(tmp)

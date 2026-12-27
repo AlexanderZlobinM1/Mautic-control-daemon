@@ -3080,7 +3080,7 @@ class MCCStatePusher:
                 _ack_plugin_inventory_sync(self.runtime_store, payload)
                 receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
                 if receipt_dir.is_dir():
-                    APIReceiptStore(receipt_dir).retry_pending(registered)
+                    APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path).retry_pending(registered)
             return delivered, message
         if not self.enabled():
             return False, "push disabled"

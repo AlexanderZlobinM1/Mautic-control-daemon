@@ -167,6 +167,8 @@ def _canonical_source_commit(
             f"source commit mismatch: requested={requested} canonical_{lane}={canonical}"
         )
     version = _source_version(source)
+    if re.match(r"^1\.8(?:\.|$)", version):
+        raise RuntimeError("MCD 1.8 requires a scheduler-core package and separately pinned providers")
     if lane == "dev" and not re.fullmatch(r"1\.7\.\d+", version):
         raise RuntimeError(f"Dev canonical lane requires a 1.7.x source version, got {version}")
     return canonical, {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}

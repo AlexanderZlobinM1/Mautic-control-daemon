@@ -13621,6 +13621,9 @@ class TaskStore:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_manual_requests_pending ON manual_requests(status, root, requested_at)"
         )
+        self._ensure_sqlite_column("manual_requests", "request_key", "ALTER TABLE manual_requests ADD COLUMN request_key TEXT")
+        self._ensure_sqlite_column("manual_requests", "request_instance_uid", "ALTER TABLE manual_requests ADD COLUMN request_instance_uid TEXT")
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_request_key ON manual_requests(request_key)")
         self.conn.commit()
 
     @_task_store_serialized
@@ -15050,8 +15053,30 @@ class TaskStore:
         command_str: str,
         timeout_sec: int,
         target_host_name: str | None = None,
+        request_key: str | None = None,
+        request_instance_uid: str | None = None,
     ) -> int:
         now = time.time()
+        if request_key is not None:
+            if self._mysql_mode or target_host_name is not None or not request_instance_uid:
+                raise ValueError("manual_request_binding_unsupported")
+            binding = (str(root), str(task_type), entity_id, str(command_str), int(timeout_sec), request_instance_uid)
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO manual_requests(
+                      root, task_type, entity_id, command_str, timeout_sec, request_instance_uid,
+                      request_key, status, requested_at
+                    ) VALUES(?,?,?,?,?,?,?,'pending',?) ON CONFLICT(request_key) DO NOTHING
+                    """, (*binding, request_key, now),
+                )
+                row = self.conn.execute(
+                    """SELECT root,task_type,entity_id,command_str,timeout_sec,request_instance_uid,id
+                       FROM manual_requests WHERE request_key=?""", (request_key,),
+                ).fetchone()
+                if row is None or tuple(row)[:-1] != binding:
+                    raise ValueError("manual_request_binding_mismatch")
+                return int(row["id"])
         target_host = str(target_host_name or self._node_id).strip() or self._node_id
         if self._mysql_mode:
             table = self._mysql_tables.get("manual_requests", "")
@@ -21048,6 +21073,14 @@ def _dispatch_manual_requests_for_root(
             logging.warning("[%s] manual segment admission read failed: %s", root, exc)
     for row in pending:
         req_id = int(row["id"])
+        if row.get("request_instance_uid"):
+            from mcd_agent.mautic_local_context import load_cached_install
+
+            try:
+                load_cached_install(config, instance_uid=row["request_instance_uid"], root=root)
+            except (OSError, sqlite3.Error, ValueError):
+                store.finish_manual_request(req_id, "skipped", "instance_binding_changed")
+                continue
         task_type = str(row["task_type"] or "").strip()
         entity_id = int(row["entity_id"]) if row["entity_id"] is not None else None
         raw_cmd = str(row["command_str"] or "").strip()

@@ -44,7 +44,7 @@ def _service(tmp_path: Path) -> MCDAPIService:
     return MCDAPIService(
         cfg,
         credentials=APICredentialStore(tmp_path / "auth.db"),
-        receipts=APIReceiptStore(tmp_path / "receipts"),
+        receipts=APIReceiptStore(tmp_path / "receipts", state_db_path=cfg.state_db_path),
         health_provider=lambda: {
             "schema": "mcd-agent-health-v1", "status": "ok", "version": "fixture",
             "identity": {"host_uid": cfg.agent_id},
@@ -487,3 +487,74 @@ def test_registration_acme_hook_uses_only_bound_mcc_challenge(monkeypatch, tmp_p
     with pytest.raises(APIError, match="acme_challenge_binding_invalid"):
         registration_acme_hook(tmp_path / "state.db", action="present", domain="elsewhere.test", validation="v" * 43)
     assert calls == ["present", "status", "cleanup"]
+
+
+def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkeypatch, tmp_path):
+    from collections import deque
+    from contextlib import closing
+    from mcd_agent.daemon import TaskStore, _dispatch_manual_requests_for_root
+    from mcd_agent import api_mautic_queue
+
+    service = _service(tmp_path)
+    service.cfg.command_timeout_sec = 60
+    console = tmp_path / "mautic" / "bin" / "console"
+    console.parent.mkdir(parents=True)
+    console.touch()
+    install = MauticInstall(
+        name="fixture", root=str(console.parent.parent), console_path=str(console),
+        instance_uid="instance-0042", runtime_php_bin="/usr/bin/php", runtime_user="www-data",
+        source="fixture",
+    )
+    monkeypatch.setattr(api_mautic_queue, "load_cached_install", lambda *_args, **_kwargs: install)
+    monkeypatch.setattr(api_mautic_queue, "instance_maintenance_paused", lambda *_: False)
+    token, generation = service.credentials.issue_credential(
+        host_uid=service.identity["host_uid"], capabilities=["mautic-task"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    request_body = {
+        "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
+        "operation_id": "native-op", "run_id": "native-run", "idempotency_key": "native-key",
+        "scope": {"host_uid": service.identity["host_uid"], "instance_uid": install.instance_uid},
+        "input": {"task": "segments-update", "arguments": {"segment_id": 17}},
+    }
+    kwargs = {"body": request_body, "headers": headers}
+    assert service.request("POST", "/api/v1/agent/operations", **kwargs)[0] == 202
+    assert service.request("POST", "/api/v1/agent/operations", **kwargs)[1]["status"] == "queued"
+    with closing(TaskStore(service.cfg.state_db_path, service.cfg)) as store:
+        rows = store.pending_manual_requests(install.root)
+        assert len(rows) == 1
+        assert rows[0]["request_key"] == f"mcd-api:{generation}:native-op"
+        assert rows[0]["request_instance_uid"] == install.instance_uid
+        assert rows[0]["command_str"].split("\x1f")[-3:] == ["-i", "17", "--no-interaction"]
+        # A cache task uses the normal dispatcher without requiring a segment DAG.
+        cache_body = {**request_body, "operation_id": "cache-op", "idempotency_key": "cache-key",
+                      "input": {"task": "cache-clear"}}
+        assert service.request("POST", "/api/v1/agent/operations", body=cache_body, headers=headers)[0] == 202
+        dispatched = []
+        monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lambda *_args, **_kwargs: install)
+        monkeypatch.setattr("mcd_agent.daemon._submit_if_slot", lambda **kw: dispatched.append(kw) or True)
+        # The segment item stays independent of this observed cache dispatch.
+        original_pending = store.pending_manual_requests
+        monkeypatch.setattr(store, "pending_manual_requests", lambda *a, **kw: [
+            row for row in original_pending(*a, **kw) if row["task_type"] == "cache_clear"
+        ])
+        _dispatch_manual_requests_for_root(
+            config=service.cfg, store=store, running={}, popens={}, root=install.root,
+            seg_sql_ring=deque(), seg_prio_ring=deque(), seg_reg_ring=deque(),
+            trg_prio_ring=deque(), trg_reg_ring=deque(), reb_prio_ring=deque(), reb_reg_ring=deque(),
+        )
+        assert len(dispatched) == 1
+        assert dispatched[0]["args"][-2:] == ["cache:clear", "--no-interaction"]
+        cache_status = "/api/v1/agent/receipts/cache-op"
+        assert service.request("GET", cache_status, headers=headers)[1]["status"] == "running"
+        store.finish_manual_request(dispatched[0]["manual_request_id"], "failed")
+        assert service.request("GET", cache_status, headers=headers)[1]["error_code"] == "mautic_task_failed"
+        store.mark_manual_request_launched(rows[0]["id"], "fixture")
+        status_path = "/api/v1/agent/receipts/native-op"
+        assert service.request("GET", status_path, headers=headers)[1]["status"] == "running"
+        store.finish_manual_request(rows[0]["id"], "done")
+    reopened = MCDAPIService(service.cfg, credentials=service.credentials, receipts=service.receipts)
+    _, receipt = reopened.request("GET", status_path, headers=headers)
+    assert receipt["status"] == "succeeded"
+    assert receipt["result"] == {"queue_status": "done"}
+    assert reopened.request("POST", "/api/v1/agent/operations", **kwargs) == (200, receipt)
