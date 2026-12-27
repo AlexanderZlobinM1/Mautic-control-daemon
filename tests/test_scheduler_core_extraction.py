@@ -10,6 +10,7 @@ from mcd_agent.daemon import RunningTask, TaskStore
 from mcd_scheduler_core import sqlite_lifecycle
 from mcd_scheduler_core.dispatch import PriorityTaskRegistry, dispatch_manual_request
 from mcd_scheduler_core.model import RunningTask as CoreRunningTask
+from mcd_scheduler_core import runtime
 from mcd_scheduler_core.store import SQLiteTaskStore
 from mcd_scheduler_core.watchdog import confirm_stall, observe_progress
 
@@ -118,3 +119,11 @@ def test_watchdog_initial_sample_preserves_old_progress_and_later_motion_clears_
     assert "stall_observed_at" not in state
     assert confirm_stall(state, now=110, grace=5) == "observed"
     assert confirm_stall(state, now=116, grace=5) == "confirmed"
+
+
+def test_core_refuses_missing_or_ambiguous_installed_provider(monkeypatch):
+    for matches in ((), (object(), object())):
+        monkeypatch.setattr(runtime, "entry_points", lambda **kwargs: matches)
+        with pytest.raises(SystemExit) as exc:
+            runtime.main(["--provider", "mautic", "--check-provider"])
+        assert exc.value.code == 2

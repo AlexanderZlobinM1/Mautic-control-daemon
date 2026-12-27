@@ -100,6 +100,9 @@ def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: 
     previous = updates / "runtime.prev-bridge-fixture"
     site_dir = install / "venv" / "lib" / "site-packages"
     site_dir.mkdir(parents=True)
+    wrapper = install / "venv" / "bin" / "mcd-cli"
+    wrapper.parent.mkdir()
+    wrapper.write_text("old-wrapper")
     (site_dir / "mcd_agent").mkdir()
     (site_dir / "mcd_agent" / "__init__.py").write_text("old-wheel")
     monkeypatch.setattr(bridge, "_venv_python", lambda _: site_dir / "unavailable-python")
@@ -114,6 +117,7 @@ def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: 
     os.replace(runtime, previous)
     os.replace(staged, runtime)
     (site_dir / "mcd_agent" / "__init__.py").write_text("new-wheel")
+    wrapper.write_text("new-wrapper")
     config.unlink()
     previous_receipt.write_text("interrupted-receipt")
     executable = Path(bridge.__file__)
@@ -123,6 +127,7 @@ def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: 
     assert json.loads(result.stdout) == {"status": "rolled_back", "target": "candidate"}
     assert (runtime / "old-runtime").exists()
     assert (site_dir / "mcd_agent" / "__init__.py").read_text() == "old-wheel"
+    assert wrapper.read_text() == "old-wrapper"
     assert config.read_text() == "old-config"
     assert unrelated.read_bytes() == b"task state"
     assert previous_receipt.read_text() == "old-receipt"

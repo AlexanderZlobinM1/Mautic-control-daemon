@@ -746,6 +746,7 @@ def _recover_activation_locked(install_dir: Path, systemd_dir: Path, service_nam
             _flush_directory(runtime.parent)
         _restore_installed_runtime_package(install_dir, package_snapshot)
         _flush_installed_packages(site_dir)
+        _flush_console_scripts(install_dir)
         for name, path in {
             "config": config,
             "state": install_dir / "var" / STATE_NAME,
@@ -786,6 +787,17 @@ def _flush_installed_packages(site_dir: Path) -> None:
                 with path.open("rb") as handle:
                     os.fsync(handle.fileno())
     _flush_directory(site_dir)
+
+
+def _flush_console_scripts(install_dir: Path) -> None:
+    directory = install_dir / "venv" / "bin"
+    if directory.is_dir():
+        for name in MANAGED_CONSOLE_SCRIPTS:
+            path = directory / name
+            if path.is_file() and not path.is_symlink():
+                with path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+        _flush_directory(directory)
 
 
 def recover_pending_activation(install_dir: Path, systemd_dir: Path, service_name: str) -> dict[str, Any]:
@@ -1808,6 +1820,7 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                 if activation_journal:
                     _flush_tree(runtime_dir)
                     _flush_installed_packages(Path(package_result["site_dir"]))
+                    _flush_console_scripts(install_dir)
                     _write_durable(receipt_path, receipt_path.read_bytes())
                     _write_durable(journal_path, json.dumps({**activation_journal, "phase": "committed"}).encode())
                     _recover_activation_locked(install_dir, systemd_dir, args.service_name)

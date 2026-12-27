@@ -277,7 +277,8 @@ def _build_core_layout(source: Path, stage: Path, work: Path, commit: str) -> tu
     roots = [module for _, module in projects.values()]
     manifests = [f"packaging/{project}/pyproject.toml" for project, _ in projects.values()]
     blob = subprocess.check_output(
-        ["git", "-C", str(source), "archive", "--format=tar", commit, *roots, *manifests, "sitecustomize.py"],
+        ["git", "-C", str(source), "archive", "--format=tar", commit,
+         *roots, *manifests, "sitecustomize.py", "requirements.txt", "etc"],
     )
     snapshot = work / "tracked"
     snapshot.mkdir()
@@ -299,7 +300,7 @@ def _build_core_layout(source: Path, stage: Path, work: Path, commit: str) -> tu
     init = re.sub(r'^__version__ = "[^"]+"$', f'__version__ = "{core_version}"',
                   source_init.read_text(), flags=re.MULTILINE)
     source_init.write_text(init, encoding="utf-8")
-    shutil.copyfile(source_init, stage / "mcd_agent" / "__init__.py")
+    _copy_runtime_resources(snapshot, stage)
     shutil.copytree(snapshot / "mcd_scheduler_core", stage / "mcd_scheduler_core")
 
     audit_spec = importlib.util.spec_from_file_location(
@@ -449,10 +450,10 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
         tmp_path = Path(tmp)
         stage = tmp_path / "stage"
         stage.mkdir()
-        _copy_runtime_resources(source, stage)
         if core_layout:
             staged_wheel, components = _build_core_layout(source, stage, tmp_path, source_commit)
         else:
+            _copy_runtime_resources(source, stage)
             wheel = _build_wheel(source, tmp_path / "wheelhouse")
             wheel_stage = stage / "wheel"
             wheel_stage.mkdir()
@@ -477,7 +478,11 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
             "wheel": staged_wheel.relative_to(stage).as_posix(),
             "requirements": "requirements.txt",
             "payload_sha256": payload,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": (
+                subprocess.check_output(["git", "-C", str(source), "show", "-s", "--format=%cI", source_commit],
+                                        text=True).strip()
+                if core_layout else datetime.now(timezone.utc).isoformat()
+            ),
         }
         manifest.update(dependency_fields)
         if core_layout:
