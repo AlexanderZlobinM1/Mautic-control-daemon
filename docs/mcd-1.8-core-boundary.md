@@ -122,11 +122,11 @@ reconciliation and its receipt, round-robin ordering, slot arithmetic and
 the manual queue's FIFO and durable dispatch outcome. It also owns running
 attempt registration, priority-lane reservations and cooldowns, process ownership
 and signalling, the final check-and-spawn under the update admission lease,
-and the shared watchdog progress lease and confirmation window. The Mautic component owns
-campaign and segment ranking, campaign progress queries, import monitor
-classification, retry cadence, the instance limits for campaign and segment
-work, and the existing MySQL-hybrid task-store adapter. The provider also retains compatibility reports and
-archive retention behavior for that adapter.
+and the shared watchdog progress lease and confirmation window. The Mautic
+component owns campaign and segment ranking, campaign progress queries, import
+monitor classification, retry cadence, provider lane membership, logical worker
+identities and workload limits. It also owns the existing MySQL-hybrid task-store
+adapter and retains compatibility reports and archive retention for that adapter.
 The compatibility `TaskStore` delegates its SQLite path to this component.
 The native Mautic API queue adapter opens the same durable store directly.
 The wheel build audits the core's import boundary. Queue binding,

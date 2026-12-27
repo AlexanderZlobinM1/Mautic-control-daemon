@@ -27,9 +27,21 @@ from zoneinfo import ZoneInfo
 
 from mcd_agent import __version__
 from mcd_mautic_queue_provider.scheduling import (
+    _CAMPAIGN_EXACT_TASK_TYPES,
+    _SCHEDULER_BACKGROUND_TASK_TYPES,
+    _SCHEDULER_CAMPAIGN_TASK_TYPES,
+    _SCHEDULER_SHARED_WORK_TASK_TYPES,
+    _SCHEDULER_SUPER_PRIORITY_TASK_TYPES,
+    _SCHEDULER_WORK_TASK_TYPES,
+    _SEGMENT_RUNTIME_TASK_TYPES,
+    _STATIC_SEGMENT_TASK_TYPES,
     campaign_priority_capacity as _campaign_priority_capacity,
     effective_segment_regular_slot_limit as _effective_segment_regular_slot_limit,
     effective_segment_slot_limit as _effective_segment_slot_limit,
+    scheduler_baseline_lane as _scheduler_baseline_lane,
+    scheduler_capacity_key as _scheduler_capacity_key,
+    scheduler_host_lane_limit as _scheduler_host_lane_limit,
+    scheduler_task_lane as _scheduler_task_lane,
     task_repeat_interval_sec as _task_repeat_interval_sec,
 )
 from mcd_mautic_queue_provider.state import HybridTaskStore, state_node_id as _state_node_id
@@ -3976,11 +3988,6 @@ _CAMPAIGN_EMAIL_COUNTER_RECONCILE_DEFER_LOG_SEC = 15 * 60
 _CAMPAIGN_TRIGGER_STALE_SCAN_CAP = 8
 _PRIORITY_DISPATCH_REGULAR_CHUNK = 8
 _TASK_LOCK_BUSY_RC = 75
-_CAMPAIGN_EXACT_TASK_TYPES = frozenset(
-    {"campaign_update", "campaign_rebuild", "campaign_trigger", "campaign_super_priority"}
-)
-_STATIC_SEGMENT_TASK_TYPES = frozenset({"segment_priority", "segment_super_priority"})
-_SEGMENT_RUNTIME_TASK_TYPES = frozenset({"segment", "segment_sql", "import", *_STATIC_SEGMENT_TASK_TYPES})
 _SEGMENT_RUNTIME_MARKER_SCHEMA = "mcd-segment-runtime-marker-v1"
 _SEGMENT_RUNTIME_MARKER_PREFIX = "segment_runtime:"
 _SEGMENT_ORPHAN_GRACE_SEC = 60
@@ -9913,30 +9920,6 @@ def _segment_sql_worker_total_count() -> int:
         return len(_SEGMENT_SQL_WORKERS)
 
 
-_SCHEDULER_SEGMENT_TASK_TYPES = frozenset({"segment", "segment_sql", "import", *_STATIC_SEGMENT_TASK_TYPES})
-_SCHEDULER_CAMPAIGN_TASK_TYPES = frozenset(
-    {"campaign_update", "campaign_trigger", "campaign_rebuild", "campaign_super_priority"}
-)
-_SCHEDULER_SUPER_PRIORITY_TASK_TYPES = frozenset({"segment_super_priority", "campaign_super_priority"})
-_SCHEDULER_PRIORITY_SEGMENT_TASK_TYPES = frozenset(
-    {"segment", "segment_priority", "segment_super_priority", "segment_recurring_priority"}
-)
-_SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES = frozenset(
-    {"campaign_update", "campaign_rebuild", "campaign_trigger", "campaign_super_priority", "campaign_native_fallback"}
-)
-_SCHEDULER_PRIORITY_WORK_TASK_TYPES = (
-    _SCHEDULER_PRIORITY_SEGMENT_TASK_TYPES | _SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES
-)
-_SCHEDULER_WORK_TASK_TYPES = _SCHEDULER_SEGMENT_TASK_TYPES | _SCHEDULER_CAMPAIGN_TASK_TYPES
-_SCHEDULER_SHARED_WORK_TASK_TYPES = frozenset(
-    (_SCHEDULER_WORK_TASK_TYPES | _SCHEDULER_PRIORITY_WORK_TASK_TYPES)
-    - _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-)
-_SCHEDULER_BASELINE_SEGMENT_TASK_TYPES = frozenset(
-    _SCHEDULER_SEGMENT_TASK_TYPES - _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-)
-_SCHEDULER_BASELINE_CAMPAIGN_TASK_TYPES = _SCHEDULER_CAMPAIGN_TASK_TYPES - _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-_SCHEDULER_BACKGROUND_TASK_TYPES = frozenset({"segment", "segment_sql"})
 _SCHEDULER_RESERVED_SAFETY_TASK_TYPES = frozenset({"job:plugin_operation_safety"})
 _SCHEDULER_PRIORITY_PENDING_ROOTS: frozenset[str] = frozenset()
 _SCHEDULER_IMPORTANT_PENDING_ROOTS: frozenset[str] = frozenset()
@@ -10384,81 +10367,6 @@ def _scheduler_segment_entity_allowed(
             )
         }
     return not important_roots
-
-
-def _scheduler_task_lane(task_type: str | None) -> str | None:
-    normalized = str(task_type or "").strip().lower()
-    if normalized in _SCHEDULER_SEGMENT_TASK_TYPES or normalized in _SCHEDULER_PRIORITY_SEGMENT_TASK_TYPES:
-        return "segment"
-    if normalized in _SCHEDULER_CAMPAIGN_TASK_TYPES or normalized in _SCHEDULER_PRIORITY_CAMPAIGN_TASK_TYPES:
-        return "campaign"
-    return None
-
-
-def _scheduler_baseline_lane(task_type: str | None) -> str | None:
-    normalized = str(task_type or "").strip().lower()
-    if normalized in _SCHEDULER_BASELINE_SEGMENT_TASK_TYPES:
-        return "segment"
-    if normalized in _SCHEDULER_BASELINE_CAMPAIGN_TASK_TYPES:
-        return "campaign"
-    return None
-
-
-def _scheduler_host_lane_limit(config: AgentConfig, task_type: str | None) -> int:
-    host_limit = max(0, int(getattr(config, "scheduler_host_max_parallel", 0) or 0))
-    lane = _scheduler_task_lane(task_type)
-    if host_limit <= 0 or lane is None:
-        return host_limit
-    if lane == "segment":
-        if str(getattr(config, "segment_mode", "")).strip().lower() == "classic_loop":
-            configured = 1
-        else:
-            configured = max(0, int(getattr(config, "segment_priority_parallel_idle", 0) or 0)) + max(
-                0,
-                int(getattr(config, "segment_regular_parallel_idle", 0) or 0),
-            )
-    else:
-        configured = max(0, int(getattr(config, "campaign_total_parallel", 0) or 0))
-        if configured <= 0:
-            configured = max(
-                max(0, int(getattr(config, "campaign_priority_parallel", 0) or 0))
-                + max(0, int(getattr(config, "campaign_regular_parallel", 0) or 0)),
-                max(0, int(getattr(config, "campaign_trigger_priority_parallel", 0) or 0))
-                + max(0, int(getattr(config, "campaign_trigger_regular_parallel", 0) or 0)),
-                max(0, int(getattr(config, "campaign_rebuild_priority_parallel", 0) or 0))
-                + max(0, int(getattr(config, "campaign_rebuild_regular_parallel", 0) or 0)),
-            )
-    return min(host_limit, configured if configured > 0 else host_limit)
-
-
-def _scheduler_capacity_key(root: str, task_type: str, entity_id: object) -> str:
-    """Return one logical worker identity for host/instance accounting.
-
-    Static wrappers, ordinary/adopted rows and native campaign variants can
-    describe the same underlying Mautic work with different task type labels.
-    Capacity must count that logical worker once, while keeping imports and
-    full-segment workers distinct.
-    """
-
-    normalized = str(task_type or "").strip().lower()
-    if normalized in {
-        "segment",
-        "segment_sql",
-        "segment_priority",
-        "segment_super_priority",
-        "segment_recurring_priority",
-    }:
-        kind = "segment"
-    elif normalized in {"campaign_update", "campaign_rebuild", "campaign_trigger", "campaign_super_priority"}:
-        kind = "campaign"
-    elif normalized == "campaign_native_fallback":
-        kind = "campaign_native_fallback"
-    elif normalized == "import":
-        kind = "import"
-    else:
-        kind = normalized
-    entity = "-" if entity_id is None else str(entity_id)
-    return f"{root}|{kind}|{entity}"
 
 
 def _scheduler_store_running_rows(
