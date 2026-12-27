@@ -43,9 +43,8 @@ for an ordinary retry.
 
 ## Evidence and limits
 
-`qa.py` tests the packaged payload, the native Nginx configuration check,
-idempotent activation, ownership conflicts and renewal lineage validation.
-It substitutes Certbot issuance, systemctl calls and local HTTPS probes.
-The packaged systemd units were also checked using `systemd-analyze verify`
-in Linux. Production acceptance requires real DNS-01 issuance, service
-startup on an admitted Debian host and successful certificate renewal.
+The provider's isolated proof includes native Nginx configuration checking,
+DNS-01 issuance and renewal with Certbot, and published certificate
+readback. The packaged units were checked with `systemd-analyze verify`.
+Production acceptance requires service startup, DNS-01 issuance and
+renewal on the admitted Ubuntu host through its public registration address.

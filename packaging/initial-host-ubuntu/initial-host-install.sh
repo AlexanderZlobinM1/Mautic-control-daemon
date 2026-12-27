@@ -61,17 +61,23 @@ if [[ $(dpkg-deb -f mcd-registration-nginx-debian.deb Package) != mcd-registrati
     exit 2
 fi
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update >&2
-apt-get -y --no-install-recommends --download-only install python3-venv ./mcd-registration-nginx-debian.deb >&2
-apt-get -y --no-install-recommends --no-download install python3-venv ./mcd-registration-nginx-debian.deb >&2
-
 archive_identity=$(sha256sum runtime.tar.gz)
 manifest_identity=$(sha256sum mcd-runtime-manifest.json)
-/usr/bin/python3 -I mcd_runtime_bootstrap.py --install-dir /opt/mcd \
-    --archive "$bundle/runtime.tar.gz" --initialize-from-config "$bundle/initial-mcd.toml" \
-    --expected-target "$target" --expected-archive-sha256 "${archive_identity%% *}" \
-    --expected-manifest-sha256 "${manifest_identity%% *}" --json >&2
+runtime_install=(/usr/bin/python3 -I mcd_runtime_bootstrap.py --install-dir /opt/mcd
+    --archive "$bundle/runtime.tar.gz" --initialize-from-config "$bundle/initial-mcd.toml"
+    --expected-target "$target" --expected-archive-sha256 "${archive_identity%% *}"
+    --expected-manifest-sha256 "${manifest_identity%% *}" --json)
+"${runtime_install[@]}" --check-initial >&2
+
+export DEBIAN_FRONTEND=noninteractive
+apt_inputs=(python3-venv ./mcd-registration-nginx-debian.deb)
+if ! apt-get -y --no-install-recommends --download-only install "${apt_inputs[@]}" >&2; then
+    apt-get update >&2
+    apt-get -y --no-install-recommends --download-only install "${apt_inputs[@]}" >&2
+fi
+apt-get -y --no-install-recommends --no-download install "${apt_inputs[@]}" >&2
+
+"${runtime_install[@]}" >&2
 
 install -m 0644 mcd.service /etc/systemd/system/mcd.service
 systemctl daemon-reload >&2

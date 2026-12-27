@@ -1630,6 +1630,10 @@ def initialize_runtime(args: argparse.Namespace) -> dict[str, Any]:
         if _runtime_dependency_wheelhouse(staged, manifest) is None:
             raise BridgeError("initial runtime requires a pinned offline wheelhouse")
         _require_runtime_profile_closure(config, manifest)
+        if getattr(args, "check_initial", False):
+            return {"schema": "mcd-initial-runtime-check-v1", "status": "verified",
+                    "target": args.expected_target, "archive_sha256": archive_sha,
+                    "manifest_sha256": manifest_sha}
         # mkdir owns the fresh root exclusively. Service activation is an OS provider action.
         install.mkdir(mode=0o755)
         try:
@@ -1685,6 +1689,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--custom-cache-dir", type=Path, help="Explicit existing data cache for a selected universal resource")
     parser.add_argument("--initialize-from-config", type=Path, help="Install into a fresh root using this pinned initial config")
+    parser.add_argument("--check-initial", action="store_true", help="Validate the pinned initial install without writing the managed root")
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -1702,6 +1707,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_systemd and not args.sandbox:
         print("--no-systemd is restricted to --sandbox", file=sys.stderr)
         return 2
+    if args.check_initial and not args.initialize_from_config:
+        parser.error("--check-initial requires --initialize-from-config")
     try:
         result = initialize_runtime(args) if args.initialize_from_config else bridge(args)
     except Exception as exc:
