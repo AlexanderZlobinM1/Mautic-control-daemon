@@ -137,15 +137,22 @@ The wheel build audits the core's import boundary. Queue binding,
 re-adoption and receipt compatibility are exercised through the existing
 dispatcher regression tests.
 
-The Ubuntu candidate starts the scheduler with its local role, runs the
-registered API and outbound state in a separate service, and runs its
-registered updater and interrupted-activation recovery on system Python.
-The QA compatibility carrier still includes domain-specific queue
-orchestration, Mautic dispatch, host jobs, inventory and legacy transport.
-The remaining cutover work is to place those provider callbacks behind an
-installed provider contract and have the neutral runtime own queue polling,
-claims and completion. Validate the existing CLI and MCC entry points
-against the separately installed providers, including
-restart, ordinary and super-priority traffic, provider absence and the
-hybrid backend. After that parity, build `mcd-agent` from the core package
-and qualify the complete pinned Ubuntu kits through the public pilot.
+The `scheduler-core-v1` runtime layout builds `mcd-agent` from the core package
+and installs the management commands and Mautic dispatcher in a separate
+`mcd-runtime-provider` wheel. The core drives provider cycles through the
+installed `mcd.task_providers.v1` entry point. Missing or duplicate providers
+fail startup. The provider plans operations against existing managed instances.
+Installing MCD does not deploy a Mautic instance.
+
+APT installs the compatible base service and selects the scheduler-core
+`ExecStart` in the activation drop-in after the new package is present. The
+activation journal restores the previous drop-in, installed wheels and console
+wrappers on rollback. The registered API and updater remain separate services.
+The runtime-integrity check verifies the active scheduler process and the
+installed core hash against the selected layout and manifest.
+
+Release qualification requires native installation, in-place upgrade, bridge
+replay and rollback with the exact pins. It also checks the existing CLI and
+provider paths, including ordinary and super-priority traffic, durable state
+and the hybrid backend. The canonical source and its immutable artifacts are
+verified before the public pilot.

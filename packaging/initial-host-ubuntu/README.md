@@ -26,6 +26,12 @@ the local first-install receipt matches the same archive and manifest. It
 starts the local scheduler and updater timer. Enrollment and activation still
 use the registration provider and the private stdin proof after APT returns.
 
+The 1.8 scheduler-core layout selects the standalone scheduler in a systemd
+drop-in after the runtime installation succeeds. The update bridge journals
+the previous drop-in with the installed package state. The runtime provider
+loads inventory and runs typed work for existing instances. The DEBs contain
+MCD and its local providers, with no Mautic installation step.
+
 APT records itself as the runtime update owner in the local
 `/opt/mcd/etc/runtime-update-owner` file. The HTTPS runtime updater stays
 idle under APT ownership. The DEB upgrades the runtime through the same

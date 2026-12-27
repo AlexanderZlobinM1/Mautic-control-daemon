@@ -29,10 +29,8 @@ class SchedulerRuntime:
         if self._wakeup is not None:
             self._wakeup.set()
 
-    def run(self, ticks: Iterable[SchedulerWait | None]) -> None:
+    def run(self, ticks: Iterable[SchedulerWait]) -> None:
         for wait in ticks:
-            if wait is None:
-                continue
             self._wakeup = wait.wakeup
             if not self.stop_event.is_set():
                 wait.wakeup.wait(timeout=wait.timeout_seconds)
