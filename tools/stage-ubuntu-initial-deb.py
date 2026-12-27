@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Stage the Ubuntu first-install DEB for a native dpkg-deb build."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import shutil
+import tarfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = ROOT / "packaging" / "initial-host-ubuntu"
+
+
+def stage(args: argparse.Namespace) -> dict[str, str]:
+    spec = importlib.util.spec_from_file_location("mcd_initial_kit", Path(__file__).with_name("build-ubuntu-initial-kit.py"))
+    assert spec and spec.loader
+    kit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kit)
+    if args.runtime.is_symlink() or kit.sha256(args.runtime) != args.runtime_sha256:
+        raise ValueError("runtime archive pin mismatch")
+    with tarfile.open(args.runtime, "r:gz") as runtime:
+        entry = runtime.getmember("mcd-runtime-manifest.json")
+        if not entry.isfile() or entry.size > 2 * 1024 * 1024:
+            raise ValueError("invalid runtime manifest entry")
+        handle = runtime.extractfile(entry)
+        assert handle is not None
+        data = handle.read()
+    if hashlib.sha256(data).hexdigest() != args.manifest_sha256:
+        raise ValueError("runtime manifest pin mismatch")
+    manifest = json.loads(data)
+    version = manifest.get("version")
+    commit = manifest.get("source_commit")
+    if (manifest.get("schema") != "mcd-runtime-package-v1" or manifest.get("dependency_wheelhouse") != "wheelhouse"
+            or not isinstance(version, str) or not re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{0,80}", version)
+            or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
+        raise ValueError("initial DEB requires a pinned runtime with an offline wheelhouse")
+    package_version = getattr(args, "package_version", None) or version
+    if package_version != version and (
+        manifest.get("status") != "sandbox_compatibility_fixture"
+        or not re.fullmatch(re.escape(version) + r"\.aptqa[1-9][0-9]*", package_version)
+    ):
+        raise ValueError("a separate package version suffix is supported only for local APT QA")
+
+    output = args.output
+    output.mkdir()
+    control = output / "DEBIAN"
+    control.mkdir()
+    (control / "control").write_text(
+        "Package: mcd-initial-host\n"
+        f"Version: {package_version}\nArchitecture: {args.architecture}\n"
+        "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
+        "Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= 0.1.0~qa2)\n"
+        "Description: MCD first installation and system service units\n",
+    )
+    replacements = {
+        "@VERSION@": version, "@UBUNTU@": args.ubuntu_version, "@ARCH@": args.architecture,
+        "@ARCHIVE_SHA@": args.runtime_sha256, "@MANIFEST_SHA@": args.manifest_sha256,
+    }
+    for name in ("preinst", "postinst"):
+        script = (INSTALLER / f"deb-{name}.sh").read_text()
+        for key, value in replacements.items():
+            script = script.replace(key, value)
+        target = control / name
+        target.write_text(script)
+        target.chmod(0o755)
+
+    payload = output / "usr" / "lib" / "mcd-initial-host"
+    payload.mkdir(parents=True)
+    shutil.copyfile(args.runtime, payload / "runtime.tar.gz")
+    shutil.copyfile(INSTALLER / "initial-mcd.toml", payload / "initial-mcd.toml")
+    for filename in ("mcd_runtime_bootstrap.py", "mcd_runtime_updater.py"):
+        shutil.copyfile(ROOT / "tools" / filename, payload / filename)
+    units = output / "usr" / "lib" / "systemd" / "system"
+    units.mkdir(parents=True)
+    (units / "mcd.service").write_bytes(kit.scheduler_unit())
+    for filename in ("mcd-updater.service", "mcd-updater.timer", "mcd-updater-recover.service"):
+        shutil.copyfile(INSTALLER / filename, units / filename)
+    return {
+        "schema": "mcd-initial-ubuntu-deb-v1", "version": package_version, "runtime_version": version,
+        "ubuntu_version": args.ubuntu_version, "architecture": args.architecture,
+        "source_commit": commit, "runtime_status": str(manifest.get("status", "release")),
+        "runtime_sha256": args.runtime_sha256, "manifest_sha256": args.manifest_sha256,
+        "package_filename": f"mcd-initial-host_{package_version}_{args.architecture}.deb",
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", required=True, type=Path)
+    parser.add_argument("--runtime-sha256", required=True)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--ubuntu-version", choices=("22.04", "24.04"), required=True)
+    parser.add_argument("--architecture", choices=("amd64", "arm64"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--package-version", help="Optional .aptqaN suffix on a local compatibility runtime")
+    print(json.dumps(stage(parser.parse_args()), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

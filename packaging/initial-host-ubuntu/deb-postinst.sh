@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+[ "$1" = configure ] || exit 0
+payload=/usr/lib/mcd-initial-host
+root=/opt/mcd
+target='@VERSION@'
+archive_sha='@ARCHIVE_SHA@'
+manifest_sha='@MANIFEST_SHA@'
+owner_file=$root/etc/runtime-update-owner
+
+install -d -m 0700 /run/mcd-initial-host
+exec 9>/run/mcd-initial-host/install.lock
+flock -n 9
+if [ ! -e "$root" ] && [ ! -L "$root" ]; then
+    /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --install-dir "$root" \
+        --archive "$payload/runtime.tar.gz" --initialize-from-config "$payload/initial-mcd.toml" \
+        --expected-target "$target" --expected-archive-sha256 "$archive_sha" \
+        --expected-manifest-sha256 "$manifest_sha" --json
+else
+    # dpkg may retry configure after the runtime was installed but before its
+    # units started. Resume only if the active payload matches the package.
+    if /usr/bin/python3 -I - "$root" "$target" "$archive_sha" "$manifest_sha" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root, target, archive_sha, manifest_sha = sys.argv[1:]
+base = Path(root)
+value = json.loads((base / "var" / "runtime-bootstrap-receipt.json").read_text())
+expected = {"status": "success", "target": target,
+            "archive_sha256": archive_sha, "manifest_sha256": manifest_sha}
+manifest = base / "runtime" / "mcd-runtime-manifest.json"
+if (any(value.get(key) != expected_value for key, expected_value in expected.items())
+        or hashlib.sha256(manifest.read_bytes()).hexdigest() != manifest_sha):
+    raise SystemExit(1)
+PY
+    then
+        :
+    elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
+        /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --recover-pending
+        /usr/bin/python3 -I "$payload/mcd_runtime_bootstrap.py" --install-dir "$root" \
+            --archive "$payload/runtime.tar.gz" --expected-target "$target" \
+            --expected-archive-sha256 "$archive_sha" --expected-manifest-sha256 "$manifest_sha" \
+            --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --json
+    else
+        echo 'Installed MCD runtime does not match this package and APT does not own it' >&2
+        exit 1
+    fi
+fi
+
+if [ -e "$owner_file" ] && [ "$(cat "$owner_file")" != apt ]; then
+    echo 'MCD runtime already has another update owner' >&2
+    exit 1
+fi
+printf 'apt\n' > "$owner_file"
+install -d -m 0755 "$root/libexec"
+install -m 0755 "$payload/mcd_runtime_bootstrap.py" "$payload/mcd_runtime_updater.py" "$root/libexec/"
+systemctl daemon-reload
+systemctl enable --now mcd.service mcd-updater.timer
+systemctl is-active --quiet mcd.service
+systemctl is-active --quiet mcd-updater.timer
+"$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json

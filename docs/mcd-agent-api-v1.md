@@ -61,6 +61,7 @@ MCC returns HTTP 200 only after validating the one-time proof and binding:
   "mcdid": "000h0",
   "api_url": "https://team-one-000h0.mcd-mcc.link/api/v1/agent",
   "state_credential": "<scoped-MCC-state-bearer>",
+  "catalog_credential": "<scoped-MCC-runtime-catalog-bearer>",
   "status": "enrolled"
 }
 ```
@@ -87,9 +88,13 @@ uses the scoped recovery workflow with a fresh proof.
 The local API caller bearer is generated during bootstrap and sent to MCC
 exactly in the enrollment request as `credential`. MCC uses it to call
 this registration's API. MCD stores its verifier as a hash. The separate
-`state_credential` is issued by MCC for agent messages to MCC. MCD stores
-it in a mode-0600 registration database next to the state DB. Both
-credentials and the bootstrap proof are excluded from config and output.
+`state_credential` is issued by MCC for agent state, receipts and scoped ACME
+callbacks. The separate `catalog_credential` authorizes only the runtime
+catalog and its artifact route. MCD stores both outbound credentials in its
+mode-0600 registration database next to the state DB. The caller credential,
+the outbound credentials and the bootstrap proof stay outside configuration
+and public output. An enrollment without `catalog_credential` continues to
+serve API and state traffic. Its registered updater waits for catalog access.
 The installed listener only serves ordinary authenticated routes.
 
 ### Public TLS lifecycle
@@ -141,6 +146,26 @@ can be redelivered on the next state pushes. MCC must scope receipt
 acceptance to the assigned host, generation and operation and persist the
 receipt before returning 2xx. Direct status and receipt reads use the
 original operation ID.
+
+### Registered runtime updater
+
+The system-Python updater sends `POST /api/v1/agent/catalog/runtime` to the
+registered MCC HTTPS origin with the catalog bearer. Its request schema is
+`mcd-runtime-catalog-request-v1`. It sends `host_uid`, `agent_id`, `generation`
+and `current_version`. MCC selects the release from the active registration
+and its project and channel. No task lease is issued.
+
+The `mcc-mcd-runtime-catalog-v1` response binds the same identity and current
+version. `up_to_date` carries the current version as `target_version`.
+`update_available` carries a newer stable `target_version`, policy, and an
+`artifact` with `package_url`, `sha256`, `manifest_sha256` and `size_bytes`.
+Downloads use the catalog bearer on the exact same-origin HTTPS route
+`/api/v1/agent/catalog/runtime/artifacts/{sha256}/{package}`. Redirects fail.
+The updater verifies size and archive SHA before passing both SHA pins and
+the target to the runtime bridge. The bridge verifies the inner manifest and
+the complete local package closure before activation. The QA trust contract
+uses authenticated HTTPS and these immutable pins. A separate catalog
+signature is outside this revision of the contract.
 
 The code in this checkout is a vertical candidate. The existing 1.7
 monolithic archive and bridge require domain modules in `mcd-agent`.

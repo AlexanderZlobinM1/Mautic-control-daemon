@@ -23,6 +23,14 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def scheduler_unit() -> bytes:
+    return (ROOT / "systemd" / "mcd-agent.service").read_bytes().replace(
+        b"Description=MCD Agent\n", b"Description=MCD local scheduler\n",
+    ).replace(
+        b"After=network.target\n", b"After=network.target mcd-updater-recover.service\nRequires=mcd-updater-recover.service\n",
+    ).replace(b"[Service]\n", b"[Service]\nEnvironment=MCD_RUNTIME_ROLE=scheduler\n") + b"Alias=mcd-agent.service\n"
+
+
 def build(args: argparse.Namespace) -> None:
     inputs = {
         "runtime.tar.gz": (args.runtime, args.runtime_sha256),
@@ -51,14 +59,10 @@ def build(args: argparse.Namespace) -> None:
         "runtime_status": manifest.get("status", "release"),
         "source_commit": manifest["source_commit"],
     }
-    unit = (ROOT / "systemd" / "mcd-agent.service").read_bytes().replace(
-        b"Description=MCD Agent\n", b"Description=MCD local scheduler\n",
-    ).replace(b"After=network.target\n", b"After=network.target mcd-updater-recover.service\nRequires=mcd-updater-recover.service\n"
-    ).replace(b"[Service]\n", b"[Service]\nEnvironment=MCD_RUNTIME_ROLE=scheduler\n") + b"Alias=mcd-agent.service\n"
     bytes_members = {
         "mcd-runtime-manifest.json": manifest_bytes,
         "deployment.json": (json.dumps(deployment, indent=2, sort_keys=True) + "\n").encode(),
-        "mcd.service": unit,
+        "mcd.service": scheduler_unit(),
         "mcd-updater.service": (INSTALLER / "mcd-updater.service").read_bytes(),
         "mcd-updater-recover.service": (INSTALLER / "mcd-updater-recover.service").read_bytes(),
         "mcd-updater.timer": (INSTALLER / "mcd-updater.timer").read_bytes(),

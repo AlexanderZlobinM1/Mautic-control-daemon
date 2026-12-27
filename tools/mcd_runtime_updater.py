@@ -135,6 +135,13 @@ def _load_bridge():
 
 
 def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
+    owner_path = install_dir / "etc" / "runtime-update-owner"
+    if owner_path.is_file():
+        owner = owner_path.read_text(encoding="utf-8").strip()
+        if owner == "apt":
+            return {"status": "disabled", "reason": "runtime_update_owned_by_apt"}
+        if owner != "https":
+            raise CatalogError("runtime_update_owner_invalid")
     config = install_dir / "etc" / "mcd.toml"
     runtime = bridge._runtime_config_snapshot(config).get("runtime", {})
     if not isinstance(runtime, dict):

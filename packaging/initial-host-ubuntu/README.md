@@ -1,9 +1,36 @@
 # MCC initial installation on Ubuntu
 
-The kit targets one Ubuntu release and architecture. The initial matrix is
-Ubuntu 24.04 with Python 3.12 and Ubuntu 22.04 with Python 3.10. Build separate
-immutable kits for each selected release and architecture so the offline
-runtime wheelhouse matches the system interpreter.
+The APT package targets one Ubuntu release and architecture. The initial
+acceptance target is Ubuntu 24.04 amd64 with Python 3.12. The runtime
+wheelhouse must match the system interpreter and platform.
+
+## First installation through APT
+
+`tools/stage-ubuntu-initial-deb.py` stages `mcd-initial-host`. Build the DEB
+with `dpkg-deb --build --root-owner-group` and publish it and the matching
+`mcd-registration-nginx-debian` provider through the existing signed
+`repo.sales-snap.com` APT distribution. Production uses that repository's
+existing trust and package selection. After repository setup, MCC calls
+`apt-get -y --no-install-recommends install mcd-initial-host=<version>`.
+APT resolves the registration provider and system dependencies in that one
+transaction. The isolated package rehearsal can supply both verified local
+DEBs in the same `apt-get install` call.
+
+The Debian package checks the target platform and installs the pinned runtime
+and units. Its configure step can resume after the runtime is present if
+the local first-install receipt matches the same archive and manifest. It
+starts the local scheduler and updater timer. Enrollment and activation still
+use the registration provider and the private stdin proof after APT returns.
+
+APT records itself as the runtime update owner in the local
+`/opt/mcd/etc/runtime-update-owner` file. The HTTPS runtime updater stays
+idle under APT ownership. The DEB upgrades the runtime through the same
+journaled bridge. The dynamic MCC catalog continues to distribute scenarios,
+patches and other operational artifacts independently of APT. A future
+explicit ownership transfer can select HTTPS without two writers for the
+same runtime.
+
+## Historical compatibility QA kit
 
 `tools/build-ubuntu-initial-kit.py` requires the exact runtime archive,
 internal manifest and registration provider digests. The install archive

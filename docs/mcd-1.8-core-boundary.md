@@ -116,7 +116,7 @@ or distro implementation. The machine-readable source of this boundary is
 
 ## Current extraction and release gate
 
-The scheduler component built as `1.8.0a4` owns SQLite connection policy,
+The scheduler component built as `1.8.0a5` owns SQLite connection policy,
 task rows and bound requests, local process launch, running-row
 reconciliation and its receipt, round-robin ordering, slot arithmetic and
 the manual queue's FIFO and durable dispatch outcome. It also owns running
@@ -132,8 +132,11 @@ The wheel build audits the core's import boundary. Queue binding,
 re-adoption and receipt compatibility are exercised through the existing
 dispatcher regression tests.
 
-The compatibility daemon still combines queue orchestration and terminal
-callbacks with Mautic dispatch, host jobs, inventory and MCC transport.
+The Ubuntu candidate starts the scheduler with its local role, runs the
+registered API and outbound state in a separate service, and runs its
+registered updater and interrupted-activation recovery on system Python.
+The QA compatibility carrier still includes domain-specific queue
+orchestration, Mautic dispatch, host jobs, inventory and legacy transport.
 The remaining cutover work is to place those provider callbacks behind an
 installed provider contract and have the neutral runtime own queue polling,
 claims and completion. Validate the existing CLI and MCC entry points

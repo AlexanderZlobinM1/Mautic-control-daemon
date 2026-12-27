@@ -80,3 +80,10 @@ def test_standalone_updater_honors_disabled_policy_without_registration(tmp_path
     updater = _tool("mcd_runtime_updater.py")
     bridge = SimpleNamespace(_runtime_config_snapshot=lambda _path: {"runtime": {"mcd_auto_update_enabled": False}})
     assert updater.run(tmp_path, bridge, None) == {"status": "disabled"}
+
+
+def test_standalone_updater_does_not_read_config_or_catalog_for_apt_owned_runtime(tmp_path):
+    updater = _tool("mcd_runtime_updater.py")
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "runtime-update-owner").write_text("apt\n")
+    assert updater.run(tmp_path, None, None) == {"status": "disabled", "reason": "runtime_update_owned_by_apt"}
