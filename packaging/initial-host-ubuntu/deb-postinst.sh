@@ -60,4 +60,11 @@ systemctl daemon-reload
 systemctl enable --now mcd.service mcd-updater.timer
 systemctl is-active --quiet mcd.service
 systemctl is-active --quiet mcd-updater.timer
-"$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json
+# A just-started scheduler can briefly contend with the integrity probe.
+for attempt in 1 2; do
+    if "$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json; then
+        exit 0
+    fi
+    sleep 2
+done
+exec "$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json
