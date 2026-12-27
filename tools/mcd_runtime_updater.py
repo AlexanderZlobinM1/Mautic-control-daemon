@@ -181,6 +181,8 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
         result = bridge.bridge(args)
     except bridge.BackupInProgress:
         return {"status": "deferred", "reason": "backup_in_progress", "version": current}
+    except bridge.ActivationBusy:
+        return {"status": "deferred", "reason": "activation_lease_busy", "version": current}
     return {"status": "updated", "version": result["target"], "receipt": result["receipt"]}
 
 

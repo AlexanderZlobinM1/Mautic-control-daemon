@@ -108,6 +108,10 @@ class BackupInProgress(BridgeError):
     """A backup provider still owns an activation-blocking lease."""
 
 
+class ActivationBusy(BridgeError):
+    """A local process owns the source or scheduler admission lease."""
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -1234,9 +1238,12 @@ def _exclusive_lock(path: Path) -> Iterator[Any]:
     handle = path.open("a+", encoding="utf-8")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
+    except BlockingIOError as exc:
         handle.close()
-        raise BridgeError(f"MCD update deferred: update lease is active: {path}") from exc
+        raise ActivationBusy(f"MCD update deferred: update lease is active: {path}") from exc
+    except OSError:
+        handle.close()
+        raise
     try:
         yield handle
     finally:
@@ -1554,12 +1561,12 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         [args.systemctl, "is-active", "--quiet", companion], cwd=Path("/"), check=False,
     ).returncode == 0
 
-    if not args.sandbox:
-        with _backup_activation_guard(install_dir, config):
-            pass
     with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
         if journal_path.exists():
             raise BridgeError("pending runtime activation must be recovered before another update")
+        if not args.sandbox:
+            with _backup_activation_guard(install_dir, config):
+                pass
         manifest = _extract_archive(archive, stage)
         target = str(manifest.get("version") or "").strip()
         if manifest.get("component_wheels") is not None and not all((
@@ -1941,8 +1948,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check-initial requires --initialize-from-config")
     try:
         result = initialize_runtime(args) if args.initialize_from_config else bridge(args)
-    except BackupInProgress as exc:
-        print(json.dumps({"schema": RECEIPT_SCHEMA, "status": "deferred", "reason": "backup_in_progress",
+    except (BackupInProgress, ActivationBusy) as exc:
+        reason = "backup_in_progress" if isinstance(exc, BackupInProgress) else "activation_lease_busy"
+        print(json.dumps({"schema": RECEIPT_SCHEMA, "status": "deferred", "reason": reason,
                           "message": str(exc)}, sort_keys=True))
         return 1
     except Exception as exc:
