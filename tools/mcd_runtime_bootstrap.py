@@ -1606,6 +1606,59 @@ def _install_runtime_probe(
     return result
 
 
+def initialize_runtime(args: argparse.Namespace) -> dict[str, Any]:
+    """Install the verified runtime into a new managed root before OS activation."""
+    install = Path(args.install_dir).absolute()
+    if install != install.resolve() or install.exists():
+        raise BridgeError("initial install requires a new managed runtime directory")
+    if not all((args.expected_target, args.expected_archive_sha256, args.expected_manifest_sha256)):
+        raise BridgeError("initial install requires exact target, archive and manifest pins")
+    config = Path(args.initialize_from_config)
+    if config.is_symlink() or not config.is_file():
+        raise BridgeError("initial install requires a regular configuration template")
+    initial_config = config.read_bytes()
+    archive = Path(args.archive)
+    archive_sha = _sha256(archive)
+    if archive_sha != args.expected_archive_sha256:
+        raise BridgeError("initial runtime archive checksum mismatch")
+    with tempfile.TemporaryDirectory(prefix="mcd-initial-runtime-") as temp:
+        staged = Path(temp) / "runtime"
+        manifest = _extract_archive(archive, staged)
+        manifest_sha = _sha256(staged / MANIFEST_NAME)
+        if manifest_sha != args.expected_manifest_sha256 or manifest["version"] != args.expected_target:
+            raise BridgeError("initial runtime manifest pin mismatch")
+        if _runtime_dependency_wheelhouse(staged, manifest) is None:
+            raise BridgeError("initial runtime requires a pinned offline wheelhouse")
+        _require_runtime_profile_closure(config, manifest)
+        # mkdir owns the fresh root exclusively. Service activation is an OS provider action.
+        install.mkdir(mode=0o755)
+        try:
+            local = install / "etc" / "mcd.toml"
+            local.parent.mkdir(mode=0o750)
+            local.touch(mode=0o600, exist_ok=False)
+            local.write_bytes(initial_config)
+            cache = install / "var" / "custom"
+            cache.mkdir(parents=True, mode=0o700)
+            _run([sys.executable, "-I", "-m", "venv", str(install / "venv")], cwd=Path("/"))
+            installed = _install_runtime(install, staged, manifest, custom_cache_dir=cache)
+            shutil.move(str(staged), str(install / "runtime"))
+            receipt = {
+                "schema": RECEIPT_SCHEMA,
+                "status": "success",
+                "bridge": "initial-runtime-install",
+                "target": args.expected_target,
+                "archive_sha256": archive_sha,
+                "manifest_sha256": manifest_sha,
+                "after": {"installed": installed, "config_sha256": _sha256(local)},
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _write_receipt(install, receipt)
+        except Exception:
+            shutil.rmtree(install)
+            raise
+    return receipt
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install-dir", default="/opt/mcd")
@@ -1631,6 +1684,7 @@ def _parser() -> argparse.ArgumentParser:
         help="DEV only: install a different runtime manifest at the same version; exact target/archive/manifest pins are mandatory",
     )
     parser.add_argument("--custom-cache-dir", type=Path, help="Explicit existing data cache for a selected universal resource")
+    parser.add_argument("--initialize-from-config", type=Path, help="Install into a fresh root using this pinned initial config")
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -1649,7 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--no-systemd is restricted to --sandbox", file=sys.stderr)
         return 2
     try:
-        result = bridge(args)
+        result = initialize_runtime(args) if args.initialize_from_config else bridge(args)
     except Exception as exc:
         payload = {"schema": RECEIPT_SCHEMA, "status": "failed", "reason": str(exc)}
         print(json.dumps(payload, ensure_ascii=True, indent=2))

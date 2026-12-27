@@ -1,0 +1,15 @@
+[profile]
+name = "custom"
+
+[runtime]
+state_db_path = "/opt/mcd/var/mcd-state.db"
+service_profiles_enabled = false
+mcd_auto_update_enabled = false
+mcd_update_notify = false
+mcd_update_policy = "off"
+
+[mcc]
+push_enabled = true
+push_interval_sec = 60
+runtime_overrides_poll_enabled = false
+profile_guard_enabled = false

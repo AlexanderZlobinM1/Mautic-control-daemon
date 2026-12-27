@@ -1,0 +1,9 @@
+Package: mcd-registration-nginx-debian
+Version: 0.1.0~qa1
+Section: admin
+Priority: optional
+Architecture: all
+Maintainer: MCD Operations
+Depends: python3, nginx, certbot, ca-certificates, curl, systemd
+Description: Debian Nginx and Certbot provider for the registered MCD API
+ This independently versioned provider consumes the installed MCD CLI ABI.

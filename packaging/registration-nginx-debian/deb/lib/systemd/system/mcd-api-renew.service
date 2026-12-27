@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the registered MCD API TLS certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/mcd-registration-nginx/bootstrap renew
+UMask=0077

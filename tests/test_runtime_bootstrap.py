@@ -47,6 +47,28 @@ def test_split_runtime_requires_pinned_non_overlapping_wheels(tmp_path: Path) ->
         bridge._runtime_component_wheels(tmp_path, manifest)
 
 
+def test_initial_install_refuses_existing_root_and_bad_archive_pin(tmp_path: Path) -> None:
+    bridge = _load_bridge()
+    config = tmp_path / "initial.toml"
+    config.write_text('[profile]\nname = "custom"\n', encoding="utf-8")
+    archive = tmp_path / "runtime.tar.gz"
+    archive.write_bytes(b"incorrect archive bytes")
+    install = tmp_path / "mcd"
+    args = SimpleNamespace(install_dir=str(install), initialize_from_config=config, archive=str(archive),
+                           expected_target="1.8.0", expected_archive_sha256="1" * 64,
+                           expected_manifest_sha256="2" * 64)
+    with pytest.raises(bridge.BridgeError, match="archive checksum mismatch"):
+        bridge.initialize_runtime(args)
+    assert not install.exists()
+
+    install.mkdir()
+    saved = install / "existing-config"
+    saved.write_text("keep", encoding="utf-8")
+    with pytest.raises(bridge.BridgeError, match="new managed runtime directory"):
+        bridge.initialize_runtime(args)
+    assert saved.read_text(encoding="utf-8") == "keep"
+
+
 def test_scheduler_status_uses_package_entrypoint_and_parses_json(tmp_path: Path) -> None:
     bridge = _load_bridge()
     config = tmp_path / "mcd.toml"
