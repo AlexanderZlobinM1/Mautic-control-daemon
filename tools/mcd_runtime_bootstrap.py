@@ -35,7 +35,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -102,6 +102,10 @@ MUTABLE_RUNTIME_CACHE_DIRECTORIES = {"scenario"}
 
 class BridgeError(RuntimeError):
     """A fail-closed bridge validation or mutation error."""
+
+
+class BackupInProgress(BridgeError):
+    """A backup provider still owns an activation-blocking lease."""
 
 
 def _sha256(path: Path) -> str:
@@ -896,24 +900,11 @@ def _slug(value: Any, fallback: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value or "").strip()).strip("-") or fallback
 
 
-def _lock_is_active(path: Path) -> bool:
+@contextmanager
+def _backup_activation_guard(install_dir: Path, config: Path) -> Iterator[None]:
+    """Hold the backup provider's own leases until the package switch ends."""
     if fcntl is None:
-        raise BridgeError("POSIX flock is required for the backup-lock probe")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+", encoding="utf-8")
-    try:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return False
-    finally:
-        handle.close()
-
-
-def _backup_lock_probe(install_dir: Path, config: Path) -> dict[str, Any]:
-    """Probe backup activity without importing from the installed runtime."""
+        raise BridgeError("POSIX flock is required for the backup activation guard")
     snapshot = _runtime_config_snapshot(config, forbidden_default_root=install_dir / "src" / "etc")
     backup = snapshot.get("backup") if isinstance(snapshot.get("backup"), dict) else {}
     cluster_backup = backup.get("cluster") if isinstance(backup.get("cluster"), dict) else {}
@@ -929,28 +920,27 @@ def _backup_lock_probe(install_dir: Path, config: Path) -> dict[str, Any]:
             lock_dir / f"backup-cluster-{cluster_slug}-{name}.lock"
             for name in ("local-full", "local-incremental", "files", "offsite")
         )
-    active_paths = [str(path) for path in lock_paths if _lock_is_active(path)]
-    active_processes: list[int] = []
-    if cluster_enabled and Path("/proc").is_dir():
-        mount_base = Path(str(backup.get("mount_base_dir") or "/opt/mcd/var/backup/mounts"))
-        marker = f"{mount_base / _slug(host_name, 'host')}/backup/{cluster_name.strip('/') or 'cluster'}/daily/.incomplete-"
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
+    with ExitStack() as locks:
+        for path in lock_paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = locks.enter_context(path.open("a+", encoding="utf-8"))
             try:
-                cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-            except OSError:
-                continue
-            if marker in cmdline:
-                active_processes.append(int(entry.name))
-    if active_paths or active_processes:
-        raise BridgeError("MCD update deferred: backup lock or offsite process is active")
-    return {
-        "enabled": bool(backup.get("enabled", False)),
-        "cluster_enabled": cluster_enabled,
-        "active": False,
-        "probed_locks": [str(path) for path in lock_paths],
-    }
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise BackupInProgress("MCD update deferred: backup lock is active") from exc
+        if cluster_enabled and Path("/proc").is_dir():
+            mount_base = Path(str(backup.get("mount_base_dir") or "/opt/mcd/var/backup/mounts"))
+            marker = f"{mount_base / _slug(host_name, 'host')}/backup/{cluster_name.strip('/') or 'cluster'}/daily/.incomplete-"
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if marker in cmdline:
+                    raise BackupInProgress("MCD update deferred: offsite backup is active")
+        yield
 
 
 _PROFILE_AUTHORITY_SCHEMA = "mcd-profile-authority-probe-v1"
@@ -1564,11 +1554,12 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         [args.systemctl, "is-active", "--quiet", companion], cwd=Path("/"), check=False,
     ).returncode == 0
 
+    if not args.sandbox:
+        with _backup_activation_guard(install_dir, config):
+            pass
     with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
         if journal_path.exists():
             raise BridgeError("pending runtime activation must be recovered before another update")
-        if not args.sandbox:
-            _backup_lock_probe(install_dir, config)
         manifest = _extract_archive(archive, stage)
         target = str(manifest.get("version") or "").strip()
         if manifest.get("component_wheels") is not None and not all((
@@ -1620,7 +1611,14 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 raise BridgeError("same-version activation requires a runtime or forbidden-tree cleanup target")
 
-        with _scheduler_barrier(install_dir, durable=durable_recovery) as barrier_created:
+        with ExitStack() as activation:
+            try:
+                if not args.sandbox:
+                    activation.enter_context(_backup_activation_guard(install_dir, config))
+                barrier_created = activation.enter_context(_scheduler_barrier(install_dir, durable=durable_recovery))
+            except (OSError, BridgeError):
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
             activation_journal: dict[str, Any] | None = None
             try:
                 package_snapshot = _snapshot_installed_runtime_package(install_dir)
@@ -1943,6 +1941,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check-initial requires --initialize-from-config")
     try:
         result = initialize_runtime(args) if args.initialize_from_config else bridge(args)
+    except BackupInProgress as exc:
+        print(json.dumps({"schema": RECEIPT_SCHEMA, "status": "deferred", "reason": "backup_in_progress",
+                          "message": str(exc)}, sort_keys=True))
+        return 1
     except Exception as exc:
         payload = {"schema": RECEIPT_SCHEMA, "status": "failed", "reason": str(exc)}
         print(json.dumps(payload, ensure_ascii=True, indent=2))

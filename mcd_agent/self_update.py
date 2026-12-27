@@ -39,6 +39,7 @@ from mcd_agent.update_admission import (
     remove_update_admission_barrier,
     scheduler_admission_lock,
     scheduler_pause_path,
+    source_operation_lock_path,
 )
 
 try:
@@ -188,7 +189,7 @@ def _state_path(cfg: AgentConfig) -> Path:
 
 
 def _lock_path(cfg: AgentConfig) -> Path:
-    return Path(cfg.state_db_path).parent / "mcd-self-update.lock"
+    return source_operation_lock_path(cfg)
 
 
 def _runtime_source_dir(cfg: AgentConfig) -> Path:

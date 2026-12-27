@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Poll the registered MCC catalog and activate an exactly pinned runtime."""
 
 from __future__ import annotations
@@ -125,7 +125,7 @@ def _download(opener, artifact: dict[str, Any], headers: dict[str, str], cache: 
 
 
 def _load_bridge():
-    path = Path(__file__).with_name("mcd_runtime_bootstrap.py")
+    path = Path(__file__).resolve().with_name("mcd_runtime_bootstrap.py")
     spec = importlib.util.spec_from_file_location("mcd_installed_runtime_bridge", path)
     if spec is None or spec.loader is None:
         raise CatalogError("runtime_bootstrap_unavailable")
@@ -177,17 +177,24 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
         "--expected-manifest-sha256", artifact["manifest_sha256"], "--custom-cache-dir", str(install_dir / "var" / "custom"),
         "--durable-recovery", "--companion-service", "mcd-api",
     ])
-    result = bridge.bridge(args)
+    try:
+        result = bridge.bridge(args)
+    except bridge.BackupInProgress:
+        return {"status": "deferred", "reason": "backup_in_progress", "version": current}
     return {"status": "updated", "version": result["target"], "receipt": result["receipt"]}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install-dir", type=Path, default=Path("/opt/mcd"))
+    parser.add_argument("--recover-pending", action="store_true", help="Recover a local activation without contacting MCC")
     options = parser.parse_args(argv)
     bridge = _load_bridge()
+    install_dir = options.install_dir.resolve()
+    if options.recover_pending:
+        return bridge.main(["--install-dir", str(install_dir), "--recover-pending"])
     try:
-        result = run(options.install_dir.resolve(), bridge, request.build_opener(_NoRedirect()))
+        result = run(install_dir, bridge, request.build_opener(_NoRedirect()))
     except CatalogError as exc:
         result = {"status": "failed", "reason": str(exc)}
     except error.HTTPError as exc:

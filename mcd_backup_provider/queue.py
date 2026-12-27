@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from mcd_agent.config import AgentConfig
+from mcd_agent.source_operation import source_operation_lease
 from mcd_backup_provider.backup import BackupResult, backup_run
 from mcd_scheduler_core.store import SQLiteTaskStore
 
@@ -67,12 +68,14 @@ def _lease(state_db: Path, *, blocking: bool = True):
 
 def _drain(store: SQLiteTaskStore, config: AgentConfig, *, through: int | None = None) -> None:
     while through is None or store.get_manual_request_status(through) in {"pending", "launched"}:
-        request = store.claim_serial_request(_LANE, _TASK)
-        if request is None:
-            return
-        try:
-            arguments = json.loads(request["command_str"])
-            result = backup_run(config, arguments["root"], prune_retention=arguments["prune_retention"])
-        except Exception as exc:
-            result = BackupResult(False, str(exc), config.state_db_path)
-        store.finish_manual_request(request["id"], "done" if result.ok else "failed", json.dumps(asdict(result)))
+        # Leave the request pending while the separate updater owns activation.
+        with source_operation_lease(config):
+            request = store.claim_serial_request(_LANE, _TASK)
+            if request is None:
+                return
+            try:
+                arguments = json.loads(request["command_str"])
+                result = backup_run(config, arguments["root"], prune_retention=arguments["prune_retention"])
+            except Exception as exc:
+                result = BackupResult(False, str(exc), config.state_db_path)
+            store.finish_manual_request(request["id"], "done" if result.ok else "failed", json.dumps(asdict(result)))

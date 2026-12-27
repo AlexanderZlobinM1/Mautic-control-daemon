@@ -40,7 +40,7 @@ PY
     then
         :
     elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
-        /usr/bin/python3 -I "$bridge" --recover-pending
+        /usr/bin/mcd-runtime-updater --recover-pending
         /usr/bin/python3 -I "$bridge" --install-dir "$root" \
             --archive "$payload/runtime.tar.gz" --expected-target "$target" \
             --expected-archive-sha256 "$archive_sha" --expected-manifest-sha256 "$manifest_sha" \

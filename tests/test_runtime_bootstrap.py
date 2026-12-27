@@ -114,7 +114,7 @@ def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: 
     os.replace(runtime, previous)
     os.replace(staged, runtime)
     (site_dir / "mcd_agent" / "__init__.py").write_text("new-wheel")
-    config.write_text("new-config")
+    config.unlink()
     previous_receipt.write_text("interrupted-receipt")
     executable = Path(bridge.__file__)
     command = [sys.executable, "-I", str(executable), "--install-dir", str(install),
@@ -135,6 +135,26 @@ def test_offline_activation_recovery_restores_state_after_worker_exit(tmp_path: 
     pause.write_text("operator pause\n")
     assert json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout) == {"status": "idle"}
     assert pause.read_text() == "operator pause\n"
+
+
+def test_backup_leases_protect_activation_in_both_directions(tmp_path: Path) -> None:
+    import fcntl
+
+    bridge = _load_bridge()
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    config = tmp_path / "mcd.toml"
+    config.write_text(f'[backup]\nhost_name="fixture"\nlock_dir="{locks}"\n')
+    backup_lock = locks / "backup-fixture.lock"
+    with backup_lock.open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(bridge.BackupInProgress), bridge._backup_activation_guard(tmp_path, config):
+            pytest.fail("activation entered with a live backup")
+    with bridge._backup_activation_guard(tmp_path, config), backup_lock.open("a+") as contender:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with backup_lock.open("a+") as contender:
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_scheduler_status_uses_package_entrypoint_and_parses_json(tmp_path: Path) -> None:

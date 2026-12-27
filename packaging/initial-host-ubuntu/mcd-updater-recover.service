@@ -1,10 +1,10 @@
 [Unit]
 Description=Recover any interrupted MCD runtime activation
 Before=mcd.service mcd-api.service mcd-updater.service
-ConditionPathExists=/opt/mcd/etc/mcd.toml
+ConditionPathIsDirectory=/opt/mcd
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_bootstrap.py --recover-pending
+ExecStart=/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_updater.py --recover-pending
 RemainAfterExit=true
 UMask=0077

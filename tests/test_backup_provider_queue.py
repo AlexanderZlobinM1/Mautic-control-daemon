@@ -1,4 +1,5 @@
 from contextlib import closing
+import fcntl
 import json
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -62,3 +63,34 @@ def test_recovery_keeps_unknown_result_and_drains_pending(tmp_path, monkeypatch)
         assert store.get_manual_request_status(requests[1]) == "done"
         assert not queue.backup_queue_pending(store)
     assert calls == ["/waiting"]
+
+
+def test_backup_stays_pending_while_updater_has_activation_lease(tmp_path, monkeypatch):
+    config = SimpleNamespace(state_db_path=str(tmp_path / "state.db"))
+    waiting_for_lease = Event()
+    entered_backup = Event()
+    acquire = queue.source_operation_lease
+    result = []
+
+    def observe(config):
+        waiting_for_lease.set()
+        return acquire(config)
+
+    def backup(_cfg, _root, **_kwargs):
+        entered_backup.set()
+        return BackupResult(True, "done", config.state_db_path)
+
+    monkeypatch.setattr(queue, "source_operation_lease", observe)
+    monkeypatch.setattr(queue, "backup_run", backup)
+    worker = Thread(target=lambda: result.append(queue.run_queued_backup(config, None)), daemon=True)
+    with (tmp_path / "mcd-self-update.lock").open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        worker.start()
+        assert waiting_for_lease.wait(5)
+        assert not entered_backup.is_set()
+        with closing(SQLiteTaskStore(config.state_db_path)) as store:
+            rows = store.pending_manual_requests(queue._LANE)
+            assert len(rows) == 1 and rows[0]["task_type"] == queue._TASK
+    worker.join(5)
+    assert not worker.is_alive()
+    assert entered_backup.is_set() and result[0].ok

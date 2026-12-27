@@ -4,6 +4,8 @@ from functools import wraps
 import fcntl
 from typing import Any, Iterator
 
+from mcd_agent.update_admission import source_operation_lock_path
+
 
 def _config_from_call(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     config = kwargs.get("config")
@@ -22,9 +24,7 @@ def source_operation_lease(config: Any) -> Iterator[None]:
     deployment, and migration entrypoints explicit and fail-closed without
     using live Mautic process names as an update gate.
     """
-    from mcd_agent.self_update import _lock_path
-
-    path = _lock_path(config)
+    path = source_operation_lock_path(config)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lease:
         fcntl.flock(lease.fileno(), fcntl.LOCK_SH)

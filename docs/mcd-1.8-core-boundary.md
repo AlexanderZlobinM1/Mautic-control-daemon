@@ -31,7 +31,11 @@ component. API `external-plugin` and CLI `external-component invoke
 downloads nor activates a revision during these calls. Each declared operation
 is described in capabilities only while its installed component is valid.
 
-The updater has its own package and runs via a timer and at boot for recovery.
+The updater is a separate application. Its package owns the system-Python
+entrypoint, the timer and the boot recovery service. It submits no scheduler
+tasks. Activation uses the local source and admission leases. Backup work
+holds provider leases that prevent a switch while the backup is active.
+Ordinary Mautic workers keep their existing process ownership during the switch.
 It stages and checks component versions independently of either service.
 Compatible components can change individually. A dependency change activates
 the required compatible set together. The updater journals the switch before

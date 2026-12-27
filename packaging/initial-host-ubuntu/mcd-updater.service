@@ -3,11 +3,10 @@ Description=MCD independent update check and activation
 After=network-online.target mcd-updater-recover.service
 Wants=network-online.target
 Requires=mcd-updater-recover.service
-ConditionPathExists=/opt/mcd/etc/mcd.toml
+ConditionPathIsDirectory=/opt/mcd
 
 [Service]
 Type=oneshot
-WorkingDirectory=/opt/mcd
-ExecStartPre=/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_bootstrap.py --recover-pending
+ExecStartPre=/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_updater.py --recover-pending
 ExecStart=/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_updater.py
 UMask=0077

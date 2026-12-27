@@ -75,6 +75,16 @@ def test_registered_catalog_checks_binding_and_passes_exact_verified_archive_to_
         updater.run(tmp_path, bridge, opener)
     assert calls[-1] == origin + updater._PREFIX
 
+    response["artifact"]["package_url"] = url
+
+    def active_backup(_args):
+        raise bridge.BackupInProgress("provider lease held")
+
+    monkeypatch.setattr(bridge, "bridge", active_backup)
+    assert updater.run(tmp_path, bridge, opener) == {
+        "status": "deferred", "reason": "backup_in_progress", "version": "1.8.0",
+    }
+
 
 def test_standalone_updater_honors_disabled_policy_without_registration(tmp_path):
     updater = _tool("mcd_runtime_updater.py")
@@ -87,3 +97,16 @@ def test_standalone_updater_does_not_read_config_or_catalog_for_apt_owned_runtim
     (tmp_path / "etc").mkdir()
     (tmp_path / "etc" / "runtime-update-owner").write_text("apt\n")
     assert updater.run(tmp_path, None, None) == {"status": "disabled", "reason": "runtime_update_owned_by_apt"}
+
+
+def test_standalone_recovery_does_not_open_network_or_require_config(tmp_path, monkeypatch):
+    updater = _tool("mcd_runtime_updater.py")
+    calls = []
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("recovery must run from local disk without the runtime or MCC")
+
+    monkeypatch.setattr(updater, "_load_bridge", lambda: SimpleNamespace(main=lambda args: calls.append(args) or 0))
+    monkeypatch.setattr(updater.request, "build_opener", forbidden)
+    assert updater.main(["--install-dir", str(tmp_path), "--recover-pending"]) == 0
+    assert calls == [["--install-dir", str(tmp_path.resolve()), "--recover-pending"]]

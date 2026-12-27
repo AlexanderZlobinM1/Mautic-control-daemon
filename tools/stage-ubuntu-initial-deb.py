@@ -115,10 +115,15 @@ def stage_updater(output: Path, version: str) -> None:
         target = scripts / filename
         shutil.copyfile(ROOT / "tools" / filename, target)
         target.chmod(0o755)
+    bin_dir = output / "usr" / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "mcd-runtime-updater").symlink_to("../lib/mcd-runtime-updater/mcd_runtime_updater.py")
     units = output / "usr" / "lib" / "systemd" / "system"
     units.mkdir(parents=True)
     for filename in ("mcd-updater.service", "mcd-updater.timer", "mcd-updater-recover.service"):
-        unit = (INSTALLER / filename).read_bytes().replace(b"/opt/mcd/libexec/", b"/usr/lib/mcd-runtime-updater/")
+        unit = (INSTALLER / filename).read_bytes().replace(
+            b"/usr/bin/python3 -I /opt/mcd/libexec/mcd_runtime_updater.py", b"/usr/bin/mcd-runtime-updater",
+        )
         (units / filename).write_bytes(unit)
 
 

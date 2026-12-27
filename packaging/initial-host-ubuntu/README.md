@@ -17,7 +17,8 @@ APT resolves the updater, registration provider and system dependencies in that
 one transaction. The isolated package rehearsal supplies all three verified
 local DEBs in the same `apt-get install` call. The updater is installed under
 `/usr/lib/mcd-runtime-updater` and can be updated by APT independently of
-the scheduler and registration provider.
+the scheduler and registration provider. `/usr/bin/mcd-runtime-updater` is its
+system-Python entrypoint for the timer and local `--recover-pending` action.
 
 The Debian package checks the target platform and installs the pinned runtime
 and units. Its configure step can resume after the runtime is present if
