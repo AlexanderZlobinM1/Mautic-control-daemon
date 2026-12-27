@@ -501,6 +501,8 @@ def _runtime_manifest(
         raise RuntimeError(f"runtime manifest is unreadable: {path}: {exc}") from exc
     if not isinstance(raw, dict) or str(raw.get("schema") or "") != _RUNTIME_MANIFEST_SCHEMA:
         raise RuntimeError(f"unsupported runtime manifest schema: {path}")
+    if "component_wheels" in raw:
+        raise RuntimeError("runtime component wheel set requires the component-aware bootstrap bridge")
     version = str(raw.get("version") or "").strip()
     wheel_name = str(raw.get("wheel") or "").strip()
     requirements_name = str(raw.get("requirements") or "").strip()

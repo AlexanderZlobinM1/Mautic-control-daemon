@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
+
+import pytest
 
 
 def _load_bridge():
@@ -14,6 +17,34 @@ def _load_bridge():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_split_runtime_requires_pinned_non_overlapping_wheels(tmp_path: Path) -> None:
+    bridge = _load_bridge()
+    component_dir = tmp_path / "components"
+    component_dir.mkdir()
+    carrier = tmp_path / "carrier.whl"
+    with ZipFile(carrier, "w") as wheel:
+        wheel.writestr("mcd_agent/__init__.py", "")
+    manifest = {"wheel": carrier.name, "component_wheels": {}, "payload_sha256": {}}
+    for distribution, module in bridge.COMPONENT_MODULES.items():
+        version = "1.8.0a1"
+        relative = f"components/{module}-{version}-py3-none-any.whl"
+        path = tmp_path / relative
+        with ZipFile(path, "w") as wheel:
+            wheel.writestr(f"{module}/__init__.py", "")
+            wheel.writestr(f"{module}-{version}.dist-info/RECORD", "")
+        manifest["component_wheels"][distribution] = {"version": version, "wheel": relative}
+        manifest["payload_sha256"][relative] = bridge._sha256(path)
+
+    assert len(bridge._runtime_component_wheels(tmp_path, manifest)) == 2
+    with ZipFile(carrier, "a") as wheel:
+        wheel.writestr("mcd_scheduler_core/__init__.py", "")
+    with pytest.raises(bridge.BridgeError, match="duplicates component modules"):
+        bridge._runtime_component_wheels(tmp_path, manifest)
+    path.write_bytes(b"corrupt wheel")
+    with pytest.raises(bridge.BridgeError, match="component wheel checksum mismatch"):
+        bridge._runtime_component_wheels(tmp_path, manifest)
 
 
 def test_scheduler_status_uses_package_entrypoint_and_parses_json(tmp_path: Path) -> None:

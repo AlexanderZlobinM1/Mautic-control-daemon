@@ -69,6 +69,10 @@ REQUIRED_RUNTIME_FILES = {
     "mcd_agent/mcd_control.py",
 }
 RECEIPT_SCHEMA = "mcd-runtime-bootstrap-receipt-v1"
+COMPONENT_MODULES = {
+    "mcd-scheduler-core": "mcd_scheduler_core",
+    "mcd-mautic-queue-provider": "mcd_mautic_queue_provider",
+}
 STATE_NAME = "mcd-self-update.json"
 SERVICE_DROPIN_NAME = "99-mcd-runtime-package.conf"
 FORBIDDEN_TOP_LEVEL = {
@@ -293,6 +297,7 @@ def _validate_manifest(stage: Path) -> dict[str, Any]:
     requirements_path = _safe_relative(stage, requirements_name)
     if not wheel_path.is_file() or not requirements_path.is_file():
         raise BridgeError("runtime manifest points to missing wheel or requirements")
+    _runtime_component_wheels(stage, raw)
     if not (stage / "mcd_agent" / "__init__.py").is_file():
         raise BridgeError("runtime-only payload is missing mcd_agent package")
     ref = raw.get("universal_workload_resource_ref")
@@ -439,10 +444,56 @@ def _wheel_distribution_metadata_name(wheel_path: Path) -> str:
     return names.pop()
 
 
+def _runtime_component_wheels(stage: Path, manifest: dict[str, Any]) -> list[tuple[str, str, str, Path]]:
+    """Validate the full managed component set before opening the install."""
+    root = stage / "components"
+    rows = manifest.get("component_wheels")
+    if rows is None:
+        if root.exists() or root.is_symlink():
+            raise BridgeError("runtime component wheel directory is undeclared")
+        return []
+    if not isinstance(rows, dict) or set(rows) != set(COMPONENT_MODULES) or root.is_symlink() or not root.is_dir():
+        raise BridgeError("runtime component wheel set is incomplete")
+    pins = manifest.get("payload_sha256", {})
+    result = []
+    for distribution, module in COMPONENT_MODULES.items():
+        item = rows[distribution]
+        if not isinstance(item, dict) or set(item) != {"version", "wheel"}:
+            raise BridgeError("runtime component wheel descriptor is invalid")
+        version, wheel = item["version"], item["wheel"]
+        if not isinstance(version, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.+]{0,63}", version):
+            raise BridgeError("runtime component version is invalid")
+        expected = f"components/{module}-{version}-py3-none-any.whl"
+        if wheel != expected or not isinstance(pins.get(expected), str):
+            raise BridgeError("runtime component wheel pin is missing")
+        path = _safe_relative(stage, expected)
+        if path.is_symlink() or not path.is_file() or _sha256(path) != pins[expected]:
+            raise BridgeError("runtime component wheel checksum mismatch")
+        metadata = f"{module}-{version}.dist-info/"
+        with zipfile.ZipFile(path) as package:
+            names = package.namelist()
+        if (len(names) != len(set(names)) or f"{module}/__init__.py" not in names
+                or metadata + "RECORD" not in names
+                or any(not name.startswith((module + "/", metadata))
+                       or ".." in PurePosixPath(name).parts or "\\" in name for name in names)):
+            raise BridgeError("runtime component wheel owns unexpected paths")
+        result.append((distribution, module, version, path))
+    if {path.name for _, _, _, path in result} != {path.name for path in root.iterdir()}:
+        raise BridgeError("runtime component wheel directory closure mismatch")
+    with zipfile.ZipFile(_safe_relative(stage, str(manifest["wheel"]))) as carrier:
+        if any(name.split("/", 1)[0] in COMPONENT_MODULES.values() for name in carrier.namelist()):
+            raise BridgeError("runtime carrier duplicates component modules")
+    return result
+
+
 def _is_agent_runtime_entry(path: Path) -> bool:
     """Return whether a managed-venv entry belongs to the MCD package."""
     name = path.name.lower()
-    if name == "mcd_agent":
+    if name == "mcd_agent" or name in COMPONENT_MODULES.values():
+        return True
+    if name.endswith((".dist-info", ".egg-info")) and any(
+        name.startswith(module + "-") for module in COMPONENT_MODULES.values()
+    ):
         return True
     if name in {"mcd_agent.egg-link", "mcd-agent.egg-link"}:
         return True
@@ -508,8 +559,9 @@ def _restore_installed_runtime_package(install_dir: Path, snapshot: Path) -> Non
 
 
 def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *,
-                     custom_cache_dir: Path | None = None) -> dict[str, str]:
-    if manifest.get("universal_workload_resource_ref") is not None or manifest.get("dependency_wheelhouse") is not None:
+                     custom_cache_dir: Path | None = None) -> dict[str, Any]:
+    if (manifest.get("universal_workload_resource_ref") is not None
+            or manifest.get("dependency_wheelhouse") is not None or manifest.get("component_wheels") is not None):
         _validate_manifest(stage)
     if manifest.get("universal_workload_resource_ref") is not None:
         if custom_cache_dir is None:
@@ -519,6 +571,7 @@ def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *
     wheel = stage / str(manifest["wheel"])
     metadata_name = _wheel_distribution_metadata_name(wheel)
     wheelhouse = _runtime_dependency_wheelhouse(stage, manifest)
+    components = _runtime_component_wheels(stage, manifest)
     dependency_options = (["--no-index", "--find-links", str(wheelhouse), "--only-binary=:all:"]
                           if wheelhouse is not None else [])
     _run([str(python), "-m", "pip", "--version"])
@@ -551,10 +604,24 @@ def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *
             "--no-deps",
             "--force-reinstall",
             str(wheel),
+            *(str(path) for _, _, _, path in components),
         ],
         cwd=Path("/"),
     )
     removed_metadata.extend(_remove_agent_distribution_metadata(site_dir, keep=metadata_name))
+    component_versions = {}
+    for distribution, module, version, _ in components:
+        probe_component = _run(
+            [str(python), "-I", "-c",
+             "import importlib, importlib.metadata, json, sys; "
+             "print(json.dumps([importlib.metadata.version(sys.argv[1]), importlib.import_module(sys.argv[2]).__file__]))",
+             distribution, module],
+            cwd=Path("/"),
+        )
+        observed, module_file = json.loads(probe_component.stdout)
+        if observed != version or Path(module_file).resolve() != site_dir.resolve() / module / "__init__.py":
+            raise BridgeError("installed runtime component does not match its pin")
+        component_versions[distribution] = observed
     expected = str(manifest.get("version") or "").strip()
     manifest_payload = manifest.get("payload_sha256") if isinstance(manifest.get("payload_sha256"), dict) else {}
     expected_cleanup_sha = str(manifest_payload.get("mcd_agent/empty_leads_cleanup.py") or "").strip().lower()
@@ -587,6 +654,7 @@ def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *
         "imported_version": imported_version,
         "imported_path": str(Path(imported_path).resolve()),
         "site_dir": str(site_dir.resolve()),
+        **({"component_versions": component_versions} if components else {}),
         **{
             key: value
             for key, value in probe.items()
@@ -1311,6 +1379,10 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
             _backup_lock_probe(install_dir, config)
         manifest = _extract_archive(archive, stage)
         target = str(manifest.get("version") or "").strip()
+        if manifest.get("component_wheels") is not None and not all((
+            args.expected_target, args.expected_archive_sha256, args.expected_manifest_sha256,
+        )):
+            raise BridgeError("runtime component wheel set requires exact target, archive and manifest pins")
         if args.expected_target and target != args.expected_target:
             raise BridgeError(f"runtime target mismatch expected={args.expected_target} actual={target}")
         declared_profile = _require_runtime_profile_closure(config, manifest)
