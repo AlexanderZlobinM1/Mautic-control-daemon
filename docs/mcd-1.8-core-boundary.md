@@ -81,9 +81,10 @@ or distro implementation. The machine-readable source of this boundary is
 
 ## Current extraction and release gate
 
-The scheduler component built as `1.8.0a2` owns SQLite connection policy,
+The scheduler component built as `1.8.0a3` owns SQLite connection policy,
 task rows and bound requests, local process launch, running-row
-reconciliation and its receipt, round-robin ordering and slot arithmetic.
+reconciliation and its receipt, round-robin ordering, slot arithmetic and
+the manual queue's FIFO and durable dispatch outcome.
 The compatibility `TaskStore` delegates its SQLite path to this component.
 The native Mautic API queue adapter opens the same durable store directly.
 The wheel build audits the core's import boundary. Queue binding,

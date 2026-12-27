@@ -6,6 +6,7 @@ import pytest
 
 from mcd_agent.daemon import RunningTask, TaskStore
 from mcd_scheduler_core import sqlite_lifecycle
+from mcd_scheduler_core.dispatch import dispatch_manual_request
 from mcd_scheduler_core.model import RunningTask as CoreRunningTask
 from mcd_scheduler_core.store import SQLiteTaskStore
 
@@ -58,3 +59,23 @@ def test_provider_core_queue_is_visible_to_compatibility_dispatch(tmp_path: Path
         core.finish_manual_request(request, "done")
     with closing(TaskStore(path)) as legacy:
         assert legacy.get_manual_request_status(request) == "done"
+
+
+def test_core_manual_queue_retains_pending_request_while_provider_lane_is_busy(tmp_path: Path):
+    with closing(SQLiteTaskStore(str(tmp_path / "state.db"))) as store:
+        request = store.enqueue_bound_request(
+            root="/fixture", task_type="opaque-operation", entity_id=None, command_str="command",
+            timeout_sec=30, subject_id="uid", request_key="busy-request",
+        )
+        released = []
+        callbacks = {
+            "store": store, "running": {}, "root": "/fixture", "request_id": request,
+            "task_key": "opaque-task", "release_claim": lambda: released.append(request),
+        }
+        result = dispatch_manual_request(**callbacks, launch=lambda: False, shared_lane_busy=lambda: True)
+        assert result == "pending"
+        assert store.get_manual_request_status(request) == "pending"
+        result = dispatch_manual_request(**callbacks, launch=lambda: True, shared_lane_busy=lambda: False)
+        assert result == "launched"
+        assert store.get_manual_request_status(request) == "launched"
+        assert released == [request]

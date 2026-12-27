@@ -30,6 +30,7 @@ from mcd_agent import __version__
 from mcd_scheduler_core.dispatch import (
     RunningRegistry as _SchedulerRuntimeRegistry,
     available_slots,
+    dispatch_manual_request,
     round_robin_order as _scheduler_round_robin_order,
 )
 from mcd_scheduler_core.model import COMMAND_SEPARATOR as _CMD_SEP, RunningTask
@@ -20536,8 +20537,8 @@ def _dispatch_manual_requests_for_root(
             except (ValueError, IndexError):
                 store.finish_manual_request(req_id, "failed", "plugin_operation_id_missing")
                 continue
-        try:
-            launched = _submit_if_slot(
+        def launch() -> bool:
+            return _submit_if_slot(
                 config=config,
                 store=store,
                 running=running,
@@ -20553,40 +20554,25 @@ def _dispatch_manual_requests_for_root(
                 stdout_path=stdout_path,
                 stderr_path=stderr_path,
             )
-        except Exception:
-            if task_type == "segment" and entity_id is not None:
-                _segment_cycle_manual_release(
-                    store,
-                    root=root,
-                    request_id=req_id,
-                    now_ts=time.time(),
-                )
-            raise
-        if not launched:
-            if task_type == "segment" and entity_id is not None:
-                _segment_cycle_manual_release(
-                    store,
-                    root=root,
-                    request_id=req_id,
-                    now_ts=time.time(),
-                )
-            plugin_queue_busy = task_type == "plugins_apply" and _manual_plugin_queue_busy(running)
-            same_root_manual_busy = any(
-                task.root == root and task.manual_request_id is not None
-                for task in running.values()
-            )
-            if plugin_queue_busy or same_root_manual_busy:
-                # Durable manual requests are a local FIFO. A long operation
-                # keeps later work pending; plugin operations extend that FIFO
-                # across instance roots on this host. They must never make the
-                # daemon drop queued plugin installs merely because their slot
-                # is busy.
-                break
-            store.finish_manual_request(req_id, "skipped", "admission_rejected")
-            continue
 
-        task_key = _task_key(root, task_type, entity_id)
-        store.mark_manual_request_launched(req_id, task_key)
+        def release_claim() -> None:
+            if task_type == "segment" and entity_id is not None:
+                _segment_cycle_manual_release(
+                    store,
+                    root=root,
+                    request_id=req_id,
+                    now_ts=time.time(),
+                )
+
+        result = dispatch_manual_request(
+            store=store, running=running, root=root, request_id=req_id,
+            task_key=_task_key(root, task_type, entity_id), launch=launch, release_claim=release_claim,
+            shared_lane_busy=lambda: task_type == "plugins_apply" and _manual_plugin_queue_busy(running),
+        )
+        if result == "pending":
+            break
+        if result == "skipped":
+            continue
 
         if task_type == "segment":
             _mark_ring_entity_executed(seg_sql_ring, entity_id)

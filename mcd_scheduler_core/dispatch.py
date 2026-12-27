@@ -1,6 +1,7 @@
 """Shared ordering and in-memory registry mechanics for dispatcher lanes."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from typing import Literal, Protocol
 
 from mcd_scheduler_core.model import RunningTask
 
@@ -13,6 +14,36 @@ class RunningRegistry(dict[str, RunningTask]):
 
     def items(self):  # type: ignore[override]
         return list(super().items())
+
+
+class ManualRequestStore(Protocol):
+    def mark_manual_request_launched(self, req_id: int, task_key: str) -> None: ...
+
+    def finish_manual_request(self, req_id: int, status: str, note: str | None = None) -> None: ...
+
+
+def dispatch_manual_request(
+    *, store: ManualRequestStore, running: Mapping[str, RunningTask], root: str,
+    request_id: int, task_key: str, launch: Callable[[], bool], release_claim: Callable[[], None],
+    shared_lane_busy: Callable[[], bool],
+) -> Literal["launched", "pending", "skipped"]:
+    """Apply the local FIFO and durable outcome to a provider's prepared task."""
+    try:
+        launched = launch()
+    except Exception:
+        release_claim()
+        raise
+    if launched:
+        store.mark_manual_request_launched(request_id, task_key)
+        return "launched"
+
+    release_claim()
+    shared_busy = shared_lane_busy()
+    root_busy = any(task.root == root and task.manual_request_id is not None for task in running.values())
+    if shared_busy or root_busy:
+        return "pending"
+    store.finish_manual_request(request_id, "skipped", "admission_rejected")
+    return "skipped"
 
 
 def round_robin_order(ready_roots: Iterable[object], worker_slots: int, *, cursor: int = 0) -> list[str]:
