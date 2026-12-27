@@ -9,6 +9,7 @@ from mcd_scheduler_core import sqlite_lifecycle
 from mcd_scheduler_core.dispatch import dispatch_manual_request
 from mcd_scheduler_core.model import RunningTask as CoreRunningTask
 from mcd_scheduler_core.store import SQLiteTaskStore
+from mcd_scheduler_core.watchdog import confirm_stall, observe_progress
 
 
 def test_core_and_compatibility_scheduler_share_the_existing_rows(tmp_path: Path):
@@ -79,3 +80,15 @@ def test_core_manual_queue_retains_pending_request_while_provider_lane_is_busy(t
         assert result == "launched"
         assert store.get_manual_request_status(request) == "launched"
         assert released == [request]
+
+
+def test_watchdog_initial_sample_preserves_old_progress_and_later_motion_clears_grace():
+    state = {}
+    assert observe_progress(state, {"cpu": 4}, now=100, started_at=10, first_sample_renews=False) == 10
+    assert confirm_stall(state, now=100, grace=5) == "observed"
+    assert observe_progress(state, {"cpu": 4}, now=103, started_at=10, first_sample_renews=False) == 10
+    assert confirm_stall(state, now=103, grace=5) == "waiting"
+    assert observe_progress(state, {"cpu": 5}, now=104, started_at=10, first_sample_renews=False) == 104
+    assert "stall_observed_at" not in state
+    assert confirm_stall(state, now=110, grace=5) == "observed"
+    assert confirm_stall(state, now=116, grace=5) == "confirmed"

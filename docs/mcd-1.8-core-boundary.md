@@ -81,22 +81,28 @@ or distro implementation. The machine-readable source of this boundary is
 
 ## Current extraction and release gate
 
-The scheduler component built as `1.8.0a3` owns SQLite connection policy,
+The scheduler component built as `1.8.0a4` owns SQLite connection policy,
 task rows and bound requests, local process launch, running-row
 reconciliation and its receipt, round-robin ordering, slot arithmetic and
-the manual queue's FIFO and durable dispatch outcome.
+the manual queue's FIFO and durable dispatch outcome. It also owns running
+attempt registration, process ownership and signalling, and the shared
+watchdog progress lease and confirmation window. The Mautic component owns
+campaign and segment ranking, campaign progress queries, import monitor
+classification, the domain's retry policy, and the existing MySQL-hybrid
+task-store adapter. The provider also retains compatibility reports and
+archive retention behavior for that adapter.
 The compatibility `TaskStore` delegates its SQLite path to this component.
 The native Mautic API queue adapter opens the same durable store directly.
 The wheel build audits the core's import boundary. Queue binding,
 re-adoption and receipt compatibility are exercised through the existing
 dispatcher regression tests.
 
-The compatibility daemon still combines queue orchestration and watchdog
-decisions with Mautic import, segment and campaign policy, host jobs, and
-the hybrid state adapter. The remaining cutover work is to move those
-domain decisions behind provider contracts and have the neutral runtime
-own queue polling, claims and completion. Validate the existing CLI and
-MCC entry points against the separately installed providers, including
+The compatibility daemon still combines queue orchestration and terminal
+callbacks with Mautic dispatch, host jobs, inventory and MCC transport.
+The remaining cutover work is to place those provider callbacks behind an
+installed provider contract and have the neutral runtime own queue polling,
+claims and completion. Validate the existing CLI and MCC entry points
+against the separately installed providers, including
 restart, ordinary and super-priority traffic, provider absence and the
 hybrid backend. After that parity, build `mcd-agent` from the core package
 and qualify the complete pinned Ubuntu kits through the public pilot.

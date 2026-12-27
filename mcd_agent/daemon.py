@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import logging
@@ -27,6 +26,47 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from mcd_agent import __version__
+from mcd_mautic_queue_provider.state import HybridTaskStore, state_node_id as _state_node_id
+from mcd_mautic_queue_provider.ranking import (
+    _SEGMENT_STALE_PRIORITY_SEC,
+    _campaign_weights,
+    _effective_task_retry_max,
+    _extract_int,
+    _force_due_campaigns_to_priority,
+    _latest_campaign_ids,
+    _latest_campaign_ids_from_ids,
+    _merge_campaign_trigger_audit_ids,
+    _reconcile_campaign_rings,
+    _segment_weights,
+    _split_campaign_circles,
+    _split_campaign_circles_with_super_priority,
+    _split_segment_circles,
+    _stale_segment_priority_ids,
+)
+from mcd_mautic_queue_provider.import_monitor import (
+    _classify_import_monitor_row,
+    _fetch_import_monitor_snapshot,
+    _has_import_date_value,
+    _import_monitor_cycle_snapshot,
+    _import_monitor_target_segment_ids,
+    _import_position_unfinished,
+    _import_row_is_historical_partial,
+    _import_target_segment_ids,
+    _valid_import_monitor_snapshot,
+)
+from mcd_mautic_queue_provider.campaign_progress import (
+    CampaignTriggerProgressSnapshot,
+    _campaign_trigger_email_progress_sql,
+    _campaign_trigger_event_log_due_exists_sql,
+    _campaign_trigger_event_log_progress_sql,
+    _campaign_trigger_latest_failed_reason,
+    _campaign_trigger_latest_failed_reason_sql,
+    _campaign_trigger_no_action_due_exists_sql,
+    _campaign_trigger_progress_snapshot,
+    _campaign_trigger_root_action_due_exists_sql,
+    _row_int,
+)
+from mcd_scheduler_core.attempts import register_attempt, retry_available
 from mcd_scheduler_core.dispatch import (
     RunningRegistry as _SchedulerRuntimeRegistry,
     available_slots,
@@ -36,19 +76,18 @@ from mcd_scheduler_core.dispatch import (
 from mcd_scheduler_core.model import COMMAND_SEPARATOR as _CMD_SEP, RunningTask
 from mcd_scheduler_core.model import running_task_from_row as _running_task_from_row, task_key as _task_key
 from mcd_scheduler_core.process import is_pid_alive as _is_pid_alive, pid_cmdline_args as _pid_cmdline_args
-from mcd_scheduler_core.process import process_identity, spawn_command as _spawn_command
+from mcd_scheduler_core.process import process_identity, process_progress as _import_process_liveness_signal
+from mcd_scheduler_core.process import spawn_command as _spawn_command
+from mcd_scheduler_core.process import task_identity_evidence, terminate_observed_task
+from mcd_scheduler_core.rings import move_ring_entities_to_front as _move_ring_entities_to_front
+from mcd_scheduler_core.rings import unique_positive_ids as _unique_positive_ids
 from mcd_scheduler_core.reconciliation import (
     RECONCILIATION_RECEIPT_KEY as _SCHEDULER_RECONCILIATION_RECEIPT_KEY,
     TaskObservation,
     reconcile_tasks,
     write_reconciliation_receipt as _scheduler_reconciliation_receipt,
 )
-from mcd_scheduler_core.store import SQLiteTaskStore, serialize_store_access as _task_store_serialized
-
-try:
-    import fcntl
-except Exception:  # pragma: no cover - non-POSIX development environments
-    fcntl = None  # type: ignore[assignment]
+from mcd_scheduler_core.watchdog import confirm_stall, observe_progress
 
 from mcd_agent.config import (
     AgentConfig,
@@ -264,22 +303,14 @@ from mcd_agent.state_push import (
 )
 from mcd_agent.patch_inventory import request_full_reconciliation_refresh
 from mcd_agent.sql_time import campaign_sql_time_context, mautic_local_datetime
-from mcd_agent.state_backend import (
-    ensure_mysql_state_schema,
-    mysql_state_connection,
-    mysql_state_enabled,
-    mysql_state_table_names,
-    normalized_state_backend,
-)
+from mcd_agent.state_backend import normalized_state_backend
 from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, SelfHostedPortalWorker, SelfHostedScenarioExecutor, default_scenario_runner_argv
 from mcd_agent.commercial_portal import CommercialState, PortalClient, build_standalone_settings_snapshot, canonical_json, portal_state_identity
 
 _M4_CAMPAIGN_DELETED_CLAUSE_RE = re.compile(r"\s+AND\s*\(?\s*c\.deleted\s+IS\s+NULL\s*\)?", re.IGNORECASE)
-_SEGMENT_STALE_PRIORITY_SEC = 24 * 3600
 _SEGMENT_STUCK_SPILLOVER_SEC = 2 * 3600
 _SEGMENT_FAILURE_COOLDOWN_SEC = 3600
 _SEGMENT_FAILURE_COOLDOWN_THRESHOLD = 3
-_CAMPAIGN_TRIGGER_AUTOMATIC_RETRY_CAP = 2
 _DB_DISPATCH_PAUSE_SEC = 120
 _DB_WATCHDOG_LONG_QUERIES_PAUSE_THRESHOLD = 50
 _DB_WATCHDOG_METADATA_LOCKS_PAUSE_THRESHOLD = 10
@@ -4002,27 +4033,6 @@ _MAILRU_POSTMASTER_LATEST_ROWS = (
     "ORDER BY domain ASC, stat_date DESC, synced_at DESC"
 )
 _MAILRU_POSTMASTER_SPAM_STOP_PERCENT = 3.0
-_SQL_IMPORT_MONITOR_ROWS = (
-    "SELECT id, status, date_added, date_started, date_ended, line_count, properties "
-    "FROM {prefix}imports "
-    "WHERE is_published = 1 "
-    "AND (status IN (1,2,3,4,5,6,7) "
-    "OR LOWER(CAST(status AS CHAR)) IN ("
-    "'queued','pending','in_progress','processing','running','delayed',"
-    "'imported','completed','complete','done','success','failed','error','stopped','cancelled','canceled'"
-    ") "
-    "OR date_ended >= DATE_SUB('{now_utc}', INTERVAL 10 MINUTE)) "
-    "ORDER BY "
-    "CASE "
-    "WHEN status IN (2) OR LOWER(CAST(status AS CHAR)) IN ('in_progress','processing','running') THEN 0 "
-    "WHEN status IN (7) OR LOWER(CAST(status AS CHAR)) = 'delayed' THEN 1 "
-    "WHEN status IN (1) OR LOWER(CAST(status AS CHAR)) IN ('queued','pending') THEN 2 "
-    "ELSE 3 END, "
-    "COALESCE(date_started, date_added, date_ended) DESC, id DESC "
-    "LIMIT 80"
-)
-
-
 def _import_pending_baseline_key(root: str) -> str:
     digest = hashlib.sha1(str(root or "").encode("utf-8")).hexdigest()
     return f"{_IMPORT_PENDING_BASELINE_PREFIX}{digest}"
@@ -4132,40 +4142,6 @@ def _mailru_postmaster_metrics(db: MauticDB, *, now_ts: float) -> dict[str, obje
         "eligible_count": max(0, len(domains) - blocked_count),
         "updated_at_ts": float(now_ts),
     }
-
-
-@dataclass(frozen=True)
-class CampaignTriggerProgressSnapshot:
-    due_event_logs: int
-    due_root_actions: int
-    due_no_action_branches: int
-    pending_event_logs: int
-    triggered_event_logs: int
-    max_triggered_at: str
-    next_scheduled_at: str = ""
-    sent_email_stats: int = 0
-    max_email_sent_at: str = ""
-
-    @property
-    def due_total(self) -> int:
-        return (
-            max(0, int(self.due_event_logs or 0))
-            + max(0, int(self.due_root_actions or 0))
-            + max(0, int(self.due_no_action_branches or 0))
-        )
-
-    def progress_key(self) -> tuple[int, int, int, int, int, str, str, int, str]:
-        return (
-            self.due_total,
-            max(0, int(self.due_event_logs or 0)),
-            max(0, int(self.due_no_action_branches or 0)),
-            max(0, int(self.pending_event_logs or 0)),
-            max(0, int(self.triggered_event_logs or 0)),
-            str(self.max_triggered_at or ""),
-            str(self.next_scheduled_at or ""),
-            max(0, int(self.sent_email_stats or 0)),
-            str(self.max_email_sent_at or ""),
-        )
 
 
 _SQL_SEGMENTS_ALL_PUBLISHED = (
@@ -11789,291 +11765,6 @@ def _load_id_file(path: str | None) -> set[int]:
     return out
 
 
-def _extract_int(row: dict[str, object], key: str) -> int | None:
-    value = row.get(key)
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _state_node_id(cfg: AgentConfig | None) -> str:
-    if cfg is None:
-        return "local-node"
-    ident = resolve_agent_identity(cfg)
-    for key in (
-        "local_hostname",
-        "effective_hostname",
-        "configured_host_name",
-        "effective_mcc_host_name",
-    ):
-        raw = str(ident.get(key) or "").strip()
-        if raw:
-            return raw[:191]
-    return "unknown-host"
-
-
-def _segment_weights(
-    ids: list[int],
-    weight_rows: list[dict[str, object]],
-    whitelist: set[int],
-    now_ts: int,
-) -> dict[int, float]:
-    by_id: dict[int, dict[str, object]] = {}
-    for row in weight_rows:
-        rid = _extract_int(row, "id")
-        if rid is not None:
-            by_id[rid] = row
-
-    weights: dict[int, float] = {}
-    for sid in ids:
-        row = by_id.get(sid, {})
-        created_ts = _extract_int(row, "created_ts")
-        modified_ts = _extract_int(row, "modified_ts")
-        built_ts = _extract_int(row, "built_ts")
-        recent_activity = _extract_int(row, "recent_activity")
-        w = 0.0
-        if created_ts is not None:
-            created_age_h = max(0.0, (now_ts - created_ts) / 3600.0)
-            w += max(0.0, 400.0 - created_age_h)
-        if built_ts is None:
-            w += 80.0
-        else:
-            staleness_h = max(0.0, (now_ts - built_ts) / 3600.0)
-            w += min(40.0, staleness_h)
-
-        if modified_ts is not None and (built_ts is None or modified_ts > built_ts):
-            w += 120.0
-        if recent_activity is not None and recent_activity > 0:
-            w += min(600.0, float(recent_activity) * 2.0)
-
-        if sid in whitelist:
-            w += 1000.0
-
-        weights[sid] = w
-    return weights
-
-
-def _campaign_weights(
-    ids: list[int],
-    weight_rows: list[dict[str, object]],
-    whitelist: set[int],
-    now_ts: int,
-) -> dict[int, float]:
-    by_id: dict[int, dict[str, object]] = {}
-    for row in weight_rows:
-        rid = _extract_int(row, "id")
-        if rid is not None:
-            by_id[rid] = row
-
-    out: dict[int, float] = {}
-    for cid in ids:
-        row = by_id.get(cid, {})
-        publish_ts = _extract_int(row, "publish_ts")
-        pending_cnt = _extract_int(row, "pending_cnt")
-        recent_activity = _extract_int(row, "recent_activity")
-        if publish_ts is None:
-            w = 0.0
-        else:
-            age_h = max(0.0, (now_ts - publish_ts) / 3600.0)
-            w = max(0.0, 500.0 - (age_h * 2.0))
-        if pending_cnt is not None and pending_cnt > 0:
-            w += min(800.0, float(pending_cnt) * 0.5)
-        if recent_activity is not None and recent_activity > 0:
-            w += min(600.0, float(recent_activity) * 2.0)
-        if cid in whitelist:
-            w += 1000.0
-        out[cid] = w
-    return out
-
-
-def _latest_campaign_ids(weight_rows: list[dict[str, object]], count: int) -> list[int]:
-    if count <= 0:
-        return []
-    pairs: list[tuple[int, int]] = []
-    for row in weight_rows:
-        rid = _extract_int(row, "id")
-        publish_ts = _extract_int(row, "publish_ts")
-        if rid is None or publish_ts is None:
-            continue
-        pairs.append((rid, publish_ts))
-    pairs.sort(key=lambda x: (-x[1], -x[0]))
-    return [rid for rid, _ in pairs[:count]]
-
-
-def _latest_campaign_ids_from_ids(ids: list[int], count: int) -> list[int]:
-    if count <= 0:
-        return []
-    uniq = list(dict.fromkeys(ids))
-    return sorted(uniq, reverse=True)[:count]
-
-
-def _split_segment_circles(
-    ids: list[int],
-    weights: dict[int, float],
-    whitelist: set[int],
-    threshold: float,
-    priority_size: int,
-    stale_priority_ids: set[int] | None = None,
-) -> tuple[list[int], list[int]]:
-    # Compatibility helper for older callers. The ordinary scheduler no longer
-    # uses this computed split; its persisted cycle uses source snapshots.
-    uniq = list(dict.fromkeys(ids))
-    stale_set = set(stale_priority_ids or set())
-    priority_set: set[int] = set(whitelist)
-    priority_set.update(stale_set)
-    ranked = sorted(uniq, key=lambda x: (-weights.get(x, 0.0), x))
-    for sid in ranked[: max(0, priority_size)]:
-        priority_set.add(sid)
-    for sid in uniq:
-        if weights.get(sid, 0.0) >= threshold:
-            priority_set.add(sid)
-
-    def _prio_key(sid: int) -> tuple[int, int, float, int]:
-        return (
-            0 if sid in whitelist else 1,
-            0 if sid in stale_set else 1,
-            -weights.get(sid, 0.0),
-            sid,
-        )
-
-    priority = sorted([x for x in uniq if x in priority_set], key=_prio_key)
-    regular = sorted(
-        [x for x in uniq if x not in priority_set],
-        key=lambda x: (-weights.get(x, 0.0), x),
-    )
-    return priority, regular
-
-
-def _stale_segment_priority_ids(
-    ids: list[int],
-    weight_rows: list[dict[str, object]],
-    now_ts: int,
-    stale_sec: int = _SEGMENT_STALE_PRIORITY_SEC,
-) -> set[int]:
-    uniq = list(dict.fromkeys(ids))
-    by_id_built_ts: dict[int, int | None] = {}
-    for row in weight_rows:
-        rid = _extract_int(row, "id")
-        if rid is None:
-            continue
-        by_id_built_ts[rid] = _extract_int(row, "built_ts")
-
-    out: set[int] = set()
-    limit_sec = max(60, int(stale_sec))
-    for sid in uniq:
-        built_ts = by_id_built_ts.get(sid)
-        # Never built / unknown built date => treat as stale.
-        if built_ts is None:
-            out.add(sid)
-            continue
-        if now_ts - built_ts >= limit_sec:
-            out.add(sid)
-    return out
-
-
-def _split_campaign_circles(
-    ids: list[int],
-    weights: dict[int, float],
-    whitelist: set[int],
-    priority_size: int,
-    latest_priority_ids: list[int],
-) -> tuple[list[int], list[int]]:
-    uniq = list(dict.fromkeys(ids))
-    latest_set = set(latest_priority_ids)
-    # For equal weights, prefer newer campaign IDs first.
-    wl_sorted = sorted([x for x in uniq if x in whitelist], key=lambda x: (-weights.get(x, 0.0), -x))
-    latest_sorted = sorted([x for x in uniq if x in latest_set and x not in whitelist], key=lambda x: (-weights.get(x, 0.0), -x))
-    non_wl = sorted([x for x in uniq if x not in whitelist], key=lambda x: (-weights.get(x, 0.0), -x))
-
-    forced = wl_sorted + latest_sorted
-    forced_set = set(forced)
-    need = max(0, priority_size - len(forced))
-    picked_non_wl = [x for x in non_wl if x not in forced_set][:need]
-    priority_set = set(forced + picked_non_wl)
-
-    priority = [x for x in (forced + picked_non_wl) if x in uniq]
-    regular = [x for x in non_wl if x not in priority_set]
-    return priority, regular
-
-
-def _split_campaign_circles_with_super_priority(
-    ids: list[int],
-    weights: dict[int, float],
-    whitelist: set[int],
-    super_priority: set[int],
-    priority_size: int,
-    latest_priority_ids: list[int],
-) -> tuple[list[int], list[int], list[int]]:
-    """Partition campaign IDs into mutually exclusive super/priority/regular lanes."""
-
-    ordered_ids = list(dict.fromkeys(int(value) for value in ids if int(value) > 0))
-    super_ids = [value for value in ordered_ids if value in super_priority]
-    ordinary_ids = [value for value in ordered_ids if value not in set(super_ids)]
-    priority, regular = _split_campaign_circles(
-        ordinary_ids,
-        weights,
-        whitelist - set(super_ids),
-        priority_size,
-        [value for value in latest_priority_ids if value not in set(super_ids)],
-    )
-    return super_ids, priority, regular
-
-
-def _reconcile_campaign_rings(
-    old_priority: deque[int] | None,
-    old_regular: deque[int] | None,
-    priority_ids: list[int],
-    regular_ids: list[int],
-) -> tuple[deque[int], deque[int]]:
-    return (
-        _reconcile_ring(old_priority, priority_ids, new_to_front=True),
-        _reconcile_ring(old_regular, regular_ids),
-    )
-
-
-def _force_due_campaigns_to_priority(
-    priority_ids: list[int],
-    regular_ids: list[int],
-    due_ids: list[int],
-) -> tuple[list[int], list[int]]:
-    planned = set(priority_ids) | set(regular_ids)
-    due = [cid for cid in dict.fromkeys(due_ids) if cid in planned]
-    if not due:
-        return priority_ids, regular_ids
-    due_set = set(due)
-    return (
-        due + [cid for cid in priority_ids if cid not in due_set],
-        [cid for cid in regular_ids if cid not in due_set],
-    )
-
-
-def _move_ring_entities_to_front(ring: deque[int], entity_ids: list[int]) -> None:
-    if not ring or not entity_ids:
-        return
-    ordered = list(ring)
-    present = set(ordered)
-    front = [eid for eid in dict.fromkeys(entity_ids) if eid in present]
-    if not front:
-        return
-    front_set = set(front)
-    ring.clear()
-    ring.extend(front + [eid for eid in ordered if eid not in front_set])
-
-
-def _merge_campaign_trigger_audit_ids(due_ids: list[int], audit_ids: list[int]) -> list[int]:
-    """Keep audit-discovered published campaigns in the trigger plan.
-
-    The narrow due SQL can miss campaigns that still need a regular trigger
-    pass for newly-added contacts. The periodic all-published audit is the
-    safety net for those campaigns, so its ids must survive more than one
-    scheduler tick.
-    """
-    return list(dict.fromkeys(list(due_ids or []) + list(audit_ids or [])))
-
-
 def _needs_weight_recalc(ids: list[int], cached: dict[int, float]) -> bool:
     if not cached:
         return True
@@ -12095,208 +11786,6 @@ def _campaign_sql_for_major(query_template: str, mautic_major: int | None) -> st
     return re.sub(r"\s{2,}", " ", patched).strip()
 
 
-def _campaign_trigger_event_log_due_exists_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    return (
-        "SELECT COUNT(*) AS cnt FROM ("
-        "SELECT 1 "
-        "FROM {prefix}campaigns c "
-        f"WHERE c.id = {cid} "
-        "  AND c.is_published = 1 "
-        "  AND (c.publish_up IS NULL OR c.publish_up <= '{now_utc}') "
-        "  AND (c.publish_down IS NULL OR c.publish_down >= '{now_utc}') "
-        "  AND EXISTS ("
-        "    SELECT 1 "
-        "    FROM {prefix}campaign_lead_event_log el "
-        "    WHERE el.campaign_id = c.id "
-        "      AND el.is_scheduled = 1 "
-        "      AND ("
-        "        (el.trigger_date IS NOT NULL AND el.trigger_date <= '{now_event_log}') "
-        "        OR el.trigger_date IS NULL"
-        "      ) "
-        "    LIMIT 1"
-        "  ) "
-        "LIMIT 1"
-        ") q"
-    )
-
-
-def _campaign_trigger_root_action_due_exists_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    return (
-        "SELECT COUNT(*) AS cnt FROM ("
-        "SELECT 1 "
-        "FROM {prefix}campaigns c "
-        f"WHERE c.id = {cid} "
-        "  AND c.is_published = 1 "
-        "  AND (c.publish_up IS NULL OR c.publish_up <= '{now_utc}') "
-        "  AND (c.publish_down IS NULL OR c.publish_down >= '{now_utc}') "
-        "  AND EXISTS ("
-        "    SELECT 1 "
-        "    FROM {prefix}campaign_events ce "
-        "    INNER JOIN {prefix}campaign_leads cld "
-        "      ON cld.campaign_id = c.id "
-        "     AND cld.manually_removed = 0 "
-        "     AND cld.date_last_exited IS NULL "
-        "    WHERE ce.campaign_id = c.id "
-        "      AND ce.event_type IN ('action', 'condition') "
-        "      AND ce.parent_id IS NULL "
-        "      AND ("
-        "        ce.trigger_mode IN ('immediate', 'interval') "
-        "        OR ce.trigger_mode IS NULL "
-        "        OR ("
-        "          ce.trigger_mode = 'date' "
-        "          AND (ce.trigger_date IS NULL OR ce.trigger_date <= '{now_utc}')"
-        "        )"
-        "      ) "
-        "      AND NOT EXISTS ("
-        "        SELECT 1 "
-        "        FROM {prefix}campaign_lead_event_log el0 "
-        "        WHERE el0.campaign_id = cld.campaign_id "
-        "          AND el0.lead_id = cld.lead_id "
-        "          AND el0.rotation <=> cld.rotation "
-        "        LIMIT 1"
-        "      ) "
-        "    LIMIT 1"
-        "  ) "
-        "LIMIT 1"
-        ") q"
-    )
-
-
-def _campaign_trigger_no_action_due_exists_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    interval_due_expr = (
-        "CASE LOWER(COALESCE(ce.trigger_interval_unit, 'd')) "
-        "WHEN 'i' THEN DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) MINUTE) "
-        "WHEN 'h' THEN DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) HOUR) "
-        "WHEN 'd' THEN DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) DAY) "
-        "WHEN 'm' THEN DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) MONTH) "
-        "WHEN 'y' THEN DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) YEAR) "
-        "ELSE DATE_ADD(parent_log.date_triggered, INTERVAL COALESCE(ce.trigger_interval, 0) DAY) "
-        "END"
-    )
-    return (
-        "SELECT COUNT(*) AS cnt FROM ("
-        "SELECT 1 "
-        "FROM {prefix}campaigns c "
-        f"WHERE c.id = {cid} "
-        "  AND c.is_published = 1 "
-        "  AND (c.publish_up IS NULL OR c.publish_up <= '{now_utc}') "
-        "  AND (c.publish_down IS NULL OR c.publish_down >= '{now_utc}') "
-        "  AND EXISTS ("
-        "    SELECT 1 "
-        "    FROM {prefix}campaign_events d "
-        "    INNER JOIN {prefix}campaign_events ce "
-        "      ON ce.parent_id = d.id "
-        "     AND ce.decision_path = 'no' "
-        "     AND ce.event_type IN ('action', 'condition') "
-        "    INNER JOIN {prefix}campaign_lead_event_log parent_log "
-        "      ON parent_log.campaign_id = c.id "
-        "     AND parent_log.event_id = d.parent_id "
-        "     AND parent_log.date_triggered IS NOT NULL "
-        "    INNER JOIN {prefix}campaign_leads cld "
-        "      ON cld.campaign_id = parent_log.campaign_id "
-        "     AND cld.lead_id = parent_log.lead_id "
-        "     AND cld.rotation <=> parent_log.rotation "
-        "     AND cld.manually_removed = 0 "
-        "     AND cld.date_last_exited IS NULL "
-        "    WHERE d.campaign_id = c.id "
-        "      AND d.event_type = 'decision' "
-        "      AND d.parent_id IS NOT NULL "
-        "      AND ("
-        "        ce.trigger_mode = 'immediate' "
-        "        OR ce.trigger_mode IS NULL "
-        "        OR ("
-        "          ce.trigger_mode = 'date' "
-        "          AND (ce.trigger_date IS NULL OR ce.trigger_date <= '{now_utc}')"
-        "        ) "
-        "        OR ("
-        "          ce.trigger_mode = 'interval' "
-        "          AND parent_log.date_triggered IS NOT NULL "
-        f"          AND ({interval_due_expr}) <= '{{now_utc}}'"
-        "        )"
-        "      ) "
-        "      AND NOT EXISTS ("
-        "        SELECT 1 "
-        "        FROM {prefix}campaign_lead_event_log dlog "
-        "        WHERE dlog.campaign_id = parent_log.campaign_id "
-        "          AND dlog.event_id = d.id "
-        "          AND dlog.lead_id = parent_log.lead_id "
-        "          AND dlog.rotation <=> parent_log.rotation "
-        "        LIMIT 1"
-        "      ) "
-        "    LIMIT 1"
-        "  ) "
-        "LIMIT 1"
-        ") q"
-    )
-
-
-def _campaign_trigger_event_log_progress_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    return (
-        "SELECT "
-        "  SUM(CASE WHEN el.is_scheduled = 1 THEN 1 ELSE 0 END) AS pending_event_logs, "
-        "  SUM(CASE WHEN el.date_triggered IS NOT NULL THEN 1 ELSE 0 END) AS triggered_event_logs, "
-        "  COALESCE(DATE_FORMAT(MAX(el.date_triggered), '%Y-%m-%d %H:%i:%s'), '') AS max_triggered_at, "
-        "  COALESCE(DATE_FORMAT(MIN(CASE "
-        "    WHEN el.is_scheduled = 1 THEN el.trigger_date ELSE NULL "
-        "  END), '%Y-%m-%d %H:%i:%s'), '') AS next_scheduled_at "
-        "FROM {prefix}campaign_lead_event_log el "
-        f"WHERE el.campaign_id = {cid}"
-    )
-
-
-def _campaign_trigger_email_progress_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    return (
-        "SELECT "
-        "  COUNT(es.id) AS sent_email_stats, "
-        "  COALESCE(DATE_FORMAT(MAX(es.date_sent), '%Y-%m-%d %H:%i:%s'), '') AS max_email_sent_at "
-        "FROM {prefix}email_stats es "
-        "INNER JOIN {prefix}campaign_events ce ON ce.id = es.source_id "
-        "WHERE es.source = 'campaign.event' "
-        f"  AND ce.campaign_id = {cid}"
-    )
-
-
-def _campaign_trigger_latest_failed_reason_sql(campaign_id: int) -> str:
-    cid = int(campaign_id)
-    return (
-        "SELECT "
-        "  COALESCE(DATE_FORMAT(fl.date_added, '%Y-%m-%d %H:%i:%s'), '') AS date_added, "
-        "  COALESCE(LEFT(fl.reason, 240), '') AS reason "
-        "FROM {prefix}campaign_lead_event_failed_log fl "
-        "INNER JOIN {prefix}campaign_lead_event_log el ON el.id = fl.log_id "
-        f"WHERE el.campaign_id = {cid} "
-        "ORDER BY fl.date_added DESC "
-        "LIMIT 1"
-    )
-
-
-def _campaign_trigger_latest_failed_reason(db: MauticDB, campaign_id: int, sql_ctx: dict[str, str]) -> str:
-    try:
-        rows = db.fetch_rows(_campaign_trigger_latest_failed_reason_sql(int(campaign_id)), limit=1, context=sql_ctx)
-    except Exception:
-        return ""
-    if not rows:
-        return ""
-    row = rows[0]
-    reason = str(row.get("reason") or "").strip()
-    date_added = str(row.get("date_added") or "").strip()
-    if not reason:
-        return ""
-    return f"{date_added} {reason}".strip()
-
-
-def _row_int(row: dict[str, object], key: str) -> int:
-    try:
-        return int(row.get(key) or 0)
-    except Exception:
-        return 0
-
-
 def _parse_mysql_datetime_ts(raw: str) -> float | None:
     value = str(raw or "").strip()
     if not value:
@@ -12315,32 +11804,6 @@ def _campaign_trigger_recent_enough(raw_max_triggered_at: str, now_ts: float) ->
         return False
     age = float(now_ts) - float(ts)
     return age <= float(_CAMPAIGN_EMAIL_COUNTER_RECONCILE_RECENT_SEC)
-
-
-def _campaign_trigger_progress_snapshot(
-    db: MauticDB,
-    campaign_id: int,
-    sql_ctx: dict[str, str],
-) -> CampaignTriggerProgressSnapshot:
-    cid = int(campaign_id)
-    due_event_logs = db.fetch_count(_campaign_trigger_event_log_due_exists_sql(cid), context=sql_ctx)
-    due_root_actions = db.fetch_count(_campaign_trigger_root_action_due_exists_sql(cid), context=sql_ctx)
-    due_no_action_branches = db.fetch_count(_campaign_trigger_no_action_due_exists_sql(cid), context=sql_ctx)
-    rows = db.fetch_rows(_campaign_trigger_event_log_progress_sql(cid), limit=1, context=sql_ctx)
-    row = rows[0] if rows else {}
-    email_rows = db.fetch_rows(_campaign_trigger_email_progress_sql(cid), limit=1, context=sql_ctx)
-    email_row = email_rows[0] if email_rows else {}
-    return CampaignTriggerProgressSnapshot(
-        due_event_logs=max(0, int(due_event_logs or 0)),
-        due_root_actions=max(0, int(due_root_actions or 0)),
-        due_no_action_branches=max(0, int(due_no_action_branches or 0)),
-        pending_event_logs=_row_int(row, "pending_event_logs"),
-        triggered_event_logs=_row_int(row, "triggered_event_logs"),
-        max_triggered_at=str(row.get("max_triggered_at") or ""),
-        next_scheduled_at=str(row.get("next_scheduled_at") or ""),
-        sent_email_stats=_row_int(email_row, "sent_email_stats"),
-        max_email_sent_at=str(email_row.get("max_email_sent_at") or ""),
-    )
 
 
 def _campaign_email_counter_reconcile(
@@ -12556,21 +12019,6 @@ def _segment_dispatch_context_key(root: str) -> str:
     return f"{_SEGMENT_DISPATCH_CONTEXT_PREFIX}{digest}"
 
 
-def _unique_positive_ids(ids: list[int] | deque[int] | tuple[int, ...]) -> list[int]:
-    out: list[int] = []
-    seen: set[int] = set()
-    for raw in ids:
-        try:
-            value = int(raw)
-        except Exception:
-            continue
-        if value <= 0 or value in seen:
-            continue
-        seen.add(value)
-        out.append(value)
-    return out
-
-
 def _monitor_cycle_mark_launched(
     cycle_done: dict[tuple[str, str], set[int]],
     *,
@@ -12670,51 +12118,6 @@ def _monitor_cycle_snapshot(
         if variant_payload:
             payload["item_variants"] = variant_payload
     return payload
-
-
-def _import_monitor_cycle_snapshot(import_monitor: dict[str, object] | None) -> dict[str, object] | None:
-    if not isinstance(import_monitor, dict):
-        return None
-    queued = _unique_positive_ids(list(import_monitor.get("queued") or []))
-    running = _unique_positive_ids(list(import_monitor.get("running") or []))
-    done = _unique_positive_ids(list(import_monitor.get("done") or []))
-    planned = _unique_positive_ids(queued + running + done)
-    payload: dict[str, object] = {
-        "task_type": "import",
-        "queued": queued[:200],
-        "done": done[:200],
-        "running": running[:200],
-        "total": len(planned),
-    }
-    raw_variants = import_monitor.get("item_variants") if isinstance(import_monitor.get("item_variants"), dict) else {}
-    variants: dict[str, list[int]] = {}
-    planned_set = set(planned)
-    for variant, ids in raw_variants.items():
-        key = str(variant or "").strip().lower()
-        if not key:
-            continue
-        values = [eid for eid in _unique_positive_ids(list(ids or [])) if eid in planned_set]
-        if values:
-            variants[key] = values[:200]
-    if variants:
-        payload["item_variants"] = variants
-    raw_statuses = import_monitor.get("item_statuses") if isinstance(import_monitor.get("item_statuses"), dict) else {}
-    statuses: dict[str, str] = {}
-    for raw_id, raw_status in raw_statuses.items():
-        try:
-            eid = int(raw_id)
-        except Exception:
-            continue
-        status = str(raw_status or "").strip().lower()
-        if eid > 0 and eid in planned_set and status:
-            statuses[str(eid)] = status
-    if statuses:
-        payload["item_statuses"] = statuses
-    return payload
-
-
-def _valid_import_monitor_snapshot(value: object) -> bool:
-    return isinstance(value, Mapping) and {"queued", "running", "done"}.issubset(value.keys())
 
 
 def _monitor_visible_queued_ids(
@@ -13410,1623 +12813,9 @@ def _compute_throttle_active(samples: deque[tuple[float, int]], threshold: int, 
     return min(v for _, v in samples) >= threshold
 
 
-class TaskStore(SQLiteTaskStore):
+class TaskStore(HybridTaskStore):
     def __init__(self, path: str, cfg: AgentConfig | None = None) -> None:
-        self.cfg = cfg
-        super().__init__(path)
-        self._node_id = _state_node_id(cfg)
-        aliases = {str(self._node_id or "").strip()}
-        if cfg is not None:
-            try:
-                aliases.update(cluster_local_identity_values(cfg))
-            except Exception:
-                pass
-        self._node_aliases = {x.strip() for x in aliases if str(x or "").strip()}
-        self._node_aliases_lc = {x.lower() for x in self._node_aliases}
-
-        self._mysql_mode = bool(
-            cfg is not None
-            and normalized_state_backend(cfg) == "mysql_hybrid"
-            and mysql_state_enabled(cfg)
-        )
-        self._mysql_tables = mysql_state_table_names(cfg) if self._mysql_mode and cfg is not None else {}
-        self._mysql_conn = None
-        self._mysql_retry_after_ts = 0.0
-        if self._mysql_mode:
-            if self.cfg is not None:
-                try:
-                    ensure_mysql_state_schema(self.cfg)
-                except Exception:
-                    self._mysql_mark_error()
-            if self._mysql_available(force_probe=True) and self._migrate_sqlite_to_mysql_once():
-                self._sqlite_prune_for_failover()
-
-    @_task_store_serialized
-    def close(self) -> None:
-        try:
-            if self._mysql_conn is not None:
-                self._mysql_conn.close()
-        except Exception:
-            pass
-        self._mysql_conn = None
-        try:
-            super().close()
-        except Exception:
-            pass
-
-    def _is_local_host_alias(self, host_name: str | None) -> bool:
-        host_lc = str(host_name or "").strip().lower()
-        return bool(host_lc and host_lc in self._node_aliases_lc)
-
-    def _mysql_alias_where(self) -> tuple[str, tuple[str, ...]]:
-        aliases = tuple(sorted(self._node_aliases or {self._node_id}))
-        placeholders = ",".join(["%s"] * len(aliases))
-        return placeholders, aliases
-
-    @_task_store_serialized
-    def _mysql_mark_error(self) -> None:
-        self._mysql_retry_after_ts = time.time() + 15.0
-        try:
-            if self._mysql_conn is not None:
-                self._mysql_conn.close()
-        except Exception:
-            pass
-        self._mysql_conn = None
-
-    @_task_store_serialized
-    def _mysql_available(self, *, force_probe: bool = False) -> bool:
-        if not self._mysql_mode or self.cfg is None:
-            return False
-        now = time.time()
-        if not force_probe and now < self._mysql_retry_after_ts:
-            return False
-        if self._mysql_conn is not None:
-            try:
-                self._mysql_conn.ping(reconnect=True)
-                return True
-            except Exception:
-                self._mysql_mark_error()
-        try:
-            self._mysql_conn = mysql_state_connection(self.cfg)
-            self._mysql_retry_after_ts = 0.0
-            return True
-        except Exception:
-            self._mysql_mark_error()
-            return False
-
-    @_task_store_serialized
-    def _mysql_query(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
-        if not self._mysql_available():
-            raise RuntimeError("mysql_unavailable")
-        assert self._mysql_conn is not None
-        try:
-            with self._mysql_conn.cursor() as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall() or []
-                return [dict(r) for r in rows if isinstance(r, dict)]
-        except Exception:
-            self._mysql_mark_error()
-            raise
-
-    @_task_store_serialized
-    def _mysql_exec(self, sql: str, params: tuple[object, ...] = ()) -> tuple[int, int]:
-        if not self._mysql_available():
-            raise RuntimeError("mysql_unavailable")
-        assert self._mysql_conn is not None
-        try:
-            with self._mysql_conn.cursor() as cur:
-                cur.execute(sql, params)
-                return int(cur.lastrowid or 0), int(cur.rowcount or 0)
-        except Exception:
-            self._mysql_mark_error()
-            raise
-
-    @_task_store_serialized
-    def _mysql_exec_many(self, sql: str, params: list[tuple[object, ...]]) -> int:
-        if not params:
-            return 0
-        if not self._mysql_available():
-            raise RuntimeError("mysql_unavailable")
-        assert self._mysql_conn is not None
-        try:
-            with self._mysql_conn.cursor() as cur:
-                cur.executemany(sql, params)
-                return int(cur.rowcount or 0)
-        except Exception:
-            self._mysql_mark_error()
-            raise
-
-    @_task_store_serialized
-    def _sqlite_prune_for_failover(self) -> None:
-        """In mysql mode keep only minimum local fallback footprint."""
-        if not self._mysql_mode:
-            return
-        try:
-            self.conn.execute("DELETE FROM tasks WHERE state!='running'")
-            self.conn.execute("DELETE FROM manual_requests WHERE status NOT IN ('pending','launched')")
-            self.conn.execute("DELETE FROM weight_cache")
-            # Keep only bounded current-state keys needed for failover. Logical
-            # issues use one overwritten key per instance, never an append-only
-            # journal in the legacy shadow.
-            self.conn.execute(
-                """
-                DELETE FROM runtime_sync
-                WHERE key NOT IN ('taskstore_mysql_migrated_v1', 'local_runtime', 'local_runtime_push_pending', 'local_runtime_accepted', 'local_runtime_metadata', 'mcc_runtime', 'mcc_runtime_metadata')
-                  AND key NOT LIKE 'logical_issues:v1:%'
-                """
-            )
-            self.conn.commit()
-        except Exception:
-            pass
-
-    @_task_store_serialized
-    def sync_sqlite_running_shadow(self) -> dict[str, int]:
-        """
-        Keep the local SQLite failover shadow aligned with MySQL running rows.
-
-        Signals and some local diagnostics read the SQLite shadow directly, so in
-        mysql_hybrid mode we periodically resync it from the authoritative MySQL
-        task table and drop orphaned/stale local rows.
-        """
-        stats = {"mysql_rows": 0, "sqlite_before": 0, "sqlite_after": 0, "replaced": 0}
-        if not self._mysql_mode:
-            return stats
-        tasks_table = self._mysql_tables.get("tasks", "")
-        if not tasks_table or not self._mysql_available():
-            return stats
-        try:
-            rows = self._mysql_query(
-                f"""
-                SELECT id, root, task_key, task_type, entity_id, command_str, pid, timeout_sec, attempts, manual_request_id, state, started_at
-                FROM `{tasks_table}`
-                WHERE host_name=%s AND state='running'
-                ORDER BY id ASC
-                """,
-                (self._node_id,),
-            )
-        except Exception:
-            return stats
-
-        try:
-            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM tasks").fetchone()
-            stats["sqlite_before"] = int(row["cnt"] if row else 0)
-            self.conn.execute("DELETE FROM tasks")
-            if rows:
-                self.conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO tasks(
-                      id, root, task_key, task_type, entity_id, command_str, pid, timeout_sec, attempts, manual_request_id, state, started_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    [
-                        (
-                            int(r.get("id") or 0),
-                            str(r.get("root") or ""),
-                            str(r.get("task_key") or ""),
-                            str(r.get("task_type") or ""),
-                            r.get("entity_id"),
-                            str(r.get("command_str") or ""),
-                            int(r.get("pid") or 0),
-                            int(r.get("timeout_sec") or 0),
-                            int(r.get("attempts") or 1),
-                            r.get("manual_request_id"),
-                            "running",
-                            float(r.get("started_at") or 0.0),
-                        )
-                        for r in rows
-                    ],
-                )
-            self.conn.commit()
-            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM tasks").fetchone()
-            stats["mysql_rows"] = len(rows)
-            stats["sqlite_after"] = int(row["cnt"] if row else 0)
-            stats["replaced"] = max(stats["sqlite_before"], stats["sqlite_after"])
-        except Exception:
-            try:
-                self.conn.rollback()
-            except Exception:
-                pass
-        return stats
-
-    @_task_store_serialized
-    def _migrate_sqlite_to_mysql_once(self) -> bool:
-        if not self._mysql_mode:
-            return False
-        marker = self.conn.execute(
-            "SELECT payload_json FROM runtime_sync WHERE key='taskstore_mysql_migrated_v1' LIMIT 1"
-        ).fetchone()
-        if marker:
-            raw = str(marker["payload_json"] or "")
-            try:
-                payload = json.loads(raw) if raw else {}
-            except Exception:
-                payload = {}
-            if str(payload.get("status") or "").strip().lower() == "ok":
-                return True
-        if not self._mysql_available():
-            return False
-
-        tasks_table = self._mysql_tables.get("tasks", "")
-        weight_table = self._mysql_tables.get("weight_cache", "")
-        runtime_table = self._mysql_tables.get("runtime_sync", "")
-        req_table = self._mysql_tables.get("manual_requests", "")
-        if not all([tasks_table, weight_table, runtime_table, req_table]):
-            return False
-
-        migrated = {"tasks": 0, "weights": 0, "runtime_sync": 0, "manual_requests": 0}
-        try:
-            # tasks
-            rows = self._sqlite_fetchall_dicts(
-                """
-                SELECT id, root, task_key, task_type, entity_id, command_str, pid, timeout_sec,
-                       attempts, manual_request_id, state, note, started_at, finished_at, rc
-                FROM tasks
-                ORDER BY id ASC
-                """
-            )
-            if rows:
-                self._mysql_exec_many(
-                    f"""
-                    INSERT INTO `{tasks_table}`(
-                      host_name, root, task_key, task_type, entity_id, command_str, pid, timeout_sec,
-                      attempts, manual_request_id, state, note, started_at, finished_at, rc
-                    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE
-                      host_name=VALUES(host_name),
-                      root=VALUES(root),
-                      task_key=VALUES(task_key),
-                      task_type=VALUES(task_type),
-                      entity_id=VALUES(entity_id),
-                      command_str=VALUES(command_str),
-                      pid=VALUES(pid),
-                      timeout_sec=VALUES(timeout_sec),
-                      attempts=VALUES(attempts),
-                      manual_request_id=VALUES(manual_request_id),
-                      state=VALUES(state),
-                      note=VALUES(note),
-                      started_at=VALUES(started_at),
-                      finished_at=VALUES(finished_at),
-                      rc=VALUES(rc)
-                    """,
-                    [
-                        (
-                            self._node_id,
-                            str(r["root"] or ""),
-                            str(r["task_key"] or ""),
-                            str(r["task_type"] or ""),
-                            r["entity_id"],
-                            str(r["command_str"] or ""),
-                            int(r["pid"] or 0),
-                            int(r["timeout_sec"] or 0),
-                            int(r["attempts"] or 1),
-                            r["manual_request_id"],
-                            str(r["state"] or ""),
-                            r.get("note"),
-                            float(r["started_at"] or 0.0),
-                            (float(r["finished_at"]) if r.get("finished_at") is not None else None),
-                            r.get("rc"),
-                        )
-                        for r in rows
-                    ],
-                )
-                migrated["tasks"] = len(rows)
-
-            # weight_cache
-            rows = self._sqlite_fetchall_dicts(
-                "SELECT kind, root, entity_id, weight, computed_at FROM weight_cache"
-            )
-            if rows:
-                self._mysql_exec_many(
-                    f"""
-                    INSERT INTO `{weight_table}`(host_name, kind, root, entity_id, weight, computed_at)
-                    VALUES(%s,%s,%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE
-                      weight=VALUES(weight),
-                      computed_at=VALUES(computed_at)
-                    """,
-                    [
-                        (
-                            self._node_id,
-                            str(r["kind"] or ""),
-                            str(r["root"] or ""),
-                            int(r["entity_id"] or 0),
-                            float(r["weight"] or 0.0),
-                            float(r["computed_at"] or 0.0),
-                        )
-                        for r in rows
-                    ],
-                )
-                migrated["weights"] = len(rows)
-
-            # runtime_sync
-            rows = self._sqlite_fetchall_dicts("SELECT key, payload_json, updated_at FROM runtime_sync")
-            if rows:
-                self._mysql_exec_many(
-                    f"""
-                    INSERT INTO `{runtime_table}`(host_name, `key`, payload_json, updated_at)
-                    VALUES(%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE
-                      payload_json=VALUES(payload_json),
-                      updated_at=VALUES(updated_at)
-                    """,
-                    [
-                        (
-                            self._node_id,
-                            str(r["key"] or ""),
-                            str(r["payload_json"] or "{}"),
-                            float(r["updated_at"] or time.time()),
-                        )
-                        for r in rows
-                    ],
-                )
-                migrated["runtime_sync"] = len(rows)
-
-            # manual_requests
-            rows = self._sqlite_fetchall_dicts(
-                """
-                SELECT id, root, task_type, entity_id, command_str, timeout_sec, status,
-                       note, task_key, requested_at, launched_at, finished_at
-                FROM manual_requests
-                ORDER BY id ASC
-                """
-            )
-            if rows:
-                self._mysql_exec_many(
-                    f"""
-                    INSERT INTO `{req_table}`(
-                      host_name, root, task_type, entity_id, command_str, timeout_sec, status,
-                      note, task_key, requested_at, launched_at, finished_at
-                    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE
-                      host_name=VALUES(host_name),
-                      root=VALUES(root),
-                      task_type=VALUES(task_type),
-                      entity_id=VALUES(entity_id),
-                      command_str=VALUES(command_str),
-                      timeout_sec=VALUES(timeout_sec),
-                      status=VALUES(status),
-                      note=VALUES(note),
-                      task_key=VALUES(task_key),
-                      requested_at=VALUES(requested_at),
-                      launched_at=VALUES(launched_at),
-                      finished_at=VALUES(finished_at)
-                    """,
-                    [
-                        (
-                            self._node_id,
-                            str(r["root"] or ""),
-                            str(r["task_type"] or ""),
-                            r["entity_id"],
-                            str(r["command_str"] or ""),
-                            int(r["timeout_sec"] or 0),
-                            str(r["status"] or "pending"),
-                            r.get("note"),
-                            r.get("task_key"),
-                            float(r["requested_at"] or 0.0),
-                            (float(r["launched_at"]) if r.get("launched_at") is not None else None),
-                            (float(r["finished_at"]) if r.get("finished_at") is not None else None),
-                        )
-                        for r in rows
-                    ],
-                )
-                migrated["manual_requests"] = len(rows)
-
-            self.conn.execute(
-                """
-                INSERT INTO runtime_sync(key, payload_json, updated_at)
-                VALUES(?,?,?)
-                ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
-                """,
-                (
-                    "taskstore_mysql_migrated_v1",
-                    json.dumps(
-                        {"status": "ok", "migrated": migrated, "at": int(time.time())},
-                        ensure_ascii=False,
-                    ),
-                    time.time(),
-                ),
-            )
-            self.conn.commit()
-        except Exception as e:
-            self.conn.execute(
-                """
-                INSERT INTO runtime_sync(key, payload_json, updated_at)
-                VALUES(?,?,?)
-                ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
-                """,
-                (
-                    "taskstore_mysql_migrated_v1",
-                    json.dumps(
-                        {"status": "error", "error": str(e), "at": int(time.time())},
-                        ensure_ascii=False,
-                    ),
-                    time.time(),
-                ),
-            )
-            self.conn.commit()
-            return False
-        return True
-
-    @_task_store_serialized
-    def mark_old_running_lost(self) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    self._mysql_exec(
-                        f"""
-                        UPDATE `{tasks_table}`
-                        SET state='lost', note=%s, finished_at=%s
-                        WHERE host_name=%s AND state='running'
-                        """,
-                        ("daemon_restart", now, self._node_id),
-                    )
-                except Exception:
-                    pass
-        self.conn.execute(
-            "UPDATE tasks SET state='lost', note='daemon_restart', finished_at=? WHERE state='running'",
-            (now,),
-        )
-        self.conn.commit()
-
-    @_task_store_serialized
-    def add_running(self, task: RunningTask) -> int:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    row_id, _ = self._mysql_exec(
-                        f"""
-                        INSERT INTO `{tasks_table}`(
-                          host_name, root, task_key, task_type, entity_id, command_str, pid, timeout_sec, attempts, manual_request_id, state, started_at
-                        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                        """,
-                        (
-                            self._node_id,
-                            task.root,
-                            task.task_key,
-                            task.task_type,
-                            task.entity_id,
-                            task.command_str,
-                            task.pid,
-                            task.timeout_sec,
-                            task.attempts,
-                            task.manual_request_id,
-                            "running",
-                            task.started_at,
-                        ),
-                    )
-                    # Minimal failover shadow (running rows only).
-                    self.conn.execute(
-                        """
-                        INSERT OR REPLACE INTO tasks(
-                          id, root, task_key, task_type, entity_id, command_str, pid, timeout_sec, attempts, manual_request_id, state, started_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                        """,
-                        (
-                            int(row_id),
-                            task.root,
-                            task.task_key,
-                            task.task_type,
-                            task.entity_id,
-                            task.command_str,
-                            task.pid,
-                            task.timeout_sec,
-                            task.attempts,
-                            task.manual_request_id,
-                            "running",
-                            task.started_at,
-                        ),
-                    )
-                    self.conn.commit()
-                    return int(row_id)
-                except Exception:
-                    pass
-
-        return super().add_running(task)
-
-    @_task_store_serialized
-    def finish(self, row_id: int, state: str, rc: int | None, note: str | None) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    _, changed = self._mysql_exec(
-                        f"""
-                        UPDATE `{tasks_table}`
-                        SET state=%s, rc=%s, note=%s, finished_at=%s
-                        WHERE id=%s AND host_name=%s
-                        """,
-                        (state, rc, note, now, int(row_id), self._node_id),
-                    )
-                    if int(changed) > 0:
-                        # Keep SQLite tiny in mysql mode: running failover only.
-                        self.conn.execute("DELETE FROM tasks WHERE id=?", (int(row_id),))
-                        self.conn.commit()
-                        return
-                except Exception:
-                    pass
-
-        super().finish(row_id, state, rc, note, finished_at=now)
-
-    @_task_store_serialized
-    def running_rows(self) -> list[dict[str, object]]:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    return self._mysql_query(
-                        f"SELECT * FROM `{tasks_table}` WHERE host_name=%s AND state='running' ORDER BY id ASC",
-                        (self._node_id,),
-                    )
-                except Exception:
-                    pass
-        return super().running_rows()
-
-    @_task_store_serialized
-    def running_rows_for_root(self, root: str) -> list[dict[str, object]]:
-        """Return running TaskStore rows for one root without a host-wide scan."""
-
-        root_value = str(root or "").strip()
-        if not root_value:
-            return []
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    return self._mysql_query(
-                        f"SELECT * FROM `{tasks_table}` "
-                        "WHERE host_name=%s AND root=%s AND state='running' ORDER BY id ASC",
-                        (self._node_id, root_value),
-                    )
-                except Exception:
-                    pass
-        return super().running_rows_for_root(root_value)
-
-    @_task_store_serialized
-    def running_count(self) -> int:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"SELECT COUNT(*) AS cnt FROM `{tasks_table}` WHERE host_name=%s AND state='running'",
-                        (self._node_id,),
-                    )
-                    return int((rows[0].get("cnt") if rows else 0) or 0)
-                except Exception:
-                    pass
-        return super().running_count()
-
-    @_task_store_serialized
-    def running_task_summaries(self) -> list[dict[str, object]]:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    return self._mysql_query(
-                        f"""
-                        SELECT id, root, task_type, entity_id, pid, command_str
-                        FROM `{tasks_table}`
-                        WHERE host_name=%s AND state='running'
-                        ORDER BY id ASC
-                        """,
-                        (self._node_id,),
-                    )
-                except Exception:
-                    pass
-        return super().running_task_summaries()
-
-    @_task_store_serialized
-    def has_running_task_key(self, task_key: str) -> bool:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"""
-                        SELECT 1 AS present
-                        FROM `{tasks_table}`
-                        WHERE host_name=%s AND state='running' AND task_key=%s
-                        LIMIT 1
-                        """,
-                        (self._node_id, str(task_key)),
-                    )
-                    return bool(rows)
-                except Exception:
-                    pass
-        return super().has_running_task_key(task_key)
-
-    @_task_store_serialized
-    def last_task_started_at(self, task_key: str) -> float:
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"""
-                        SELECT MAX(started_at) AS started_at
-                        FROM `{tasks_table}`
-                        WHERE host_name=%s AND task_key=%s
-                        """,
-                        (self._node_id, str(task_key)),
-                    )
-                    return float((rows[0].get("started_at") if rows else 0.0) or 0.0)
-                except Exception:
-                    pass
-        return super().last_task_started_at(task_key)
-
-    @_task_store_serialized
-    def recent_task_problem_counts(
-        self,
-        *,
-        root: str,
-        task_type: str,
-        since_sec: int,
-        states: tuple[str, ...] = ("failed", "timeout", "lost"),
-    ) -> dict[int, int]:
-        cutoff = time.time() - float(max(60, int(since_sec)))
-        wanted_states = tuple(str(s or "").strip().lower() for s in states if str(s or "").strip())
-        if not wanted_states:
-            return {}
-
-        out: dict[int, int] = {}
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    placeholders = ",".join(["%s"] * len(wanted_states))
-                    rows = self._mysql_query(
-                        f"""
-                        SELECT entity_id, COUNT(*) AS cnt
-                        FROM `{tasks_table}`
-                        WHERE host_name=%s
-                          AND root=%s
-                          AND task_type=%s
-                          AND entity_id IS NOT NULL
-                          AND state IN ({placeholders})
-                          AND COALESCE(finished_at, started_at) >= %s
-                        GROUP BY entity_id
-                        """,
-                        (self._node_id, str(root), str(task_type), *wanted_states, cutoff),
-                    )
-                    for row in rows:
-                        try:
-                            eid = int(row.get("entity_id") or 0)
-                            cnt = int(row.get("cnt") or 0)
-                        except Exception:
-                            continue
-                        if eid > 0 and cnt > 0:
-                            out[eid] = cnt
-                    return out
-                except Exception:
-                    pass
-
-        placeholders = ",".join(["?"] * len(wanted_states))
-        rows = self._sqlite_fetchall_dicts(
-            f"""
-            SELECT entity_id, COUNT(*) AS cnt
-            FROM tasks
-            WHERE root=?
-              AND task_type=?
-              AND entity_id IS NOT NULL
-              AND state IN ({placeholders})
-              AND COALESCE(finished_at, started_at) >= ?
-            GROUP BY entity_id
-            """,
-            (str(root), str(task_type), *wanted_states, cutoff),
-        )
-        for row in rows:
-            try:
-                eid = int(row.get("entity_id") or 0)
-                cnt = int(row.get("cnt") or 0)
-            except Exception:
-                continue
-            if eid > 0 and cnt > 0:
-                out[eid] = cnt
-        return out
-
-    @_task_store_serialized
-    def recent_task_duration_stats(
-        self,
-        *,
-        root: str,
-        task_type: str,
-        since_sec: int,
-        min_duration_sec: int = 0,
-    ) -> dict[int, dict[str, object]]:
-        cutoff = time.time() - float(max(60, int(since_sec)))
-        min_duration = max(0.0, float(min_duration_sec or 0))
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"""
-                        SELECT entity_id, started_at, finished_at
-                        FROM `{tasks_table}`
-                        WHERE host_name=%s
-                          AND root=%s
-                          AND task_type=%s
-                          AND entity_id IS NOT NULL
-                          AND state='done'
-                          AND COALESCE(rc, 0)=0
-                          AND started_at IS NOT NULL
-                          AND finished_at IS NOT NULL
-                          AND finished_at >= %s
-                        ORDER BY finished_at ASC
-                        """,
-                        (self._node_id, str(root), str(task_type), cutoff),
-                    )
-                    return self._aggregate_task_duration_rows(rows, min_duration=min_duration)
-                except Exception:
-                    pass
-
-        rows = self._sqlite_fetchall_dicts(
-            """
-            SELECT entity_id, started_at, finished_at
-            FROM tasks
-            WHERE root=?
-              AND task_type=?
-              AND entity_id IS NOT NULL
-              AND state='done'
-              AND COALESCE(rc, 0)=0
-              AND started_at IS NOT NULL
-              AND finished_at IS NOT NULL
-              AND finished_at >= ?
-            ORDER BY finished_at ASC
-            """,
-            (str(root), str(task_type), cutoff),
-        )
-        return self._aggregate_task_duration_rows(rows, min_duration=min_duration)
-
-    @staticmethod
-    def _aggregate_task_duration_rows(
-        rows: list[dict[str, object]],
-        *,
-        min_duration: float,
-    ) -> dict[int, dict[str, object]]:
-        out: dict[int, dict[str, object]] = {}
-        for row in rows:
-            try:
-                eid = int(row.get("entity_id") or 0)
-                started = float(row.get("started_at") or 0.0)
-                finished = float(row.get("finished_at") or 0.0)
-            except Exception:
-                continue
-            if eid <= 0 or started <= 0 or finished <= 0:
-                continue
-            duration = max(0.0, finished - started)
-            if duration < min_duration:
-                continue
-            stats = out.setdefault(
-                eid,
-                {
-                    "success_count": 0,
-                    "max_duration_sec": 0.0,
-                    "last_duration_sec": 0.0,
-                    "last_finished_at": 0.0,
-                },
-            )
-            stats["success_count"] = int(stats.get("success_count") or 0) + 1
-            stats["max_duration_sec"] = max(float(stats.get("max_duration_sec") or 0.0), duration)
-            if finished >= float(stats.get("last_finished_at") or 0.0):
-                stats["last_duration_sec"] = duration
-                stats["last_finished_at"] = finished
-        return out
-
-    @_task_store_serialized
-    def get_weights(self, kind: str, root: str, max_age_sec: int) -> dict[int, float]:
-        min_ts = time.time() - max(1, max_age_sec)
-        out: dict[int, float] = {}
-        if self._mysql_mode:
-            table = self._mysql_tables.get("weight_cache", "")
-            if table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"""
-                        SELECT entity_id, weight
-                        FROM `{table}`
-                        WHERE host_name=%s AND kind=%s AND root=%s AND computed_at>=%s
-                        """,
-                        (self._node_id, kind, root, min_ts),
-                    )
-                    for row in rows:
-                        out[int(row["entity_id"])] = float(row["weight"])
-                    return out
-                except Exception:
-                    pass
-
-        cur = self.conn.execute(
-            "SELECT entity_id, weight FROM weight_cache WHERE kind=? AND root=? AND computed_at>=?",
-            (kind, root, min_ts),
-        )
-        for row in cur.fetchall():
-            out[int(row["entity_id"])] = float(row["weight"])
-        return out
-
-    @_task_store_serialized
-    def put_weights(self, kind: str, root: str, weights: dict[int, float]) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            table = self._mysql_tables.get("weight_cache", "")
-            if table and self._mysql_available():
-                try:
-                    self._mysql_exec(
-                        f"DELETE FROM `{table}` WHERE host_name=%s AND kind=%s AND root=%s",
-                        (self._node_id, kind, root),
-                    )
-                    params = [(self._node_id, kind, root, int(eid), float(w), now) for eid, w in weights.items()]
-                    if params:
-                        self._mysql_exec_many(
-                            f"""
-                            INSERT INTO `{table}`(host_name, kind, root, entity_id, weight, computed_at)
-                            VALUES(%s,%s,%s,%s,%s,%s)
-                            """,
-                            params,
-                        )
-                    # Not required in mysql mode; keep sqlite cache small.
-                    self.conn.execute("DELETE FROM weight_cache WHERE kind=? AND root=?", (kind, root))
-                    self.conn.commit()
-                    return
-                except Exception:
-                    pass
-
-        self.conn.execute("DELETE FROM weight_cache WHERE kind=? AND root=?", (kind, root))
-        self.conn.executemany(
-            "INSERT INTO weight_cache(kind, root, entity_id, weight, computed_at) VALUES(?,?,?,?,?)",
-            [(kind, root, int(eid), float(w), now) for eid, w in weights.items()],
-        )
-        self.conn.commit()
-
-    @_task_store_serialized
-    def compact_tasks(
-        self,
-        *,
-        now_ts: float,
-        keep_days: int,
-        max_rows: int,
-        run_vacuum: bool,
-        archive_enabled: bool = True,
-        archive_dir: str = "/opt/mcd/var/task-history",
-        archive_keep_days: int = 14,
-    ) -> tuple[int, int, bool]:
-        """Compact historical task rows (non-running only).
-
-        Returns: (deleted_rows, remaining_non_running_rows, vacuum_done)
-        """
-        deleted_rows = 0
-        keep_days = max(0, int(keep_days))
-        max_rows = max(0, int(max_rows))
-        archive_keep_days = max(1, int(archive_keep_days))
-
-        def _prune_task_archives() -> None:
-            if not archive_enabled:
-                return
-            base = Path(archive_dir)
-            if not base.exists():
-                return
-            cutoff = float(now_ts) - (float(archive_keep_days) * 86400.0)
-            for item in base.glob("tasks-*.jsonl.gz"):
-                try:
-                    if item.stat().st_mtime < cutoff:
-                        item.unlink()
-                except Exception:
-                    continue
-
-        def _archive_rows(rows_iter: object) -> int:
-            if not archive_enabled:
-                return 0
-            try:
-                base = Path(archive_dir)
-                base.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.fromtimestamp(float(now_ts), tz=timezone.utc).strftime("%Y%m%d-%H%M%S")
-                target = base / f"tasks-{stamp}.jsonl.gz"
-                written = 0
-                with gzip.open(target, "at", encoding="utf-8") as fh:
-                    for row in rows_iter:  # type: ignore[union-attr]
-                        fh.write(json.dumps(dict(row), ensure_ascii=False, sort_keys=True) + "\n")
-                        written += 1
-                if written == 0:
-                    try:
-                        target.unlink()
-                    except Exception:
-                        pass
-                return written
-            except Exception as e:
-                logging.warning("tasks archive failed: %s", e)
-                return 0
-
-        def _archive_sqlite_rows(where_sql: str, params: tuple[object, ...]) -> int:
-            if not archive_enabled:
-                return 0
-            rows = self.conn.execute(
-                f"""
-                SELECT id, root, task_key, task_type, entity_id, command_str,
-                       pid, timeout_sec, attempts, state, note, started_at,
-                       finished_at, rc, manual_request_id
-                FROM tasks
-                WHERE {where_sql}
-                ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                """,
-                params,
-            )
-            return _archive_rows(rows)
-
-        def _archive_mysql_rows(tasks_table: str, where_sql: str, params: tuple[object, ...]) -> int:
-            if not archive_enabled or not tasks_table:
-                return 0
-            try:
-                rows = self._mysql_query(
-                    f"""
-                    SELECT id, host_name, root, task_key, task_type, entity_id,
-                           command_str, pid, timeout_sec, attempts, state, note,
-                           started_at, finished_at, rc, manual_request_id
-                    FROM `{tasks_table}`
-                    WHERE host_name=%s AND {where_sql}
-                    ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                    """,
-                    (self._node_id, *params),
-                )
-                return _archive_rows(rows)
-            except Exception as e:
-                logging.warning("tasks mysql archive failed: %s", e)
-                return 0
-
-        if self._mysql_mode:
-            tasks_table = self._mysql_tables.get("tasks", "")
-            if tasks_table and self._mysql_available():
-                try:
-                    if keep_days > 0:
-                        cutoff = float(now_ts) - (float(keep_days) * 86400.0)
-                        _archive_mysql_rows(
-                            tasks_table,
-                            "state!='running' AND COALESCE(finished_at, started_at) < %s",
-                            (cutoff,),
-                        )
-                        _, cnt = self._mysql_exec(
-                            f"""
-                            DELETE FROM `{tasks_table}`
-                            WHERE host_name=%s AND state!='running' AND COALESCE(finished_at, started_at) < %s
-                            """,
-                            (self._node_id, cutoff),
-                        )
-                        deleted_rows += int(cnt)
-
-                    rows = self._mysql_query(
-                        f"SELECT COUNT(*) AS cnt FROM `{tasks_table}` WHERE host_name=%s AND state!='running'",
-                        (self._node_id,),
-                    )
-                    non_running = int((rows[0].get("cnt") if rows else 0) or 0)
-                    if max_rows > 0 and non_running > max_rows:
-                        overflow = non_running - max_rows
-                        _archive_mysql_rows(
-                            tasks_table,
-                            """
-                            id IN (
-                              SELECT id FROM (
-                                SELECT id
-                                FROM `{tasks_table}`
-                                WHERE host_name=%s AND state!='running'
-                                ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                                LIMIT %s
-                              ) t
-                            )
-                            """.replace("{tasks_table}", tasks_table),
-                            (self._node_id, overflow),
-                        )
-                        _, cnt = self._mysql_exec(
-                            f"""
-                            DELETE FROM `{tasks_table}`
-                            WHERE id IN (
-                              SELECT id FROM (
-                                SELECT id
-                                FROM `{tasks_table}`
-                                WHERE host_name=%s AND state!='running'
-                                ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                                LIMIT %s
-                              ) t
-                            )
-                            """,
-                            (self._node_id, overflow),
-                        )
-                        deleted_rows += int(cnt)
-                        rows = self._mysql_query(
-                            f"SELECT COUNT(*) AS cnt FROM `{tasks_table}` WHERE host_name=%s AND state!='running'",
-                            (self._node_id,),
-                        )
-                        non_running = int((rows[0].get("cnt") if rows else 0) or 0)
-
-                    # Keep sqlite fallback minimal (running only) in mysql mode.
-                    _archive_sqlite_rows("state!='running'", ())
-                    self.conn.execute("DELETE FROM tasks WHERE state!='running'")
-                    self.conn.commit()
-                    _prune_task_archives()
-                    return deleted_rows, non_running, False
-                except Exception:
-                    pass
-
-        if keep_days > 0:
-            cutoff = float(now_ts) - (float(keep_days) * 86400.0)
-            _archive_sqlite_rows("state!='running' AND COALESCE(finished_at, started_at) < ?", (cutoff,))
-            cur = self.conn.execute(
-                "DELETE FROM tasks WHERE state!='running' AND COALESCE(finished_at, started_at) < ?",
-                (cutoff,),
-            )
-            deleted_rows += int(cur.rowcount or 0)
-
-        row = self.conn.execute("SELECT COUNT(*) AS cnt FROM tasks WHERE state!='running'").fetchone()
-        non_running = int(row["cnt"] if row else 0)
-        if max_rows > 0 and non_running > max_rows:
-            overflow = non_running - max_rows
-            _archive_sqlite_rows(
-                """
-                id IN (
-                  SELECT id
-                  FROM tasks
-                  WHERE state!='running'
-                  ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                  LIMIT ?
-                )
-                """,
-                (overflow,),
-            )
-            cur = self.conn.execute(
-                """
-                DELETE FROM tasks
-                WHERE id IN (
-                  SELECT id
-                  FROM tasks
-                  WHERE state!='running'
-                  ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                  LIMIT ?
-                )
-                """,
-                (overflow,),
-            )
-            deleted_rows += int(cur.rowcount or 0)
-            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM tasks WHERE state!='running'").fetchone()
-            non_running = int(row["cnt"] if row else 0)
-
-        self.conn.commit()
-
-        vacuum_done = False
-        if run_vacuum and deleted_rows > 0:
-            self.conn.execute("VACUUM")
-            vacuum_done = True
-
-        _prune_task_archives()
-
-        return deleted_rows, non_running, vacuum_done
-
-    @_task_store_serialized
-    def task_lifecycle(
-        self,
-        *,
-        now_ts: float,
-        min_age_sec: int,
-        archive_dir: str,
-        admission_dir: str,
-        dry_run: bool,
-        states: tuple[str, ...] = ("done", "failed", "timeout", "lost", "skipped", "cancelled"),
-    ) -> dict[str, object]:
-        """Preview/apply safe archival of old terminal task receipts.
-
-        Running rows and rows whose execution lock is currently held are
-        preserved.  The lock directory contains persistent inode names, so
-        existence alone is not treated as activity; POSIX flock probing keeps
-        stale lock files from blocking cleanup forever and fails closed when a
-        lock cannot be inspected.
-        """
-
-        wanted_states = tuple(
-            dict.fromkeys(str(state or "").strip().lower() for state in states if str(state or "").strip())
-        )
-        if not wanted_states:
-            wanted_states = ("done", "failed", "timeout", "lost", "skipped", "cancelled")
-        now = float(now_ts)
-        cutoff = now - max(0.0, float(min_age_sec))
-        running_rows = self.running_rows()
-        running_ids = sorted(int(row.get("id") or 0) for row in running_rows if int(row.get("id") or 0) > 0)
-
-        def _fetch_rows() -> list[dict[str, object]]:
-            placeholders = ",".join(["%s"] * len(wanted_states))
-            if self._mysql_mode:
-                table = self._mysql_tables.get("tasks", "")
-                if table and self._mysql_available():
-                    try:
-                        return self._mysql_query(
-                            f"""
-                            SELECT id, host_name, root, task_key, task_type, entity_id,
-                                   command_str, pid, timeout_sec, attempts, state, note,
-                                   started_at, finished_at, rc, manual_request_id
-                            FROM `{table}`
-                            WHERE host_name=%s
-                              AND state IN ({placeholders})
-                              AND COALESCE(finished_at, started_at) < %s
-                            ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                            """,
-                            (self._node_id, *wanted_states, cutoff),
-                        )
-                    except Exception:
-                        pass
-            sqlite_placeholders = ",".join(["?"] * len(wanted_states))
-            return self._sqlite_fetchall_dicts(
-                f"""
-                SELECT id, root, task_key, task_type, entity_id, command_str,
-                       pid, timeout_sec, attempts, state, note, started_at,
-                       finished_at, rc, manual_request_id
-                FROM tasks
-                WHERE state IN ({sqlite_placeholders})
-                  AND COALESCE(finished_at, started_at) < ?
-                ORDER BY COALESCE(finished_at, started_at) ASC, id ASC
-                """,
-                (*wanted_states, cutoff),
-            )
-
-        def _lock_held(task_key: str) -> bool:
-            digest = hashlib.sha256(str(task_key).encode("utf-8")).hexdigest()
-            path = Path(admission_dir) / f"{digest}.lock"
-            if not path.exists():
-                return False
-            if fcntl is None:
-                return True
-            try:
-                with path.open("a+") as handle:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                return False
-            except BlockingIOError:
-                return True
-            except OSError:
-                return True
-
-        rows = _fetch_rows()
-        protected_rows: list[dict[str, object]] = []
-        candidate_rows: list[dict[str, object]] = []
-        for row in rows:
-            if _lock_held(str(row.get("task_key") or "")):
-                protected_rows.append(row)
-            else:
-                candidate_rows.append(row)
-
-        candidate_ids = [int(row.get("id") or 0) for row in candidate_rows if int(row.get("id") or 0) > 0]
-        protected_ids = [int(row.get("id") or 0) for row in protected_rows if int(row.get("id") or 0) > 0]
-        dead_letter_states = {"failed", "timeout", "lost"}
-        dead_letter_ids = [
-            int(row.get("id") or 0)
-            for row in candidate_rows
-            if int(row.get("id") or 0) > 0 and str(row.get("state") or "").strip().lower() in dead_letter_states
-        ]
-        preserved_by_state: dict[str, list[int]] = {"running": list(running_ids)}
-        for row in protected_rows:
-            state = str(row.get("state") or "unknown").strip().lower() or "unknown"
-            preserved_by_state.setdefault(state, []).append(int(row.get("id") or 0))
-
-        result: dict[str, object] = {
-            "phase": "dry_run" if dry_run else "apply",
-            "cutoff_ts": cutoff,
-            "candidate_ids": candidate_ids,
-            "deleted_ids": [],
-            "protected_ids": protected_ids,
-            "dead_letter_ids": dead_letter_ids,
-            "running_ids": running_ids,
-            "preserved_by_state": preserved_by_state,
-            "archive_path": "",
-            "admission_dir": str(admission_dir),
-        }
-        if dry_run or not candidate_rows:
-            return result
-
-        archive_root = Path(archive_dir)
-        archive_root.mkdir(parents=True, exist_ok=True)
-        archive_path = archive_root / f"tasks-lifecycle-{time.time_ns()}.jsonl.gz"
-        try:
-            with gzip.open(archive_path, "wt", encoding="utf-8") as handle:
-                for row in candidate_rows:
-                    handle.write(json.dumps(dict(row), ensure_ascii=False, sort_keys=True) + "\n")
-        except Exception:
-            archive_path.unlink(missing_ok=True)
-            raise
-
-        deleted_ids: list[int] = []
-        if self._mysql_mode:
-            table = self._mysql_tables.get("tasks", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders = ",".join(["%s"] * len(candidate_ids))
-                    self._mysql_exec(
-                        f"DELETE FROM `{table}` WHERE host_name=%s AND id IN ({placeholders})",
-                        (self._node_id, *candidate_ids),
-                    )
-                    deleted_ids = list(candidate_ids)
-                except Exception:
-                    deleted_ids = []
-        if not deleted_ids:
-            placeholders = ",".join(["?"] * len(candidate_ids))
-            self.conn.execute(f"DELETE FROM tasks WHERE id IN ({placeholders})", tuple(candidate_ids))
-            self.conn.commit()
-            deleted_ids = list(candidate_ids)
-        result["phase"] = "applied"
-        result["deleted_ids"] = deleted_ids
-        result["archive_path"] = str(archive_path)
-        return result
-
-    @_task_store_serialized
-    def purge_failed_tasks(
-        self,
-        *,
-        admission_dir: str,
-        dry_run: bool,
-        expected_candidate_ids: list[object] | None = None,
-    ) -> dict[str, object]:
-        """Compatibility operation for explicitly purging failure receipts."""
-
-        archive_dir = str(getattr(self.cfg, "tasks_archive_dir", "/opt/mcd/var/task-history"))
-        preview = self.task_lifecycle(
-            now_ts=time.time(),
-            min_age_sec=0,
-            archive_dir=archive_dir,
-            admission_dir=admission_dir,
-            dry_run=True,
-            states=("failed", "timeout", "lost"),
-        )
-        if dry_run:
-            return preview
-        actual = sorted(int(value) for value in preview.get("candidate_ids", []) if int(value) > 0)
-        expected = sorted(
-            int(value) for value in (expected_candidate_ids or []) if str(value).strip().isdigit() and int(value) > 0
-        )
-        if expected_candidate_ids is not None and expected != actual:
-            preview["phase"] = "preflight_changed"
-            preview["reason"] = "candidate_ids_changed"
-            return preview
-        return self.task_lifecycle(
-            now_ts=time.time(),
-            min_age_sec=0,
-            archive_dir=archive_dir,
-            admission_dir=admission_dir,
-            dry_run=False,
-            states=("failed", "timeout", "lost"),
-        )
-
-    @_task_store_serialized
-    def put_runtime_sync(self, key: str, payload: dict[str, object]) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            table = self._mysql_tables.get("runtime_sync", "")
-            if table and self._mysql_available():
-                try:
-                    self._mysql_exec(
-                        f"""
-                        INSERT INTO `{table}`(host_name, `key`, payload_json, updated_at)
-                        VALUES(%s,%s,%s,%s)
-                        ON DUPLICATE KEY UPDATE payload_json=VALUES(payload_json), updated_at=VALUES(updated_at)
-                        """,
-                        (self._node_id, str(key), json.dumps(payload, ensure_ascii=False), now),
-                    )
-                except Exception:
-                    pass
-        super().put_runtime_sync(key, payload, updated_at=now)
-
-    @_task_store_serialized
-    def get_runtime_sync(self, key: str) -> dict[str, object] | None:
-        if self._mysql_mode:
-            table = self._mysql_tables.get("runtime_sync", "")
-            if table and self._mysql_available():
-                try:
-                    rows = self._mysql_query(
-                        f"SELECT payload_json FROM `{table}` WHERE host_name=%s AND `key`=%s LIMIT 1",
-                        (self._node_id, str(key)),
-                    )
-                    if rows:
-                        raw = str(rows[0].get("payload_json") or "").strip()
-                        if raw:
-                            payload = json.loads(raw)
-                            if isinstance(payload, dict):
-                                return payload
-                except Exception:
-                    pass
-        return super().get_runtime_sync(key)
-
-    @_task_store_serialized
-    def delete_runtime_sync(self, keys: list[str]) -> int:
-        clean = list(dict.fromkeys(str(key or "").strip() for key in keys if str(key or "").strip()))
-        if not clean:
-            return 0
-        if self._mysql_mode:
-            table = self._mysql_tables.get("runtime_sync", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders = ",".join(["%s"] * len(clean))
-                    self._mysql_exec(
-                        f"DELETE FROM `{table}` WHERE host_name=%s AND `key` IN ({placeholders})",
-                        (self._node_id, *clean),
-                    )
-                except Exception:
-                    pass
-        placeholders = ",".join(["?"] * len(clean))
-        cur = self.conn.execute(
-            f"DELETE FROM runtime_sync WHERE key IN ({placeholders})",
-            tuple(clean),
-        )
-        self.conn.commit()
-        return int(cur.rowcount or 0)
-
-    @_task_store_serialized
-    def list_runtime_sync(self, prefix: str = "") -> list[tuple[str, dict[str, object]]]:
-        key_prefix = str(prefix or "")
-        out: dict[str, dict[str, object]] = {}
-
-        def _add_rows(rows: list[dict[str, object]] | list[sqlite3.Row]) -> None:
-            for row in rows:
-                try:
-                    key = str(row["key"] or "")
-                    raw = str(row["payload_json"] or "").strip()
-                except Exception:
-                    continue
-                if not key or not raw:
-                    continue
-                try:
-                    payload = json.loads(raw)
-                except Exception:
-                    continue
-                if isinstance(payload, dict):
-                    out[key] = payload
-
-        if self._mysql_mode:
-            table = self._mysql_tables.get("runtime_sync", "")
-            if table and self._mysql_available():
-                try:
-                    if key_prefix:
-                        rows = self._mysql_query(
-                            f"SELECT `key`, payload_json FROM `{table}` WHERE host_name=%s AND `key` LIKE %s",
-                            (self._node_id, f"{key_prefix}%"),
-                        )
-                    else:
-                        rows = self._mysql_query(
-                            f"SELECT `key`, payload_json FROM `{table}` WHERE host_name=%s",
-                            (self._node_id,),
-                        )
-                    _add_rows(rows)
-                except Exception:
-                    pass
-
-        try:
-            if key_prefix:
-                rows = self.conn.execute(
-                    "SELECT key, payload_json FROM runtime_sync WHERE key LIKE ?",
-                    (f"{key_prefix}%",),
-                ).fetchall()
-            else:
-                rows = self.conn.execute("SELECT key, payload_json FROM runtime_sync").fetchall()
-            _add_rows(rows)
-        except Exception:
-            pass
-
-        return sorted(out.items())
-
-    @_task_store_serialized
-    def enqueue_manual_request(
-        self,
-        *,
-        root: str,
-        task_type: str,
-        entity_id: int | None,
-        command_str: str,
-        timeout_sec: int,
-        target_host_name: str | None = None,
-        request_key: str | None = None,
-        request_instance_uid: str | None = None,
-    ) -> int:
-        now = time.time()
-        if request_key is not None:
-            if self._mysql_mode or target_host_name is not None or not request_instance_uid:
-                raise ValueError("manual_request_binding_unsupported")
-            return self.enqueue_bound_request(
-                root=root, task_type=task_type, entity_id=entity_id,
-                command_str=command_str, timeout_sec=timeout_sec, subject_id=request_instance_uid,
-                request_key=request_key, requested_at=now,
-            )
-        target_host = str(target_host_name or self._node_id).strip() or self._node_id
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    req_id, _ = self._mysql_exec(
-                        f"""
-                        INSERT INTO `{table}`(
-                          host_name, root, task_type, entity_id, command_str, timeout_sec, status, requested_at
-                        ) VALUES(%s,%s,%s,%s,%s,%s,'pending',%s)
-                        """,
-                        (target_host, str(root), str(task_type), entity_id, str(command_str), int(timeout_sec), now),
-                    )
-                    if self._is_local_host_alias(target_host):
-                        self.conn.execute(
-                            """
-                            INSERT OR REPLACE INTO manual_requests(
-                              id, root, task_type, entity_id, command_str, timeout_sec, status, requested_at
-                            ) VALUES(?,?,?,?,?,?,?,?)
-                            """,
-                            (
-                                int(req_id),
-                                str(root),
-                                str(task_type),
-                                entity_id,
-                                str(command_str),
-                                int(timeout_sec),
-                                "pending",
-                                now,
-                            ),
-                        )
-                        self.conn.commit()
-                    return int(req_id)
-                except Exception:
-                    pass
-
-        cur = self.conn.execute(
-            """
-            INSERT INTO manual_requests(
-              root, task_type, entity_id, command_str, timeout_sec, status, requested_at
-            ) VALUES(?,?,?,?,?,'pending',?)
-            """,
-            (
-                str(root),
-                str(task_type),
-                entity_id,
-                str(command_str),
-                int(timeout_sec),
-                now,
-            ),
-        )
-        self.conn.commit()
-        return int(cur.lastrowid)
-
-    @_task_store_serialized
-    def pending_manual_requests(self, root: str, limit: int = 32) -> list[dict[str, object]]:
-        lim = max(1, int(limit))
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders, aliases = self._mysql_alias_where()
-                    return self._mysql_query(
-                        f"""
-                        SELECT *
-                        FROM `{table}`
-                        WHERE host_name IN ({placeholders}) AND status='pending' AND root=%s
-                        ORDER BY requested_at ASC, id ASC
-                        LIMIT {lim}
-                        """,
-                        (*aliases, str(root)),
-                    )
-                except Exception:
-                    pass
-
-        return super().pending_manual_requests(root, lim)
-
-    @_task_store_serialized
-    def get_manual_request_status(self, req_id: int) -> str | None:
-        return self.get_manual_request_status_for_host(req_id, None)
-
-    @_task_store_serialized
-    def get_manual_request_status_for_host(self, req_id: int, host_name: str | None = None) -> str | None:
-        target_host = str(host_name or self._node_id).strip() or self._node_id
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    if host_name is None:
-                        placeholders, aliases = self._mysql_alias_where()
-                        rows = self._mysql_query(
-                            f"SELECT status FROM `{table}` WHERE id=%s AND host_name IN ({placeholders}) LIMIT 1",
-                            (int(req_id), *aliases),
-                        )
-                    else:
-                        rows = self._mysql_query(
-                            f"SELECT status FROM `{table}` WHERE id=%s AND host_name=%s LIMIT 1",
-                            (int(req_id), target_host),
-                        )
-                    if rows:
-                        return str(rows[0].get("status") or "")
-                except Exception:
-                    pass
-        return super().get_manual_request_status(req_id)
-
-    @_task_store_serialized
-    def cancel_manual_request(self, req_id: int, note: str = "fallback_direct_exec") -> bool:
-        now = time.time()
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders, aliases = self._mysql_alias_where()
-                    _, cnt = self._mysql_exec(
-                        f"""
-                        UPDATE `{table}`
-                        SET status='cancelled', note=%s, finished_at=%s
-                        WHERE id=%s AND host_name IN ({placeholders}) AND status='pending'
-                        """,
-                        (str(note), now, int(req_id), *aliases),
-                    )
-                    self.conn.execute(
-                        """
-                        UPDATE manual_requests
-                        SET status='cancelled', note=?, finished_at=?
-                        WHERE id=? AND status='pending'
-                        """,
-                        (str(note), now, int(req_id)),
-                    )
-                    self.conn.commit()
-                    return int(cnt) > 0
-                except Exception:
-                    pass
-
-        return super().cancel_manual_request(req_id, note, finished_at=now)
-
-    @_task_store_serialized
-    def mark_manual_request_launched(self, req_id: int, task_key: str) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders, aliases = self._mysql_alias_where()
-                    self._mysql_exec(
-                        f"""
-                        UPDATE `{table}`
-                        SET status='launched', task_key=%s, launched_at=%s, note=NULL
-                        WHERE id=%s AND host_name IN ({placeholders}) AND status='pending'
-                        """,
-                        (str(task_key), now, int(req_id), *aliases),
-                    )
-                    self.conn.execute(
-                        """
-                        UPDATE manual_requests
-                        SET status='launched', task_key=?, launched_at=?, note=NULL
-                        WHERE id=? AND status='pending'
-                        """,
-                        (str(task_key), now, int(req_id)),
-                    )
-                    self.conn.commit()
-                    return
-                except Exception:
-                    pass
-
-        super().mark_manual_request_launched(req_id, task_key, launched_at=now)
-
-    @_task_store_serialized
-    def finish_manual_request(self, req_id: int, status: str, note: str | None = None) -> None:
-        now = time.time()
-        if self._mysql_mode:
-            table = self._mysql_tables.get("manual_requests", "")
-            if table and self._mysql_available():
-                try:
-                    placeholders, aliases = self._mysql_alias_where()
-                    self._mysql_exec(
-                        f"""
-                        UPDATE `{table}`
-                        SET status=%s, note=%s, finished_at=%s
-                        WHERE id=%s AND host_name IN ({placeholders}) AND status IN ('pending','launched')
-                        """,
-                        (str(status), note, now, int(req_id), *aliases),
-                    )
-                    self.conn.execute(
-                        """
-                        UPDATE manual_requests
-                        SET status=?, note=?, finished_at=?
-                        WHERE id=? AND status IN ('pending','launched')
-                        """,
-                        (str(status), note, now, int(req_id)),
-                    )
-                    self.conn.commit()
-                    return
-                except Exception:
-                    pass
-
-        super().finish_manual_request(req_id, status, note, finished_at=now)
+        super().__init__(path, cfg, node_identity=_state_node_id)
 
 
 def _pid_mcd_ownership(pid: int) -> dict[str, str]:
@@ -15619,126 +13408,16 @@ def _kill_pid(pid: int, grace_sec: int) -> None:
 
 
 def _external_task_identity_evidence(task: RunningTask) -> dict[str, object]:
-    """Verify that an observed task still owns the same PID/process group."""
-
-    current = _pid_process_identity(task.pid)
-    expected_start = int(task.pid_start_time or 0)
-    expected_pgid = int(task.process_group_id or 0)
-    expected_sid = int(task.session_id or 0)
-    current_start = int(current.get("pid_start_time") or 0)
-    current_pgid = int(current.get("process_group_id") or 0)
-    current_sid = int(current.get("session_id") or 0)
-    if expected_start <= 0 and current_start > 0:
-        task.pid_start_time = current_start
-        expected_start = current_start
-    if expected_pgid <= 0 and current_pgid > 0:
-        task.process_group_id = current_pgid
-        expected_pgid = current_pgid
-    if expected_sid <= 0 and current_sid > 0:
-        task.session_id = current_sid
-        expected_sid = current_sid
-    current["pid_start_identity_match"] = bool(
-        expected_start > 0 and current_start > 0 and expected_start == current_start
-    )
-    current["process_group_identity_match"] = bool(
-        expected_pgid > 0 and current_pgid > 0 and expected_pgid == current_pgid
-    )
-    current["session_identity_match"] = bool(
-        expected_sid > 0 and current_sid > 0 and expected_sid == current_sid
-    )
-    current["task_identity_match"] = bool(
-        current.get("pid_alive")
-        and current["pid_start_identity_match"]
-        and current["process_group_identity_match"]
-        and current["session_identity_match"]
-    )
-    current["expected_pid_start_time"] = expected_start
-    current["expected_process_group_id"] = expected_pgid
-    current["expected_session_id"] = expected_sid
-    return current
+    return task_identity_evidence(task, _pid_process_identity)
 
 
 def _terminate_external_task_group(
-    task: RunningTask,
-    *,
-    grace_sec: int,
-    whole_group: bool = True,
+    task: RunningTask, *, grace_sec: int, whole_group: bool = True,
 ) -> dict[str, object]:
-    """Signal only the observed task identity.
-
-    The result distinguishes a successful group disappearance from a signal
-    request that is still pending in kernel ``D`` state.  Callers must not
-    claim a terminal process result when the target remains present.  A child
-    inside a sequential batch is signalled as a PID only: its process group
-    also contains the live batch shell and must not be killed with it.
-    """
-
-    evidence = _external_task_identity_evidence(task)
-    expected_pgid = int(evidence.get("expected_process_group_id") or 0)
-    safe_target = bool(
-        evidence.get("task_identity_match")
-        and (
-            not whole_group
-            or (expected_pgid > 1 and expected_pgid != os.getpgrp())
-        )
+    return terminate_observed_task(
+        task, grace_sec=grace_sec, whole_group=whole_group, observe=_external_task_identity_evidence,
+        pid_alive=_is_pid_alive, pid_start_time=_pid_start_time,
     )
-    if not safe_target:
-        evidence["termination"] = "identity_unproven"
-        return evidence
-
-    def target_alive() -> bool:
-        if not whole_group:
-            return _is_pid_alive(int(task.pid))
-        if expected_pgid == task.pid:
-            current_start = _pid_start_time(expected_pgid)
-            if current_start is not None and current_start != evidence["expected_pid_start_time"]:
-                return False
-        try:
-            os.killpg(expected_pgid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except (OSError, PermissionError):
-            return True
-
-    def signal_target(sig: int) -> None:
-        if whole_group:
-            os.killpg(expected_pgid, sig)
-        else:
-            os.kill(int(task.pid), sig)
-
-    try:
-        signal_target(signal.SIGTERM)
-        evidence["signals_sent"] = ["SIGTERM"]
-    except ProcessLookupError:
-        evidence["termination"] = "already_exited"
-        evidence["process_group_alive_after"] = False
-        evidence["termination_scope"] = "process_group" if whole_group else "process"
-        return evidence
-    except OSError as exc:
-        evidence["termination"] = "signal_failed"
-        evidence["termination_error"] = str(exc)
-        evidence["process_group_alive_after"] = target_alive()
-        evidence["termination_scope"] = "process_group" if whole_group else "process"
-        return evidence
-
-    deadline = time.time() + max(0, int(grace_sec))
-    while time.time() < deadline and target_alive():
-        time.sleep(0.2)
-    if target_alive():
-        try:
-            signal_target(signal.SIGKILL)
-            evidence["signals_sent"].append("SIGKILL")
-        except ProcessLookupError:
-            pass
-        except OSError as exc:
-            evidence["termination_error"] = str(exc)
-    evidence["process_group_alive_after"] = target_alive()
-    evidence["termination_scope"] = "process_group" if whole_group else "process"
-    evidence["termination"] = (
-        "terminated" if not evidence["process_group_alive_after"] else "termination_pending"
-    )
-    return evidence
 
 
 def _task_ownership_env(
@@ -17266,237 +14945,13 @@ def _import_pending_poll_due(
     return last_activity > 0 and now_ts - last_activity <= _IMPORT_FAST_FOLLOW_SEC
 
 
-def _has_import_date_value(raw: object) -> bool:
-    text = str(raw or "").strip()
-    if not text:
-        return False
-    return not text.startswith("0000-00-00")
-
-
-def _import_position_unfinished(row: Mapping[str, object]) -> bool:
-    """Return whether a row proves that a Mautic batch stopped before its end."""
-    try:
-        line_count = int(row.get("line_count", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    if line_count <= 0:
-        return False
-    payload = row.get("properties")
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except (TypeError, ValueError):
-            return False
-    if not isinstance(payload, Mapping):
-        return False
-    if "line" not in payload:
-        return False
-    try:
-        line = int(payload.get("line") or 0)
-    except (TypeError, ValueError):
-        return False
-    return line < line_count
-
-
-def _import_row_is_historical_partial(row: Mapping[str, object], cutoff_utc: str) -> bool:
-    """Return whether a partial row ended before the durable admission baseline."""
-    cutoff = str(cutoff_utc or "").strip()
-    date_ended = str(row.get("date_ended") or "").strip()
-    return bool(
-        cutoff
-        and _import_position_unfinished(row)
-        and _has_import_date_value(date_ended)
-        and date_ended < cutoff
-    )
-
-
-def _classify_import_monitor_row(row: dict[str, object]) -> tuple[str, str, str]:
-    status_raw = str(row.get("status", "") or "").strip().lower()
-    status_raw = status_raw.replace(" ", "_").replace("-", "_")
-    unfinished = _import_position_unfinished(row)
-    # Mautic can set date_ended after a partial batch while leaving a queued or
-    # delayed status and an unfinished line position. Preserve that live
-    # ownership; otherwise the monitor would emit a false success and enqueue
-    # completed-segment follow-up/full-scan work too early.
-    if unfinished and status_raw in {"2", "6", "in_progress", "processing", "running", "manual"}:
-        return "running", "", "processing"
-    if unfinished and status_raw in {"1", "7", "queued", "pending", "delayed"}:
-        variant = "delayed" if status_raw in {"7", "delayed"} else ""
-        return "queued", variant, "delayed" if variant else "queued"
-    # Once the position is complete, or when no unfinished position is
-    # available, date_ended remains terminal evidence across Mautic 4-7 and
-    # wins over stale queued/running status values.
-    if _has_import_date_value(row.get("date_ended")):
-        if status_raw in {"4", "failed", "error"}:
-            return "done", "", "error"
-        if status_raw in {"5", "stopped", "cancelled", "canceled", "paused"}:
-            return "done", "stopped", "stopped"
-        return "done", "", "success"
-    if status_raw in {"2", "6", "in_progress", "processing", "running", "manual"}:
-        return "running", "", "processing"
-    if status_raw in {"7", "delayed"}:
-        return "queued", "delayed", "delayed"
-    if status_raw in {"1", "queued", "pending"}:
-        return "queued", "", "queued"
-    if status_raw in {"4", "failed", "error"}:
-        return "done", "", "error"
-    if status_raw in {"5", "stopped", "cancelled", "canceled"}:
-        return "queued", "stopped", "stopped"
-    if status_raw in {"3", "imported", "completed", "complete", "done", "success"}:
-        return "done", "", "success"
-    return "queued", "", "queued"
-
-
-def _import_target_segment_ids(properties: object) -> list[int]:
-    """Read only the explicit Mautic import target-list setting.
-
-    Imports can add contacts directly to a segment through ``defaults.list``.
-    That write races a concurrent native segment update for the same segment.
-    The payload is JSON on supported Mautic versions; invalid or unfamiliar
-    payloads are deliberately ignored instead of being deserialized.
-    """
-    payload = properties
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except (TypeError, ValueError):
-            return []
-    if not isinstance(payload, dict):
-        return []
-    defaults = payload.get("defaults")
-    if not isinstance(defaults, dict):
-        return []
-    raw_lists = defaults.get("list")
-    values = list(raw_lists) if isinstance(raw_lists, (list, tuple, set)) else [raw_lists]
-    return _unique_positive_ids(values)
-
-
-def _import_monitor_target_segment_ids(
-    import_monitor: dict[str, object] | None,
-    *,
-    lanes: set[str] | None = None,
-    successful_only: bool = False,
-) -> dict[int, list[int]]:
-    """Return explicit import target segments keyed by import id."""
-    if not isinstance(import_monitor, dict):
-        return {}
-    wanted_lanes = lanes or {"queued", "running", "done"}
-    statuses = import_monitor.get("item_statuses")
-    statuses = statuses if isinstance(statuses, dict) else {}
-    raw_targets = import_monitor.get("target_segments_by_import")
-    raw_targets = raw_targets if isinstance(raw_targets, dict) else {}
-    out: dict[int, list[int]] = {}
-    for lane in wanted_lanes:
-        raw_ids = import_monitor.get(lane)
-        if not isinstance(raw_ids, (list, tuple, set, deque)):
-            continue
-        for import_id in _unique_positive_ids(list(raw_ids)):
-            if successful_only and str(statuses.get(str(import_id), "")).lower() != "success":
-                continue
-            targets = _unique_positive_ids(list(raw_targets.get(str(import_id), []) or []))
-            if targets:
-                out[import_id] = targets
-    return out
-
-
 def _import_completion_requires_full_scan(completed_segment_followups: object) -> bool:
     """Only a confirmed terminal completion may force a segment full scan."""
     return bool(completed_segment_followups)
 
 
-def _fetch_import_monitor_snapshot(
-    db: MauticDB,
-    root: str,
-    sql_ctx: dict[str, str],
-) -> dict[str, object]:
-    cutoff_utc = str(sql_ctx.get("import_pending_cutoff_utc") or "").strip()
-    if not cutoff_utc:
-        logging.warning("[%s] import monitor baseline is not durable; ownership stays closed", root)
-        return {
-            "queued": [],
-            "running": [],
-            "done": [],
-            "item_variants": {},
-            "item_statuses": {},
-            "target_segments_by_import": {},
-        }
-    rows = db.fetch_rows(_SQL_IMPORT_MONITOR_ROWS, limit=80, context=sql_ctx)
-    queued: list[int] = []
-    running: list[int] = []
-    done: list[int] = []
-    variants: dict[str, list[int]] = {}
-    statuses: dict[str, str] = {}
-    targets_by_import: dict[str, list[int]] = {}
-    for row in rows:
-        try:
-            import_id = int(row.get("id", 0) or 0)
-        except Exception:
-            continue
-        if import_id <= 0:
-            continue
-        if _import_row_is_historical_partial(row, cutoff_utc):
-            continue
-        lane, variant, status = _classify_import_monitor_row(row)
-        if lane == "running":
-            running.append(import_id)
-        elif lane == "done":
-            done.append(import_id)
-        else:
-            queued.append(import_id)
-        if variant:
-            variants.setdefault(variant, []).append(import_id)
-        if status:
-            statuses[str(import_id)] = status
-        targets = _import_target_segment_ids(row.get("properties"))
-        if targets:
-            targets_by_import[str(import_id)] = targets
-    return {
-        "queued": _unique_positive_ids(queued),
-        "running": _unique_positive_ids(running),
-        "done": _unique_positive_ids(done),
-        "item_variants": {k: _unique_positive_ids(v) for k, v in variants.items()},
-        "item_statuses": statuses,
-        "target_segments_by_import": targets_by_import,
-    }
-
-
 def _running_count(running: dict[str, RunningTask], root: str, task_type_prefix: str) -> int:
     return sum(1 for t in running.values() if t.root == root and t.task_type.startswith(task_type_prefix))
-
-
-def _import_process_liveness_signal(pid: int) -> dict[str, object]:
-    """Read independent CPU/IO counters for one live import process.
-
-    A PID and the scheduler's own runtime marker are ownership evidence, not
-    progress evidence.  These kernel counters are independent of MCD state
-    and therefore may extend an import lease when they advance.
-    """
-
-    if int(pid or 0) <= 0:
-        return {}
-    signal: dict[str, object] = {}
-    try:
-        stat_raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
-        stat_tail = stat_raw.rsplit(")", 1)[-1].split()
-        if len(stat_tail) > 12:
-            signal["cpu_progress"] = (int(stat_tail[11]), int(stat_tail[12]))
-    except (OSError, TypeError, ValueError, IndexError):
-        pass
-    try:
-        io_values: dict[str, int] = {}
-        for line in Path(f"/proc/{int(pid)}/io").read_text(encoding="utf-8", errors="replace").splitlines():
-            name, sep, raw_value = line.partition(":")
-            if not sep or name.strip() not in {"read_bytes", "write_bytes", "rchar", "wchar"}:
-                continue
-            try:
-                io_values[name.strip()] = int(raw_value.strip())
-            except ValueError:
-                continue
-        if io_values:
-            signal["io_progress"] = tuple(sorted(io_values.items()))
-    except OSError:
-        pass
-    return signal
 
 
 def _external_segment_process_liveness_signal(pid: int) -> dict[str, object]:
@@ -18752,40 +16207,24 @@ def _submit_if_slot_uncoordinated(
         stdout_path=stdout_path,
         stderr_path=stderr_path,
     )
-    task.row_id = store.add_running(task)
-    _segment_runtime_marker_write(store, task, status="running", now_ts=task.started_at)
-    running[key] = task
-    if not manual_override and not time_based:
-        _mark_scheduler_shared_admission(root, task_type)
-    if baseline_admission and not bypass_baseline_admission and not manual_override and not time_based:
-        _mark_scheduler_baseline_launch(str(baseline_lane), task.started_at)
-    if not manual_override and not time_based:
-        _mark_scheduler_fairness_claim(root, task_type)
-    if popens is not None:
-        popens[key] = proc
+
+    def record_lane_admission(attempt: RunningTask) -> None:
+        if not manual_override and not time_based:
+            _mark_scheduler_shared_admission(root, task_type)
+            if baseline_admission and not bypass_baseline_admission:
+                _mark_scheduler_baseline_launch(str(baseline_lane), attempt.started_at)
+            _mark_scheduler_fairness_claim(root, task_type)
+
+    register_attempt(
+        store=store, task=task, process=proc, running=running, popens=popens,
+        on_persisted=lambda attempt: _segment_runtime_marker_write(
+            store, attempt, status="running", now_ts=attempt.started_at,
+        ),
+        on_admitted=record_lane_admission,
+    )
     _ENTITY_LAUNCH_GUARD[_entity_launch_guard_key(root, task_type, entity_id)] = task.started_at
     logging.info("[%s] spawned %s pid=%s entity=%s", root, task_type, task.pid, entity_id)
     return True
-
-
-def _effective_task_retry_max(config: AgentConfig, task: RunningTask) -> int:
-    """Return the effective maximum number of starts for one task.
-
-    Segment retries are deliberately a separate host-profile policy.  Keep
-    this calculation shared by the completion gate and the respawn path so a
-    segment configured for retries is not filtered out by the generic
-    ``task_retry_max`` setting before ``_respawn_task`` can apply its policy.
-    """
-    retry_max = int(config.task_retry_max)
-    if task.manual_request_id is None and task.task_type == "campaign_trigger" and retry_max == 1:
-        retry_max = _CAMPAIGN_TRIGGER_AUTOMATIC_RETRY_CAP
-    if task.manual_request_id is None and task.task_type == "segment" and task.entity_id is not None:
-        # ``segment_retry_count`` is a historical key name, but its current
-        # contract is an inclusive total-start cap. Do not add an implicit
-        # initial attempt: a profile value of 3 means starts 1..3 exactly.
-        segment_start_limit = max(1, int(getattr(config, "segment_retry_count", 2) or 0))
-        retry_max = segment_start_limit
-    return retry_max
 
 
 @_scheduler_runtime_serialized
@@ -18813,7 +16252,7 @@ def _respawn_task(
     # aggregate history here: this function runs after the current attempt was
     # finished, so counting history would also count the retries in this same
     # cycle and truncate the configured retry budget.
-    if retry_max > 0 and task.attempts >= retry_max:
+    if not retry_available(task.attempts, retry_max):
         return False
     if not _campaign_dispatch_begin(task.root, task.task_type, running):
         return False
@@ -18855,10 +16294,12 @@ def _respawn_task(
             stdout_path=task.stdout_path,
             stderr_path=task.stderr_path,
         )
-        next_task.row_id = store.add_running(next_task)
-        _segment_runtime_marker_write(store, next_task, status="running", now_ts=next_task.started_at)
-        running[next_task.task_key] = next_task
-        popens[next_task.task_key] = proc
+        register_attempt(
+            store=store, task=next_task, process=proc, running=running, popens=popens,
+            on_persisted=lambda attempt: _segment_runtime_marker_write(
+                store, attempt, status="running", now_ts=attempt.started_at,
+            ),
+        )
         logging.warning(
             "[%s] retry %s entity=%s attempt=%s pid=%s",
             task.root,
@@ -19037,28 +16478,17 @@ def _campaign_super_priority_watchdog(
         for field in ("db_query_progress", "cpu_progress", "io_progress")
         if field in evidence
     }
-    fingerprint = repr(sorted(progress_fields.items(), key=lambda item: item[0]))
-    changed = bool(progress_fields) and fingerprint != state.get("progress_fingerprint")
-    if progress_fields:
-        state["progress_fingerprint"] = fingerprint
-    if changed or bool(evidence.get("db_active")):
-        state["last_progress_at"] = float(now_ts)
-        state.pop("stall_observed_at", None)
-    elif "last_progress_at" not in state:
-        state["last_progress_at"] = float(task.started_at or now_ts)
+    last_progress_at = observe_progress(
+        state, progress_fields, now=now_ts, started_at=task.started_at, active=bool(evidence.get("db_active")),
+    )
 
     grace_sec = max(30, int(getattr(config, "campaign_trigger_progress_watchdog_grace_sec", 180) or 180))
     interval_sec = max(10, int(getattr(config, "campaign_trigger_progress_watchdog_interval_sec", 60) or 60))
     stable_checks = max(1, int(getattr(config, "campaign_trigger_progress_watchdog_stable_checks", 3) or 3))
     stall_timeout = max(grace_sec, grace_sec + interval_sec * stable_checks)
-    last_progress_at = float(state.get("last_progress_at") or task.started_at or now_ts)
     if now_ts - last_progress_at <= stall_timeout:
         return False
-    observed_at = state.get("stall_observed_at")
-    if observed_at is None:
-        state["stall_observed_at"] = float(now_ts)
-        return False
-    if now_ts - float(observed_at) <= max(10, min(30, interval_sec)):
+    if confirm_stall(state, now=now_ts, grace=max(10, min(30, interval_sec))) != "confirmed":
         return False
     _kill_pid(task.pid, int(getattr(config, "segment_kill_grace_sec", 10) or 10))
     note = "killed_by_campaign_super_priority_watchdog"
@@ -19215,26 +16645,16 @@ def _monitor_running(
             for name in ("cpu_progress", "io_progress", "db_query_progress", "db_active")
             if name in merged
         }
-        fingerprint = repr(sorted(progress_fields.items(), key=lambda item: item[0]))
-        previous_fingerprint = state.get("progress_fingerprint")
-        if progress_fields and previous_fingerprint is None:
-            # The first observation is only a baseline.  It must not grant a
-            # fresh lease to a process already old when the daemon discovers
-            # it after restart or delayed external-task polling.
-            state["progress_fingerprint"] = fingerprint
-            state.setdefault("last_progress_at", float(task.started_at or now))
-        elif progress_fields and fingerprint != previous_fingerprint:
-            state["progress_fingerprint"] = fingerprint
-            state["last_progress_at"] = float(now)
-            state.pop("stale_observed_at", None)
-        elif "last_progress_at" not in state:
-            state["last_progress_at"] = float(task.started_at or now)
+        # An initial sample establishes a baseline without extending an old lease.
+        last_progress_at = observe_progress(
+            state, progress_fields, now=now, started_at=task.started_at,
+            first_sample_renews=False, recheck_key="stale_observed_at",
+        )
 
         stale_after = max(
             30.0,
             float(getattr(config, "external_task_stale_after_sec", 900) or 900),
         )
-        last_progress_at = float(state.get("last_progress_at") or task.started_at or now)
         if now - float(task.started_at or now) <= stale_after or now - last_progress_at <= stale_after:
             return False
 
@@ -19249,9 +16669,10 @@ def _monitor_running(
             popens.pop(key, None)
             return True
 
-        observed_at = state.get("stale_observed_at")
-        if observed_at is None:
-            state["stale_observed_at"] = float(now)
+        confirmation = confirm_stall(
+            state, now=now, grace=max(1.0, min(30.0, stale_after / 10.0)), key="stale_observed_at",
+        )
+        if confirmation == "observed":
             logging.warning(
                 "[%s] external %s entity=%s is in D state without progress for %.1fs; starting stale recheck",
                 task.root,
@@ -19260,7 +16681,7 @@ def _monitor_running(
                 max(0.0, now - last_progress_at),
             )
             return True
-        if now - float(observed_at) <= max(1.0, min(30.0, stale_after / 10.0)):
+        if confirmation == "waiting":
             return True
 
         termination = _terminate_external_task_group(
@@ -19365,32 +16786,20 @@ def _monitor_running(
             )
             if field in evidence
         }
-        signal_fingerprint = repr(sorted(independent_fields.items(), key=lambda item: item[0]))
-        signal_changed = bool(independent_fields) and signal_fingerprint != state.get("signal_fingerprint")
-        if independent_fields:
-            state["signal_fingerprint"] = signal_fingerprint
-
-        active_db = bool(evidence.get("db_active") or evidence.get("active_db"))
-        if signal_changed or active_db:
-            state["last_progress_at"] = float(now)
-            state.pop("stall_observed_at", None)
-        elif "last_progress_at" not in state:
-            # On restart/adoption, a current independent signal establishes a
-            # fresh lease.  With no signal, the task's persisted start time is
-            # the conservative baseline.
-            state["last_progress_at"] = float(task.started_at or now)
+        last_progress_at = observe_progress(
+            state, independent_fields, now=now, started_at=task.started_at,
+            active=bool(evidence.get("db_active") or evidence.get("active_db")), fingerprint_key="signal_fingerprint",
+        )
 
         stall_timeout = max(
             1.0,
             float(getattr(config, "import_stall_timeout_sec", 1800) or 1800),
         )
-        last_progress_at = float(state.get("last_progress_at") or task.started_at or now)
         if now - last_progress_at <= stall_timeout:
             return True
 
-        observed_at = state.get("stall_observed_at")
-        if observed_at is None:
-            state["stall_observed_at"] = float(now)
+        confirmation = confirm_stall(state, now=now, grace=max(1.0, min(30.0, stall_timeout / 10.0)))
+        if confirmation == "observed":
             logging.warning(
                 "[%s] import pid=%s has no independent progress for %.1fs; starting stall recheck grace",
                 task.root,
@@ -19398,8 +16807,7 @@ def _monitor_running(
                 max(0.0, now - last_progress_at),
             )
             return True
-        grace_sec = max(1.0, min(30.0, stall_timeout / 10.0))
-        if now - float(observed_at) <= grace_sec:
+        if confirmation == "waiting":
             return True
 
         _kill_pid(task.pid, int(getattr(config, "segment_kill_grace_sec", 10) or 10))
@@ -19456,27 +16864,17 @@ def _monitor_running(
             )
             if field in evidence
         }
-        fingerprint = repr(sorted(progress_fields.items(), key=lambda item: item[0]))
-        changed = bool(progress_fields) and fingerprint != state.get("progress_fingerprint")
-        if progress_fields:
-            state["progress_fingerprint"] = fingerprint
-        if changed:
-            state["last_progress_at"] = float(now)
-            state.pop("stall_observed_at", None)
-        elif "last_progress_at" not in state:
-            state["last_progress_at"] = float(task.started_at or now)
+        last_progress_at = observe_progress(state, progress_fields, now=now, started_at=task.started_at)
 
         stall_timeout = max(
             30.0,
             float(getattr(config, "segment_sql_orphan_after_sec", 900) or 900),
         )
-        last_progress_at = float(state.get("last_progress_at") or task.started_at or now)
         if now - last_progress_at <= stall_timeout:
             return True
 
-        observed_at = state.get("stall_observed_at")
-        if observed_at is None:
-            state["stall_observed_at"] = float(now)
+        confirmation = confirm_stall(state, now=now, grace=max(1.0, min(30.0, stall_timeout / 10.0)))
+        if confirmation == "observed":
             logging.warning(
                 "[%s] external segment=%s has no independent progress for %.1fs; starting stall recheck grace",
                 task.root,
@@ -19484,8 +16882,7 @@ def _monitor_running(
                 max(0.0, now - last_progress_at),
             )
             return True
-        grace_sec = max(1.0, min(30.0, stall_timeout / 10.0))
-        if now - float(observed_at) <= grace_sec:
+        if confirmation == "waiting":
             return True
 
         # A dead/recycled process or command mismatch is handled by the normal

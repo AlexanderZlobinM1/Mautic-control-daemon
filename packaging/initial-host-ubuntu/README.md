@@ -39,3 +39,27 @@ An initial kit inherits the runtime version and build status in
 `deployment.json`. Pilot and compatibility fixtures remain outside the MCC
 production release manifest. Production `1.8.0` additionally requires the
 core-only package boundary and its provider parity evidence.
+
+## Existing agent upgrade acceptance
+
+Use a separately assigned host for the upgrade case. Record the old runtime
+and artifact hashes, service and strict health, host registration and instance
+identities, and sanitized effective config with its digest before applying the
+exact new archive. Capture the active PID plus process start identity, pending
+request IDs, ordinary and super-priority lane state, and recent terminal
+receipts. Keep secret values outside the acceptance evidence.
+
+Use the existing pinned runtime bridge for the upgrade. After the normal
+restart, verify the expected installed and running version and component
+hashes. Compare the effective config and instance identities against the
+baseline and account for each expected config schema change. Verify active
+work re-adoption, request replay and terminal receipts, and exercise the same
+permitted operation through both CLI and API. Recheck service health and the
+registered HTTPS endpoint from MCC.
+
+For rollback acceptance, demonstrate that the bridge restores the previous
+runtime and managed package state after a failed activation. Compare the
+restored health, configuration and durable queue with the baseline. Verify
+that work from the failed attempt did not start a duplicate worker and that
+the old runtime resumes its existing task ownership. A receipt that only
+records a version switch leaves these checks pending.
