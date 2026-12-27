@@ -66,6 +66,7 @@ except ImportError:  # pragma: no cover - the bridge is POSIX-only
 
 MANIFEST_NAME = "mcd-runtime-manifest.json"
 MANIFEST_SCHEMA = "mcd-runtime-package-v1"
+SCHEDULER_CORE_LAYOUT = "scheduler-core-v1"
 REQUIRED_RUNTIME_FILES = {
     "mcd_agent/__init__.py",
     "mcd_agent/daemon.py",
@@ -79,6 +80,18 @@ COMPONENT_MODULES = {
     "mcd-mautic-queue-provider": "mcd_mautic_queue_provider",
     "mcd-backup-provider": "mcd_backup_provider",
 }
+CORE_PROVIDER_MODULES = {
+    "mcd-runtime-provider": "mcd_agent",
+    "mcd-mautic-queue-provider": "mcd_mautic_queue_provider",
+    "mcd-backup-provider": "mcd_backup_provider",
+}
+MANAGED_COMPONENT_MODULES = set(COMPONENT_MODULES.values()) | set(CORE_PROVIDER_MODULES.values())
+MANAGED_DISTRIBUTION_PREFIXES = {
+    name.replace("-", "_") for name in set(COMPONENT_MODULES) | set(CORE_PROVIDER_MODULES) | {"mcd-agent"}
+}
+MANAGED_CONSOLE_SCRIPTS = (
+    "mcd-agent", "mcd-cli", "mcd-api", "mcd-scenario-runner", "mcd-commercial-key", "mcd-commercial-endpoint-cutover",
+)
 STATE_NAME = "mcd-self-update.json"
 SERVICE_DROPIN_NAME = "99-mcd-runtime-package.conf"
 DURABLE_PAUSE_MARKER = b"mcd-runtime-bootstrap-durable\n"
@@ -463,41 +476,65 @@ def _runtime_component_wheels(stage: Path, manifest: dict[str, Any]) -> list[tup
     """Validate the full managed component set before opening the install."""
     root = stage / "components"
     rows = manifest.get("component_wheels")
+    layout = manifest.get("runtime_layout")
+    if layout not in (None, SCHEDULER_CORE_LAYOUT):
+        raise BridgeError("unknown runtime package layout")
+    core_layout = layout == SCHEDULER_CORE_LAYOUT
+    if core_layout and not isinstance(manifest.get("payload_sha256", {}).get("mcd_scheduler_core/runtime.py"), str):
+        raise BridgeError("scheduler-core source identity is missing from the payload")
+    modules = CORE_PROVIDER_MODULES if core_layout else COMPONENT_MODULES
     if rows is None:
-        if root.exists() or root.is_symlink():
+        if core_layout or root.exists() or root.is_symlink():
             raise BridgeError("runtime component wheel directory is undeclared")
         return []
-    if not isinstance(rows, dict) or set(rows) != set(COMPONENT_MODULES) or root.is_symlink() or not root.is_dir():
+    if not isinstance(rows, dict) or set(rows) != set(modules) or root.is_symlink() or not root.is_dir():
         raise BridgeError("runtime component wheel set is incomplete")
     pins = manifest.get("payload_sha256", {})
     result = []
     for distribution in sorted(rows):
-        module = COMPONENT_MODULES[distribution]
+        module = modules[distribution]
+        wheel_distribution = distribution.replace("-", "_")
         item = rows[distribution]
         if not isinstance(item, dict) or set(item) != {"version", "wheel"}:
             raise BridgeError("runtime component wheel descriptor is invalid")
         version, wheel = item["version"], item["wheel"]
         if not isinstance(version, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.+]{0,63}", version):
             raise BridgeError("runtime component version is invalid")
-        expected = f"components/{module}-{version}-py3-none-any.whl"
+        expected = f"components/{wheel_distribution}-{version}-py3-none-any.whl"
         if wheel != expected or not isinstance(pins.get(expected), str):
             raise BridgeError("runtime component wheel pin is missing")
         path = _safe_relative(stage, expected)
         if path.is_symlink() or not path.is_file() or _sha256(path) != pins[expected]:
             raise BridgeError("runtime component wheel checksum mismatch")
-        metadata = f"{module}-{version}.dist-info/"
+        metadata = f"{wheel_distribution}-{version}.dist-info/"
         with zipfile.ZipFile(path) as package:
             names = package.namelist()
+            if distribution == "mcd-runtime-provider":
+                entry_points = metadata + "entry_points.txt"
+                if entry_points not in names or (
+                    b"[mcd.task_providers.v1]\nmautic = mcd_agent.scheduler_provider:create_ticks\n"
+                    not in package.read(entry_points)
+                ):
+                    raise BridgeError("runtime provider is missing its scheduler entry point")
         if (len(names) != len(set(names)) or f"{module}/__init__.py" not in names
                 or metadata + "RECORD" not in names
-                or any(not name.startswith((module + "/", metadata))
+                or any(not (name.startswith((module + "/", metadata))
+                            or (distribution == "mcd-runtime-provider" and name == "sitecustomize.py"))
                        or ".." in PurePosixPath(name).parts or "\\" in name for name in names)):
             raise BridgeError("runtime component wheel owns unexpected paths")
         result.append((distribution, module, version, path))
     if {path.name for _, _, _, path in result} != {path.name for path in root.iterdir()}:
         raise BridgeError("runtime component wheel directory closure mismatch")
-    with zipfile.ZipFile(_safe_relative(stage, str(manifest["wheel"]))) as carrier:
-        if any(name.split("/", 1)[0] in COMPONENT_MODULES.values() for name in carrier.namelist()):
+    primary = _safe_relative(stage, str(manifest["wheel"]))
+    with zipfile.ZipFile(primary) as carrier:
+        if core_layout:
+            metadata = _wheel_distribution_metadata_name(primary) + "/"
+            names = carrier.namelist()
+            if (len(names) != len(set(names)) or "mcd_scheduler_core/__main__.py" not in names
+                    or any(not name.startswith(("mcd_scheduler_core/", metadata))
+                           or ".." in PurePosixPath(name).parts or "\\" in name for name in names)):
+                raise BridgeError("main MCD wheel violates the scheduler-core package boundary")
+        elif any(name.split("/", 1)[0] in modules.values() for name in carrier.namelist()):
             raise BridgeError("runtime carrier duplicates component modules")
     return result
 
@@ -505,10 +542,12 @@ def _runtime_component_wheels(stage: Path, manifest: dict[str, Any]) -> list[tup
 def _is_agent_runtime_entry(path: Path) -> bool:
     """Return whether a managed-venv entry belongs to the MCD package."""
     name = path.name.lower()
-    if name == "mcd_agent" or name in COMPONENT_MODULES.values():
+    if name in MANAGED_COMPONENT_MODULES:
         return True
+    if name == "sitecustomize.py" and path.is_file():
+        return b"def _repair_mcd_source_shadow(" in path.read_bytes()
     if name.endswith((".dist-info", ".egg-info")) and any(
-        name.startswith(module + "-") for module in COMPONENT_MODULES.values()
+        name.startswith(module + "-") for module in MANAGED_DISTRIBUTION_PREFIXES
     ):
         return True
     if name in {"mcd_agent.egg-link", "mcd-agent.egg-link"}:
@@ -553,6 +592,12 @@ def _snapshot_installed_runtime_package(install_dir: Path) -> Path:
     for entry in sorted(site_dir.iterdir(), key=lambda item: item.name):
         if _is_agent_runtime_entry(entry):
             _copy_runtime_entry(entry, snapshot / entry.name)
+    scripts = snapshot / "venv-bin"
+    scripts.mkdir()
+    for name in MANAGED_CONSOLE_SCRIPTS:
+        entry = install_dir / "venv" / "bin" / name
+        if entry.exists() or entry.is_symlink():
+            _copy_runtime_entry(entry, scripts / name)
     return snapshot
 
 
@@ -570,8 +615,15 @@ def _restore_installed_runtime_package(install_dir: Path, snapshot: Path) -> Non
         if _is_agent_runtime_entry(entry):
             _remove_runtime_entry(entry)
     for entry in sorted(snapshot.iterdir(), key=lambda item: item.name):
-        if entry.name != "site-dir":
+        if entry.name not in {"site-dir", "venv-bin"}:
             _copy_runtime_entry(entry, site_dir / entry.name)
+    scripts = snapshot / "venv-bin"
+    if scripts.is_dir():
+        for name in MANAGED_CONSOLE_SCRIPTS:
+            destination = install_dir / "venv" / "bin" / name
+            _remove_runtime_entry(destination)
+            if (scripts / name).exists() or (scripts / name).is_symlink():
+                _copy_runtime_entry(scripts / name, destination)
 
 
 def _activation_journal(install_dir: Path) -> Path:
@@ -777,6 +829,14 @@ def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *
     site_dir = _site_dir(python)
     removed_metadata = _remove_agent_distribution_metadata(site_dir, preserve_records=True)
     removed_hooks = _remove_agent_shadow_hooks(site_dir, install_dir / "src")
+    if manifest.get("runtime_layout") == SCHEDULER_CORE_LAYOUT:
+        customization = site_dir / "sitecustomize.py"
+        if (customization.exists() or customization.is_symlink()) and not _is_agent_runtime_entry(customization):
+            raise BridgeError("managed Python environment has unrelated site customization")
+        # The previous MCD distribution can own provider files and wrappers.
+        # Remove that RECORD before installing either successor distribution.
+        if not any(site_dir.glob("mcd_runtime_provider-*.dist-info")):
+            _run([str(python), "-m", "pip", "uninstall", "-y", "mcd-agent", "mcd-scheduler-core"], cwd=Path("/"))
     _run(
         [
             str(python),
@@ -807,6 +867,11 @@ def _install_runtime(install_dir: Path, stage: Path, manifest: dict[str, Any], *
         if observed != version or Path(module_file).resolve() != site_dir.resolve() / module / "__init__.py":
             raise BridgeError("installed runtime component does not match its pin")
         component_versions[distribution] = observed
+    if manifest.get("runtime_layout") == SCHEDULER_CORE_LAYOUT:
+        _run([str(python), "-I", "-m", "mcd_scheduler_core", "--provider", "mautic", "--check-provider"], cwd=Path("/"))
+        installed_core = site_dir / "mcd_scheduler_core" / "runtime.py"
+        if _sha256(installed_core) != manifest["payload_sha256"]["mcd_scheduler_core/runtime.py"]:
+            raise BridgeError("installed scheduler core does not match its pin")
     expected = str(manifest.get("version") or "").strip()
     manifest_payload = manifest.get("payload_sha256") if isinstance(manifest.get("payload_sha256"), dict) else {}
     expected_cleanup_sha = str(manifest_payload.get("mcd_agent/empty_leads_cleanup.py") or "").strip().lower()
@@ -1296,16 +1361,23 @@ def _systemd_dropin_path(systemd_dir: Path, service_name: str) -> Path:
     return systemd_dir / f"{service_name}.service.d" / SERVICE_DROPIN_NAME
 
 
-def _write_systemd_dropin(systemd_dir: Path, service_name: str, install_dir: Path) -> tuple[Path, bytes | None]:
+def _write_systemd_dropin(
+    systemd_dir: Path, service_name: str, install_dir: Path, *, config: Path | None = None,
+) -> tuple[Path, bytes | None]:
     path = _systemd_dropin_path(systemd_dir, service_name)
     previous = path.read_bytes() if path.exists() else None
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "[Service]\n"
-        f"WorkingDirectory={install_dir}\n"
-        "KillMode=process\n",
-        encoding="utf-8",
-    )
+    content = f"[Service]\nWorkingDirectory={install_dir}\nKillMode=process\n"
+    if config is not None:
+        def quote(value: Path) -> str:
+            return json.dumps(str(value).replace("%", "%%"), ensure_ascii=False)
+
+        content += (
+            "ExecStart=\n"
+            f"ExecStart={quote(_venv_python(install_dir))} -I -m mcd_scheduler_core "
+            f"--provider mautic --config {quote(config)}\n"
+        )
+    path.write_text(content, encoding="utf-8")
     return path, previous
 
 
@@ -1658,7 +1730,12 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                 config_migration = _migrate_runtime_config_includes(config, install_dir, runtime_dir)
 
                 if not args.no_systemd:
-                    systemd_path, previous_dropin = _write_systemd_dropin(systemd_dir, args.service_name, install_dir)
+                    if manifest.get("runtime_layout") == SCHEDULER_CORE_LAYOUT:
+                        systemd_path, previous_dropin = _write_systemd_dropin(
+                            systemd_dir, args.service_name, install_dir, config=config,
+                        )
+                    else:
+                        systemd_path, previous_dropin = _write_systemd_dropin(systemd_dir, args.service_name, install_dir)
                 if not args.no_systemd:
                     _systemd_reload(args.systemctl)
 

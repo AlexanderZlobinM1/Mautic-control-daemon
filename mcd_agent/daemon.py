@@ -93,6 +93,7 @@ from mcd_scheduler_core.dispatch import (
     round_robin_order as _scheduler_round_robin_order,
 )
 from mcd_scheduler_core.model import COMMAND_SEPARATOR as _CMD_SEP, RunningTask
+from mcd_scheduler_core.runtime import SchedulerRuntime, SchedulerWait
 from mcd_scheduler_core.model import running_task_from_row as _running_task_from_row, task_key as _task_key
 from mcd_scheduler_core.process import is_pid_alive as _is_pid_alive, pid_cmdline_args as _pid_cmdline_args
 from mcd_scheduler_core.process import process_identity, process_progress as _import_process_liveness_signal
@@ -17928,14 +17929,31 @@ def run_loop(
     _test_stop_event: threading.Event | None = None,
     _commercial_worker_factory: Callable[[threading.Event], SelfHostedPortalWorker | None] | None = None,
 ) -> None:
-    """Run the daemon."""
+    SchedulerRuntime().run(scheduler_ticks(
+        config,
+        single_cycle,
+        scheduler_only=scheduler_only,
+        stop_event=_test_stop_event,
+        _commercial_worker_factory=_commercial_worker_factory,
+    ))
+
+
+def scheduler_ticks(
+    config: AgentConfig,
+    single_cycle: bool = False,
+    *,
+    scheduler_only: bool = False,
+    stop_event: threading.Event | None = None,
+    _commercial_worker_factory: Callable[[threading.Event], SelfHostedPortalWorker | None] | None = None,
+) -> Iterable[SchedulerWait | None]:
+    """Plan a local provider cycle and declare its next wakeup to the scheduler."""
 
     global _ACTIVE_PRIORITY_EXECUTOR, _SEGMENT_DISPATCH_WAKEUP, _ORDINARY_REFILL_WAKEUP
     assert_production_runtime_origin(getattr(config, "mcd_install_dir", "/opt/mcd"))
     try:
         reset_receipt = state_recovery.wait_for_state_database(
             config.state_db_path, _initialize_recovery_state_schema,
-            stop_event=_test_stop_event, single_cycle=single_cycle,
+            stop_event=stop_event, single_cycle=single_cycle,
             allow_reset=not scheduler_only and normalized_state_backend(config) == "sqlite")
     except state_recovery.RecoveryDeferred as exc:
         if exc.reason == "state_recovery_stopped":
@@ -18027,7 +18045,7 @@ def run_loop(
         try:
             bootstrap_status = _bootstrap_reset_runtime_before_admission(
                 config, store, [str(getattr(inst, "instance_uid", "") or "") for inst in installs],
-                stop_event=_test_stop_event, single_cycle=single_cycle)
+                stop_event=stop_event, single_cycle=single_cycle)
         except state_recovery.RecoveryDeferred as exc:
             inventory.close()
             store.close()
@@ -18458,7 +18476,7 @@ def run_loop(
     def _lifecycle_monitor_scheduler() -> None:
         """Continuously tick the canonical root-local lifecycle monitors."""
 
-        while not control_stop_event.is_set() and (_test_stop_event is None or not _test_stop_event.is_set()):
+        while not control_stop_event.is_set() and (stop_event is None or not stop_event.is_set()):
             try:
                 _monitor_authoritative_runtime()
             except Exception as exc:
@@ -18839,7 +18857,7 @@ def run_loop(
                 "added": added_ids,
             }
 
-        while not control_stop_event.is_set() and (_test_stop_event is None or not _test_stop_event.is_set()):
+        while not control_stop_event.is_set() and (stop_event is None or not stop_event.is_set()):
             now_observer = time.time()
             ordinary_plan_wakeup.clear()
             for root, future in list(futures.items()):
@@ -19020,8 +19038,8 @@ def run_loop(
                 if not active and not cluster_route_allows(config, "import"):
                     continue
                 futures[root] = io_control_executor.submit(_observe_root, inst, admitted_at)
-            if _test_stop_event is not None:
-                _test_stop_event.wait(1.0)
+            if stop_event is not None:
+                stop_event.wait(1.0)
             else:
                 ordinary_plan_wakeup.wait(1.0)
 
@@ -19291,7 +19309,7 @@ def run_loop(
                     return True
             return False
 
-        while not control_stop_event.is_set() and (_test_stop_event is None or not _test_stop_event.is_set()):
+        while not control_stop_event.is_set() and (stop_event is None or not stop_event.is_set()):
             try:
                 for refresh_root, refresh_future in list(dependency_refresh_futures.items()):
                     if not refresh_future.done():
@@ -19753,8 +19771,8 @@ def run_loop(
                     last_error_log = now_error
                     logging.warning("ordinary persisted refill worker failed: %s", exc)
             finally:
-                if _test_stop_event is not None:
-                    _test_stop_event.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
+                if stop_event is not None:
+                    stop_event.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
                 else:
                     ordinary_refill_wakeup.wait(timeout=max(0.2, min(1.0, float(config.dispatch_interval_sec or 1))))
                 ordinary_refill_wakeup.clear()
@@ -19762,7 +19780,7 @@ def run_loop(
 
     recurring_segment_priority_loop = _RecurringSegmentPriorityLoop(priority_executor)
     segment_super_priority_loop = _SegmentSuperPriorityLoop(
-        stop_event=_test_stop_event,
+        stop_event=stop_event,
         start=not single_cycle,
     )
     _refresh_segment_super_priority_workers(
@@ -20818,7 +20836,7 @@ def run_loop(
         nonlocal config, base_config, profile_authority, campaign_whitelist
         nonlocal next_plan_refresh_at, next_update_check_at, next_service_profile_apply_at
         nonlocal last_local_runtime_fp, last_runtime_overrides_fp
-        while _test_stop_event is None or not _test_stop_event.is_set():
+        while stop_event is None or not stop_event.is_set():
             with runtime_overrides_sync_lock:
                 result = _consume_explicit_runtime_poll(config, store, list(installs))
                 status = str(result.get("status") or "error")
@@ -20864,13 +20882,13 @@ def run_loop(
                     except Exception as exc:
                         touch_poll_trigger(config)
                         logging.warning("runtime-overrides poll trigger control worker failed: %s", exc)
-            if _test_stop_event is not None:
-                _test_stop_event.wait(1.0)
+            if stop_event is not None:
+                stop_event.wait(1.0)
             else:
                 time.sleep(1.0)
 
     def _host_manual_job_worker() -> None:
-        while _test_stop_event is None or not _test_stop_event.is_set():
+        while stop_event is None or not stop_event.is_set():
             try:
                 _dispatch_host_manual_requests(
                     config=config,
@@ -20880,8 +20898,8 @@ def run_loop(
                 )
             except Exception as exc:
                 logging.warning("host manual job dispatch failed: %s", exc)
-            if _test_stop_event is not None:
-                _test_stop_event.wait(1.0)
+            if stop_event is not None:
+                stop_event.wait(1.0)
             else:
                 time.sleep(1.0)
 
@@ -21254,7 +21272,7 @@ def run_loop(
     def _wall_clock_dispatch_worker() -> None:
         nonlocal wall_clock_specs, wall_clock_specs_refreshed_at
         while not wall_clock_stop_event.is_set() and (
-            _test_stop_event is None or not _test_stop_event.is_set()
+            stop_event is None or not stop_event.is_set()
         ):
             now_wall = time.time()
             try:
@@ -21281,7 +21299,7 @@ def run_loop(
         """Restart a scheduler lane only for a discovery/render disappearance race."""
 
         while not control_stop_event.is_set() and (
-            _test_stop_event is None or not _test_stop_event.is_set()
+            stop_event is None or not stop_event.is_set()
         ):
             try:
                 worker()
@@ -21289,8 +21307,8 @@ def run_loop(
             except FileNotFoundError as exc:
                 logging.warning("%s scheduler pass skipped unavailable root: %s", name, exc)
                 installs[:] = _scheduler_runnable_installs(installs)
-                if _test_stop_event is not None:
-                    _test_stop_event.wait(1.0)
+                if stop_event is not None:
+                    stop_event.wait(1.0)
                 else:
                     time.sleep(1.0)
 
@@ -21453,7 +21471,7 @@ def run_loop(
     )
     maintenance_cleanup_thread.start()
 
-    while _test_stop_event is None or not _test_stop_event.is_set():
+    while stop_event is None or not stop_event.is_set():
         installs = _scheduler_runnable_installs(installs)
         # Only refresh the snapshot here.  Each configured instance owns an
         # independently waking minute worker, so external handler activity or
@@ -21733,6 +21751,7 @@ def run_loop(
                         store.put_runtime_sync("local_runtime", local_runtime_overrides(config))
                         logging.warning("runtime-sync-v3 durable conflict awaiting operator resolution")
                         runtime_overrides_sync_lock.release()
+                        yield None
                         continue
                     local_runtime_push_pending = True
                     logging.warning(
@@ -22639,10 +22658,12 @@ def run_loop(
                     if backup_lock_active(config):
                         _backup_schedule_defer(store, run_day, schedule_now, "lock_active")
                         logging.info("backup schedule: active backup lock, skip %s", run_day)
+                        yield None
                         continue
                     if not _backup_schedule_claim(store, run_day, schedule_now, max(900.0, float(interval_sec))):
                         _backup_schedule_defer(store, run_day, schedule_now, "claim_active_or_completed")
                         logging.info("backup schedule: durable claim already exists for %s", run_day)
+                        yield None
                         continue
                     def _backup_worker(run_day=run_day, backup_config=config) -> None:
                         try:
@@ -22859,6 +22880,7 @@ def run_loop(
                 if single_cycle:
                     return
                 time.sleep(max(0.1, float(config.dispatch_interval_sec)))
+                yield None
                 continue
             # From here through the plan refresh below, a root-local DB/full
             # scan may take minutes.  Let the independent persisted refill
@@ -24420,6 +24442,7 @@ def run_loop(
             if single_cycle:
                 return
             time.sleep(max(0.1, float(config.dispatch_interval_sec)))
+            yield None
             continue
 
         scheduler_dispatch_pause = False
@@ -26952,10 +26975,9 @@ def run_loop(
             _SEGMENT_DISPATCH_WAKEUP = None
             _ORDINARY_REFILL_WAKEUP = None
             return
-        segment_dispatch_wakeup.wait(
-            timeout=max(5.0 if dispatch_pause else 0.1, float(config.dispatch_interval_sec))
+        yield SchedulerWait(
+            segment_dispatch_wakeup, max(5.0 if dispatch_pause else 0.1, float(config.dispatch_interval_sec))
         )
-        segment_dispatch_wakeup.clear()
 
     maintenance_cleanup_stop.set()
     maintenance_cleanup_wakeup.set()

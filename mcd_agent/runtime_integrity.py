@@ -272,6 +272,22 @@ def check_runtime_integrity(
     main_pid, _ = _systemd_property(service_name, "MainPID")
     systemd_interpreter = Path(_parse_exec_start(exec_raw)) if exec_raw else None
     payload["systemd"] = {"service": service_name, "active_state": active, "main_pid": main_pid, "exec_start": exec_raw, "interpreter": str(systemd_interpreter) if systemd_interpreter else ""}
+    if manifest.get("runtime_layout") == "scheduler-core-v1":
+        expected = [b"-I", b"-m", b"mcd_scheduler_core", b"--provider", b"mautic"]
+        argv = []
+        if main_pid.isdigit() and int(main_pid) > 1:
+            try:
+                argv = Path(f"/proc/{main_pid}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                pass
+        if argv[1:6] != expected:
+            _record_error(errors, "runtime_scheduler_entrypoint_mismatch")
+        else:
+            payload["systemd"]["scheduler_entrypoint"] = "mcd_scheduler_core"
+        core_path = Path(__file__).resolve().parents[1] / "mcd_scheduler_core" / "runtime.py"
+        core_sha = str(manifest_payload.get("mcd_scheduler_core/runtime.py") or "")
+        if not core_path.is_file() or _sha256(core_path) != core_sha:
+            _record_error(errors, "runtime_scheduler_core_hash_mismatch")
     if not exec_raw:
         if strict:
             _record_error(errors, "runtime_systemd_execstart_missing", error=systemd_error)

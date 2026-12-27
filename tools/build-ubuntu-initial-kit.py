@@ -23,12 +23,19 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def scheduler_unit() -> bytes:
-    return (ROOT / "systemd" / "mcd-agent.service").read_bytes().replace(
+def scheduler_unit(*, core_layout: bool = False) -> bytes:
+    unit = (ROOT / "systemd" / "mcd-agent.service").read_bytes().replace(
         b"Description=MCD Agent\n", b"Description=MCD local scheduler\n",
     ).replace(
         b"After=network.target\n", b"After=network.target mcd-updater-recover.service\nRequires=mcd-updater-recover.service\n",
-    ).replace(b"[Service]\n", b"[Service]\nEnvironment=MCD_RUNTIME_ROLE=scheduler\n") + b"Alias=mcd-agent.service\n"
+    )
+    if core_layout:
+        unit = unit.replace(
+            b"-m mcd_agent run --config", b"-I -m mcd_scheduler_core --provider mautic --config",
+        )
+    else:
+        unit = unit.replace(b"[Service]\n", b"[Service]\nEnvironment=MCD_RUNTIME_ROLE=scheduler\n")
+    return unit + b"Alias=mcd-agent.service\n"
 
 
 def build(args: argparse.Namespace) -> None:
@@ -62,7 +69,7 @@ def build(args: argparse.Namespace) -> None:
     bytes_members = {
         "mcd-runtime-manifest.json": manifest_bytes,
         "deployment.json": (json.dumps(deployment, indent=2, sort_keys=True) + "\n").encode(),
-        "mcd.service": scheduler_unit(),
+        "mcd.service": scheduler_unit(core_layout=manifest.get("runtime_layout") == "scheduler-core-v1"),
         "mcd-updater.service": (INSTALLER / "mcd-updater.service").read_bytes(),
         "mcd-updater-recover.service": (INSTALLER / "mcd-updater-recover.service").read_bytes(),
         "mcd-updater.timer": (INSTALLER / "mcd-updater.timer").read_bytes(),

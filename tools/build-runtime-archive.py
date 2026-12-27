@@ -17,7 +17,7 @@ import io
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 
 MANIFEST_NAME = "mcd-runtime-manifest.json"
 MANIFEST_SCHEMA = "mcd-runtime-package-v1"
+SCHEDULER_CORE_LAYOUT = "scheduler-core-v1"
 DEV_CANONICAL_REF = "origin/codex/mcd-1.7.17-plugin-config"
 DEV_REMOTE_REF = "refs/heads/codex/mcd-1.7.17-plugin-config"
 LANE_SPECS = {
@@ -142,6 +143,7 @@ def _canonical_source_commit(
     requested: str,
     lane: str = "stable",
     canonical_ref: str | None = None,
+    *, core_layout: bool = False,
 ) -> tuple[str, dict[str, str]]:
     if lane not in LANE_SPECS:
         raise RuntimeError(f"unsupported release lane: {lane}")
@@ -167,8 +169,10 @@ def _canonical_source_commit(
             f"source commit mismatch: requested={requested} canonical_{lane}={canonical}"
         )
     version = _source_version(source)
-    if re.match(r"^1\.8(?:\.|$)", version):
+    if not core_layout and re.match(r"^1\.8(?:\.|$)", version):
         raise RuntimeError("MCD 1.8 requires a scheduler-core package and separately pinned providers")
+    if core_layout and lane != "stable":
+        raise RuntimeError("scheduler-core release packaging uses the canonical stable source")
     if lane == "dev" and not re.fullmatch(r"1\.7\.\d+", version):
         raise RuntimeError(f"Dev canonical lane requires a 1.7.x source version, got {version}")
     return canonical, {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}
@@ -253,6 +257,96 @@ def _build_wheel(source: Path, wheel_dir: Path) -> Path:
     return wheels[0]
 
 
+def _project_version(project: Path) -> str:
+    match = re.search(r'^version = "([0-9][A-Za-z0-9.+]*)"$', project.read_text(), re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"runtime component version is missing: {project}")
+    return match.group(1)
+
+
+def _build_core_layout(source: Path, stage: Path, work: Path, commit: str) -> tuple[Path, dict[str, dict[str, str]]]:
+    import importlib.util
+    import zipfile
+
+    projects = {
+        "mcd-agent": ("core-runtime", "mcd_scheduler_core"),
+        "mcd-runtime-provider": ("runtime-provider", "mcd_agent"),
+        "mcd-mautic-queue-provider": ("mautic-queue-provider", "mcd_mautic_queue_provider"),
+        "mcd-backup-provider": ("backup-provider", "mcd_backup_provider"),
+    }
+    roots = [module for _, module in projects.values()]
+    manifests = [f"packaging/{project}/pyproject.toml" for project, _ in projects.values()]
+    blob = subprocess.check_output(
+        ["git", "-C", str(source), "archive", "--format=tar", commit, *roots, *manifests, "sitecustomize.py"],
+    )
+    snapshot = work / "tracked"
+    snapshot.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
+        for entry in archive:
+            path = PurePosixPath(entry.name)
+            if entry.isdir():
+                continue
+            if not entry.isfile() or path.is_absolute() or ".." in path.parts:
+                raise RuntimeError("invalid scheduler component source member")
+            output = snapshot / path
+            output.parent.mkdir(exist_ok=True, parents=True)
+            file = archive.extractfile(entry)
+            if file is None:
+                raise RuntimeError("unreadable scheduler component source member")
+            output.write_bytes(file.read())
+    core_version = _project_version(snapshot / manifests[0])
+    source_init = snapshot / "mcd_agent" / "__init__.py"
+    init = re.sub(r'^__version__ = "[^"]+"$', f'__version__ = "{core_version}"',
+                  source_init.read_text(), flags=re.MULTILINE)
+    source_init.write_text(init, encoding="utf-8")
+    shutil.copyfile(source_init, stage / "mcd_agent" / "__init__.py")
+    shutil.copytree(snapshot / "mcd_scheduler_core", stage / "mcd_scheduler_core")
+
+    audit_spec = importlib.util.spec_from_file_location(
+        "mcd_build_component_audit", source / "tools" / "build-scheduler-components.py",
+    )
+    if audit_spec is None or audit_spec.loader is None:
+        raise RuntimeError("core wheel audit is unavailable")
+    audit = importlib.util.module_from_spec(audit_spec)
+    audit_spec.loader.exec_module(audit)
+    epoch = subprocess.check_output(["git", "-C", str(source), "show", "-s", "--format=%ct", commit], text=True).strip()
+    wheels: dict[str, Path] = {}
+    components: dict[str, dict[str, str]] = {}
+    for distribution, (project, module) in projects.items():
+        root = work / project
+        root.mkdir()
+        shutil.copytree(snapshot / module, root / module)
+        project_file = snapshot / "packaging" / project / "pyproject.toml"
+        metadata = project_file.read_text()
+        if distribution == "mcd-runtime-provider":
+            shutil.copyfile(snapshot / "sitecustomize.py", root / "sitecustomize.py")
+        if distribution in {"mcd-mautic-queue-provider", "mcd-backup-provider"}:
+            metadata = re.sub(r'"mcd-scheduler-core[^\"]*"',
+                              '"mcd-agent>=1.8,<1.9", "mcd-runtime-provider>=1,<2"', metadata)
+        (root / "pyproject.toml").write_text(metadata, encoding="utf-8")
+        destination = stage / ("wheel" if distribution == "mcd-agent" else "components")
+        destination.mkdir(exist_ok=True)
+        version = _project_version(project_file)
+        expected = destination / f"{distribution.replace('-', '_')}-{version}-py3-none-any.whl"
+        subprocess.run(
+            [sys.executable, "-m", "pip", "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+             "--disable-pip-version-check", "--wheel-dir", str(destination), str(root)],
+            check=True, stdout=sys.stderr, env={**os.environ, "SOURCE_DATE_EPOCH": epoch},
+        )
+        if not expected.is_file():
+            raise RuntimeError(f"scheduler component wheel was not built: {expected.name}")
+        wheels[distribution] = expected
+        if distribution == "mcd-agent":
+            with zipfile.ZipFile(expected) as package:
+                names = package.namelist()
+                if any(not name.startswith((module + "/", f"mcd_agent-{version}.dist-info/")) for name in names):
+                    raise RuntimeError("main MCD wheel contains files outside the core")
+                audit.audit_core_imports(package, names, module)
+        else:
+            components[distribution] = {"wheel": expected.relative_to(stage).as_posix(), "version": version}
+    return wheels["mcd-agent"], components
+
+
 def _dependency_wheel_inputs(directory: Path | None) -> list[Path]:
     if directory is None:
         return []
@@ -314,13 +408,24 @@ def _write_deterministic_archive(stage: Path, destination: Path) -> None:
 def build(source: Path, destination: Path, *, source_commit: str = "", source_archive_sha256: str = "",
           universal_workload_ref: Path | None = None, universal_workload_archive: Path | None = None,
           dependency_wheelhouse: Path | None = None, lane: str = "stable",
-          canonical_ref: str | None = None) -> Path:
+          canonical_ref: str | None = None, core_layout: bool = False, sandbox: bool = False) -> Path:
     source = source.resolve()
-    source_commit, lane_metadata = _canonical_source_commit(
-        source, source_commit, lane, canonical_ref
-    )
-    version = _source_version(source)
+    if sandbox:
+        if not core_layout or canonical_ref or source_commit != _git_commit(source, "HEAD"):
+            raise RuntimeError("local scheduler QA requires --scheduler-core and the exact source commit")
+        lane_metadata = {"local_ref": "HEAD", "remote_ref": ""}
+    else:
+        source_commit, lane_metadata = _canonical_source_commit(
+            source, source_commit, lane, canonical_ref, core_layout=core_layout,
+        )
+    version = _project_version(source / "packaging" / "core-runtime" / "pyproject.toml") if core_layout else _source_version(source)
     dependency_inputs = _dependency_wheel_inputs(dependency_wheelhouse)
+    if core_layout and (not dependency_inputs or not version.startswith("1.8.")):
+        raise RuntimeError("scheduler-core release requires a 1.8 package and a pinned offline wheelhouse")
+    if core_layout and subprocess.check_output(
+        ["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"],
+    ).strip():
+        raise RuntimeError("scheduler-core release source has modified tracked files")
     if (universal_workload_ref is None) != (universal_workload_archive is None):
         raise RuntimeError("universal workload reference and archive must be supplied together")
     resource_ref = None
@@ -342,21 +447,23 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
     manifest_sha256 = ""
     with tempfile.TemporaryDirectory(prefix="mcd-runtime-build-") as tmp:
         tmp_path = Path(tmp)
-        wheel_dir = tmp_path / "wheelhouse"
-        wheel = _build_wheel(source, wheel_dir)
         stage = tmp_path / "stage"
         stage.mkdir()
         _copy_runtime_resources(source, stage)
+        if core_layout:
+            staged_wheel, components = _build_core_layout(source, stage, tmp_path, source_commit)
+        else:
+            wheel = _build_wheel(source, tmp_path / "wheelhouse")
+            wheel_stage = stage / "wheel"
+            wheel_stage.mkdir()
+            staged_wheel = wheel_stage / wheel.name
+            shutil.copy2(wheel, staged_wheel)
         if resource_ref is not None:
             target = stage / resource_ref["file"]
             if target.exists() or target.is_symlink():
                 raise RuntimeError("universal workload data collides with runtime payload")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(resource_bytes)
-        wheel_stage = stage / "wheel"
-        wheel_stage.mkdir()
-        staged_wheel = wheel_stage / wheel.name
-        shutil.copy2(wheel, staged_wheel)
         dependency_fields = _copy_dependency_wheelhouse(stage, dependency_inputs)
 
         payload: dict[str, str] = {}
@@ -373,6 +480,10 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         manifest.update(dependency_fields)
+        if core_layout:
+            manifest.update(runtime_layout=SCHEDULER_CORE_LAYOUT, component_wheels=components)
+        if sandbox:
+            manifest["status"] = "sandbox_core_fixture"
         if resource_ref is not None:
             manifest["universal_workload_resource_ref"] = resource_ref
         manifest_path = stage / MANIFEST_NAME
@@ -394,10 +505,10 @@ def build(source: Path, destination: Path, *, source_commit: str = "", source_ar
     receipt_path = destination.with_suffix(destination.suffix + ".receipt.json")
     receipt = {
         "schema": "mcd-runtime-package-receipt-v1",
-        "lane": lane,
+        "lane": "local-qa" if sandbox else lane,
         "canonical_ref": lane_metadata["local_ref"],
         "remote_ref": lane_metadata["remote_ref"],
-        "remote_readback": "PASS",
+        "remote_readback": "not_applicable" if sandbox else "PASS",
         "version": version,
         "archive": destination.name,
         "archive_sha256": _sha256(destination),
@@ -437,6 +548,8 @@ def main() -> int:
     parser.add_argument("--dependency-wheelhouse", type=Path)
     parser.add_argument("--universal-workload-ref", type=Path)
     parser.add_argument("--universal-workload-archive", type=Path)
+    parser.add_argument("--scheduler-core", action="store_true", help="Build the separate 1.8 core and provider wheels")
+    parser.add_argument("--sandbox-core", action="store_true", help="Build an explicitly local scheduler QA fixture")
     parser.add_argument(
         "--lane",
         choices=tuple(LANE_SPECS),
@@ -458,6 +571,8 @@ def main() -> int:
         universal_workload_archive=args.universal_workload_archive,
         lane=args.lane,
         canonical_ref=args.canonical_ref,
+        core_layout=args.scheduler_core,
+        sandbox=args.sandbox_core,
     )
     print(receipt)
     return 0

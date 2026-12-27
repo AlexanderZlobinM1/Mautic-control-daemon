@@ -36,13 +36,17 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     manifest = json.loads(data)
     version = manifest.get("version")
     commit = manifest.get("source_commit")
+    core_layout = manifest.get("runtime_layout") == "scheduler-core-v1"
+    sandbox_fixture = manifest.get("status") in {"sandbox_compatibility_fixture", "sandbox_core_fixture"}
     if (manifest.get("schema") != "mcd-runtime-package-v1" or manifest.get("dependency_wheelhouse") != "wheelhouse"
             or not isinstance(version, str) or not re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{0,80}", version)
             or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         raise ValueError("initial DEB requires a pinned runtime with an offline wheelhouse")
+    if version.startswith("1.8.") and not core_layout:
+        raise ValueError("MCD 1.8 requires a scheduler-core runtime package")
     package_version = getattr(args, "package_version", None) or version
     if package_version != version and (
-        manifest.get("status") != "sandbox_compatibility_fixture"
+        not sandbox_fixture
         or not re.fullmatch(re.escape(version) + r"\.aptqa[1-9][0-9]*", package_version)
     ):
         raise ValueError("a separate package version suffix is supported only for local APT QA")
@@ -51,7 +55,7 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     updater_version = args.updater_version
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{0,80}", updater_version):
         raise ValueError("invalid updater DEB version")
-    if manifest.get("status") != "sandbox_compatibility_fixture" and "~qa" in updater_version:
+    if not sandbox_fixture and "~qa" in updater_version:
         raise ValueError("release runtime requires a released updater version")
     output.mkdir()
     control = output / "DEBIAN"
@@ -82,7 +86,7 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     shutil.copyfile(INSTALLER / "initial-mcd.toml", payload / "initial-mcd.toml")
     units = output / "usr" / "lib" / "systemd" / "system"
     units.mkdir(parents=True)
-    (units / "mcd.service").write_bytes(kit.scheduler_unit())
+    (units / "mcd.service").write_bytes(kit.scheduler_unit(core_layout=core_layout))
     stage_updater(args.updater_output, updater_version)
     return {
         "schema": "mcd-initial-ubuntu-deb-v1", "version": package_version, "runtime_version": version,
