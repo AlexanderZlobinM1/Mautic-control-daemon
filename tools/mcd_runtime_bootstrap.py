@@ -49,10 +49,14 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Iterator
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 on Ubuntu 22.04.
+    import tomli as tomllib  # type: ignore[no-redef]
 
 try:
     import fcntl

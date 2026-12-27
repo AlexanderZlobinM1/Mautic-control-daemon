@@ -103,7 +103,7 @@ def stage_updater(output: Path, version: str) -> None:
         "Package: mcd-runtime-updater\n"
         f"Version: {version}\nArchitecture: all\n"
         "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
-        "Depends: python3, systemd\n"
+        "Depends: python3, python3 (>= 3.11) | python3-tomli, systemd\n"
         "Description: MCD runtime update and interrupted activation recovery\n",
     )
     postinst = control / "postinst"
