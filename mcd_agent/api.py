@@ -303,7 +303,9 @@ class APICredentialStore:
         }
 
 
-def registration_for_state(state_db_path: str | Path, *, next_sequence: bool = False) -> dict[str, Any] | None:
+def registration_for_state(state_db_path: str | Path | None, *, next_sequence: bool = False) -> dict[str, Any] | None:
+    if not state_db_path:
+        return None
     path = Path(state_db_path).resolve().parent / "mcd-api-auth.db"
     if not path.is_file():
         return None

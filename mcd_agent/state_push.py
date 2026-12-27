@@ -2322,7 +2322,7 @@ class MCCStatePusher:
         from mcd_agent.api import registration_for_state
 
         return bool(
-            registration_for_state(self.cfg.state_db_path)
+            registration_for_state(getattr(self.cfg, "state_db_path", None))
             or (self.cfg.mcc_push_enabled and self.cfg.mcc_url and self.cfg.mcc_token)
         )
 
@@ -2715,7 +2715,8 @@ class MCCStatePusher:
 
         from mcd_agent.api import registration_for_state
 
-        interval = 60 if registration_for_state(self.cfg.state_db_path) else max(1, int(self.cfg.mcc_push_interval_sec))
+        registered = registration_for_state(getattr(self.cfg, "state_db_path", None))
+        interval = 60 if registered else max(1, int(self.cfg.mcc_push_interval_sec))
         interval_due = (now_ts - self.last_push_ts) >= interval
         change_due = bool(self.cfg.mcc_push_on_change and changed)
         return (
@@ -3064,7 +3065,7 @@ class MCCStatePusher:
     ) -> tuple[bool, str]:
         from mcd_agent.api import APIReceiptStore, post_registration_message, registration_for_state
 
-        registered = registration_for_state(self.cfg.state_db_path, next_sequence=True)
+        registered = registration_for_state(getattr(self.cfg, "state_db_path", None), next_sequence=True)
         if registered:
             # Registration v1 binds these fields to the dedicated outbound bearer.
             # The response cannot dispatch work on this transport.
