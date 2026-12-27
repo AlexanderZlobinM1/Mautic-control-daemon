@@ -157,6 +157,22 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertEqual(metadata["remote_ref"], "refs/heads/main")
         remote.assert_called_once_with(Path("/tmp/source"), "refs/heads/main")
 
+    def test_scheduler_core_uses_the_canonical_18_release_branch(self) -> None:
+        builder = self._builder_module()
+        source = Path("/tmp/source")
+        commit = "3" * 40
+        with (
+            patch.object(builder, "_git_commit", return_value=commit) as local,
+            patch.object(builder, "_remote_branch_commit", return_value=commit) as remote,
+            patch.object(builder, "_source_version", return_value="1.8.0"),
+            patch.object(builder, "_project_version", return_value="1.8.0"),
+        ):
+            resolved, metadata = builder._canonical_source_commit(source, commit, core_layout=True)
+        self.assertEqual(resolved, commit)
+        self.assertEqual(metadata["local_ref"], "origin/release/mcd-1.8")
+        local.assert_any_call(source, "origin/release/mcd-1.8")
+        remote.assert_called_once_with(source, "refs/heads/release/mcd-1.8")
+
     def test_monolithic_lane_cannot_package_the_scheduler_core_version(self) -> None:
         builder = self._builder_module()
         commit = "3" * 40

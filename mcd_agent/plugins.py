@@ -1731,6 +1731,14 @@ def _install_or_replace_plugin(
         td_path = Path(td)
         archive_path = td_path / package_url.rsplit("/", 1)[-1]
         _fetch_file(package_url, token, archive_path, fallback_ip=fallback_ip)
+        expected = str(state_payload.get("sha256") or "")
+        if expected:
+            with archive_path.open("rb") as archive:
+                actual = hashlib.sha256()
+                for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+                    actual.update(chunk)
+            if actual.hexdigest() != expected:
+                raise RuntimeError("plugin_archive_digest_mismatch")
 
         plugins_dir = _resolve_plugins_dir(root, create=False)
         external = _configured_plugin_filesystem_operation(
@@ -3057,6 +3065,7 @@ def _cluster_plugin_delegate_to_reference(
     request_hash: str,
     reference_host: str,
     operation_id: str,
+    expected_packages: dict[str, str] | None = None,
 ) -> int:
     args = _cluster_plugin_cli_args(
         config,
@@ -3064,6 +3073,8 @@ def _cluster_plugin_delegate_to_reference(
         action=action,
         selected=selected,
         operation_id=operation_id,
+        extra_args=["--expected-packages", json.dumps(expected_packages, sort_keys=True)]
+        if expected_packages else None,
     )
     req_id = _cluster_plugin_enqueue_manual_request(
         config,
@@ -3102,6 +3113,7 @@ def _run_cluster_plugin_operation(
     auto_remove_bundles: list[str],
     rows_by_bundle: dict[str, dict[str, Any]],
     operation_id: str | None = None,
+    expected_packages: dict[str, str] | None = None,
 ) -> int:
     if not mysql_state_enabled(config):
         raise RuntimeError("cluster plugin operation requires mysql_hybrid state backend")
@@ -3122,6 +3134,7 @@ def _run_cluster_plugin_operation(
                 request_hash=request_hash,
                 reference_host=reference_host,
                 operation_id=resolved_operation_id,
+                expected_packages=expected_packages,
             )
             if rc != 0:
                 raise RuntimeError(f"cluster reference operation failed rc={rc}")
@@ -3514,6 +3527,7 @@ def run_plugins_interactive(
     cluster_sync_check_digest: str | None = None,
     operation_id: str | None = None,
     _component_preflight_done: bool = False,
+    expected_packages: dict[str, str] | None = None,
 ) -> int:
     if (list_available or list_installed) and root is None:
         if not _component_preflight_done:
@@ -3581,6 +3595,12 @@ def run_plugins_interactive(
     except urllib.error.URLError as e:
         raise RuntimeError(f"Cannot fetch manifest (network/timeout): {e}") from e
 
+    if expected_packages:
+        for package_uid, sha256 in expected_packages.items():
+            matches = [row for row in rows if row.get("package_uid") == package_uid]
+            if (len(matches) != 1 or not isinstance(matches[0].get("item"), dict)
+                    or matches[0]["item"].get("sha256") != sha256):
+                raise RuntimeError("plugin_publication_changed")
     if not rows:
         print("No plugin rows")
         return 0
@@ -3846,6 +3866,7 @@ def run_plugins_interactive(
             auto_remove_bundles=auto_remove_bundles,
             rows_by_bundle=rows_by_bundle,
             operation_id=operation_id,
+            expected_packages=expected_packages,
         )
 
     changed = _apply_plugin_file_changes(
@@ -4026,6 +4047,7 @@ def run_plugins_machine(
     action: str,
     operation_id: str,
     legacy_root: str | None = None,
+    expected_packages: dict[str, str] | None = None,
 ) -> int:
     """Run the existing local plugin transaction and expose one terminal receipt.
 
@@ -4093,6 +4115,7 @@ def run_plugins_machine(
                 no_color=True,
                 yes=True,
                 operation_id=normalized_operation_id,
+                **({"expected_packages": expected_packages} if expected_packages is not None else {}),
             )
         terminal = _terminal_plugin_apply_result(captured.getvalue())
         if terminal is None:

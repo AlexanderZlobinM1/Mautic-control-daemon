@@ -71,12 +71,9 @@ class PreparedTargetTests(unittest.TestCase):
     self.assertGreaterEqual(MAX_INPUT_BYTES, 4 * 1024 * 1024)
 
   def test_dev_candidate_metadata_keeps_approved_baseline(self):
-    from mcd_agent import __version__
-
     contract = json.loads(
         (Path(__file__).parents[1] / "mcd_agent/contracts/mautic-prepared-target-v1.json").read_text()
     )
-    self.assertEqual(__version__, "1.7.114")
     self.assertEqual(contract["candidate"], {
         "agent_version": "1.7.114",
         "lineage": "current-mcd-prepared-target",

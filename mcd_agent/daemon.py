@@ -18335,6 +18335,14 @@ def scheduler_ticks(
     scheduler_last_promoted_roots: frozenset[str] = frozenset()
     scheduler_next_fairness_log_at = 0.0
     pusher = MCCStatePusher(config, runtime_store=store)
+    operation_poll_stop = threading.Event()
+    if not scheduler_only:
+        from mcd_agent.mcc_instance_operations import run_poller
+
+        threading.Thread(
+            target=run_poller, args=(lambda: pusher.cfg, operation_poll_stop),
+            name="mcc-instance-operations", daemon=True,
+        ).start()
     commercial_stop_event = threading.Event()
     commercial_thread: threading.Thread | None = None
     commercial_mode, commercial_mode_reason = (
@@ -26987,6 +26995,7 @@ def scheduler_ticks(
     ordinary_refill_wakeup.set()
     lifecycle_control_executor.shutdown(wait=False, cancel_futures=True)
     io_control_executor.shutdown(wait=False, cancel_futures=True)
+    operation_poll_stop.set()
     commercial_stop_event.set()
     if commercial_thread is not None:
         commercial_thread.join(timeout=2.0)

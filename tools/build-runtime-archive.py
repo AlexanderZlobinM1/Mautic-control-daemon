@@ -30,6 +30,10 @@ from datetime import datetime, timezone
 MANIFEST_NAME = "mcd-runtime-manifest.json"
 MANIFEST_SCHEMA = "mcd-runtime-package-v1"
 SCHEDULER_CORE_LAYOUT = "scheduler-core-v1"
+CORE_CANONICAL_SPEC = {
+    "local_ref": "origin/release/mcd-1.8",
+    "remote_ref": "refs/heads/release/mcd-1.8",
+}
 DEV_CANONICAL_REF = "origin/codex/mcd-1.7.17-plugin-config"
 DEV_REMOTE_REF = "refs/heads/codex/mcd-1.7.17-plugin-config"
 LANE_SPECS = {
@@ -149,12 +153,16 @@ def _canonical_source_commit(
         raise RuntimeError(f"unsupported release lane: {lane}")
     if canonical_ref and lane != "dev":
         raise RuntimeError("canonical ref override is supported only for the Dev lane")
-    spec = _dev_lane_spec(canonical_ref) if lane == "dev" else LANE_SPECS[lane]
+    if core_layout and lane != "stable":
+        raise RuntimeError("scheduler-core release packaging uses the canonical stable source")
+    spec = CORE_CANONICAL_SPEC if core_layout else LANE_SPECS[lane]
+    if lane == "dev":
+        spec = _dev_lane_spec(canonical_ref)
     head = _git_commit(source, "HEAD")
     canonical = _git_commit(source, spec["local_ref"])
     if head != canonical:
         if lane == "stable":
-            raise RuntimeError(f"source checkout is not canonical origin/main: HEAD={head} origin/main={canonical}")
+            raise RuntimeError(f"source checkout is not canonical {spec['local_ref']}: HEAD={head} {spec['local_ref']}={canonical}")
         raise RuntimeError(
             f"source checkout is not canonical Dev ref: HEAD={head} {spec['local_ref']}={canonical}"
         )
@@ -171,8 +179,11 @@ def _canonical_source_commit(
     version = _source_version(source)
     if not core_layout and re.match(r"^1\.8(?:\.|$)", version):
         raise RuntimeError("MCD 1.8 requires a scheduler-core package and separately pinned providers")
-    if core_layout and lane != "stable":
-        raise RuntimeError("scheduler-core release packaging uses the canonical stable source")
+    if core_layout and (
+        not re.fullmatch(r"1\.8\.\d+", version)
+        or version != _project_version(source / "packaging" / "core-runtime" / "pyproject.toml")
+    ):
+        raise RuntimeError("MCD 1.8 source and scheduler-core versions must match")
     if lane == "dev" and not re.fullmatch(r"1\.7\.\d+", version):
         raise RuntimeError(f"Dev canonical lane requires a 1.7.x source version, got {version}")
     return canonical, {"local_ref": spec["local_ref"], "remote_ref": spec["remote_ref"]}
@@ -559,7 +570,7 @@ def main() -> int:
         "--lane",
         choices=tuple(LANE_SPECS),
         default="stable",
-        help="Canonical release lane; stable defaults to origin/main, dev is an explicit 1.7.x lane.",
+        help="Stable 1.8 uses release/mcd-1.8 with --scheduler-core. Dev is an explicit 1.7.x lane.",
     )
     parser.add_argument(
         "--canonical-ref",

@@ -434,3 +434,52 @@ def test_hold_is_an_existing_host_runtime_setting_and_does_not_change_other_valu
     for invalid in ("one", ["../escape"], [None]):
         with pytest.raises(ValueError, match="scenario_update_holds_invalid"):
             apply_runtime_overrides(before, {"scenario_update_holds": invalid})
+
+
+def test_enrolled_agent_refuses_unsigned_or_modified_signed_publications(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from mcd_agent import mcc_instance_operations
+
+    config = _config(tmp_path)
+    package = b"#!/bin/sh\nexit 0\n"
+    offer = _payload(package)
+    enrolled = {"origin": config.mcc_url, "token": "sandbox-token", "host_name": "enrolled",
+                "agent_id": "agent", "host_fingerprint": "fingerprint"}
+    monkeypatch.setattr(mcc_instance_operations, "local_enrollment", lambda _: enrolled)
+    downloads = []
+
+    class Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_exc):
+            return None
+        def read(self, _size):
+            return package
+
+    def download(req, *, timeout):
+        downloads.append(req)
+        return Response()
+
+    monkeypatch.setattr(mcc_instance_operations, "open_enrolled_request", download)
+    publisher = Ed25519PrivateKey.generate()
+    control = Path(config.state_db_path).parent
+    control.mkdir()
+    (control / "scenario-publisher.pub").write_text(publisher.public_key().public_bytes_raw().hex())
+
+    assert scenario_sync.apply_sync(config, offer)["reason"] == "scenario_sync_publisher_untrusted"
+    unsigned_bytes = b"mcd-scenario-publication-v1\x00" + scenario_sync._canonical(offer)
+    signed = {**offer, "publisher_signature": publisher.sign(unsigned_bytes).hex()}
+    assert scenario_sync.apply_sync(config, {**signed, "family": "ubuntu"})["reason"] == "scenario_sync_publisher_untrusted"
+    attacker = Ed25519PrivateKey.generate()
+    forged = {**offer, "publisher_signature": attacker.sign(unsigned_bytes).hex()}
+    assert scenario_sync.apply_sync(config, forged)["reason"] == "scenario_sync_publisher_untrusted"
+    assert downloads == []
+
+    assert scenario_sync.apply_sync(config, signed)["status"] == "activated"
+    assert len(downloads) == 1
+    headers = {key.lower(): value for key, value in downloads[0].header_items()}
+    assert headers["x-mcd-enrollment-token"] == enrolled["token"]
+    assert headers["x-mcd-enrolled-host"] == enrolled["host_name"]
+    assert "authorization" not in headers
+    assert scenario_sync.apply_sync(config, signed)["status"] == "already_current"
+    assert scenario_sync.local_scenario(config, "mautic-upgrade")["version"] == "7.2.3"

@@ -63,9 +63,8 @@ approved flags, immutable artifact bytes, runtime_only evidence and rollback pin
 
 ## Release validation
 
-Start from a clean immutable owner handoff. Canonical builds require the actual
-origin/main gate; isolated QA assembly is separately identified and is not a
-canonical release. Publish immutable artifacts once, verify actual HTTPS bytes
+Start from a clean immutable owner handoff. Canonical builds require the remote branch defined for their release line.
+Isolated QA assembly carries a separate package identity. Publish immutable artifacts once, verify actual HTTPS bytes
 and SHA-256, and atomically compare-and-swap catalog metadata with rollback copies.
 Promote only after the explicitly required source/native/channel gates pass.
 Describe baseline failures and proof limits honestly. Keep host rollout separate.
@@ -75,18 +74,18 @@ or untracked modules never enter the wheel; old local build trees are preserved.
 
 ### Canonical lane selection
 
-The runtime archive builder defaults to the stable lane. Stable builds must have
-`HEAD == origin/main`, the requested source SHA must match that ref, and a fresh
-`git ls-remote origin refs/heads/main` readback must match before packaging.
+The primary MCD branch is `release/mcd-1.8`, which continues the MCD 1.7 line.
+The stable builder uses it with `--scheduler-core`. The branch, the checked-out
+commit and fresh `git ls-remote origin refs/heads/release/mcd-1.8` readback must
+all agree. Source and scheduler-core versions must match. Publish the exact
+Ubuntu system packages through the existing signed APT repository. Jammy and
+Noble use separately qualified offline wheelhouses. Publish each architecture-
+independent package once and reuse the exact bytes for both Ubuntu releases.
 
-The Dev lane is explicit and separate. It may be selected only with
-`--lane dev`; that mode accepts only
-`origin/codex/mcd-1.7.17-plugin-config` and its matching remote ref
-`refs/heads/codex/mcd-1.7.17-plugin-config`. The local HEAD, requested SHA and
-remote readback must all be identical, and the source version must be `1.7.x`.
-The package receipt records the lane and exact local/remote refs. There is no
-arbitrary-ref fallback, no reuse of the stable `origin/main` gate for Dev, and
-no Dev-to-Approved promotion or host assignment implied by a Dev build.
+The existing 1.7 Dev lane remains available for reproducing historical builds.
+`--lane dev` verifies the named canonical 1.7 branch and requires an exact 1.7.x
+version and a fresh remote ref readback. The original `main` ref preserves 1.6
+release history.
 
 ## Operational root-cause gate
 
@@ -99,17 +98,8 @@ original MCD path be tested. Change MCD only when evidence proves that the
 remaining defect is in MCD itself; operational symptoms never justify changing
 the scheduler model.
 
-## Active maintenance scope (2026-12-13)
+## Active maintenance scope
 
-The operator has designated MCD 1.6 as legacy without further support. Preserve
-its published artifacts, installed runtimes and history. Do not start new 1.6
-fixes, backports, native upgrade work or a 1.6.206 release. Unpublished owned
-work is parked recoverably; it is not a gate for 1.7 delivery.
-
-New implementation, regression and publication work applies to MCD 1.7. The
-upgrade composition is an external scenario; MCD owns the internal Mautic and
-patch operations it invokes. The existing channel and rollout gates above still
-apply. This scope does not authorize an Approved promotion, new host assignment,
-forced migration or modification of legacy published bytes.
-Whole-1.7 acceptance remains on HOLD independently of Dev availability and ongoing
-unlisted/native QA. Channel administration must not interrupt those QA actors.
+MCD 1.8 is the active development and release line. MCD 1.6 is unsupported.
+Retain existing artifacts, source history, host assignments and channel pins.
+Operate release publication and rollout as separate actions.

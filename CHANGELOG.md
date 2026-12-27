@@ -1,5 +1,23 @@
+## 1.8.0
+
+- Run the local scheduler, registered HTTPS API and autonomous updater as separate services.
+- Package the scheduler core and its task providers separately. Keep backup work in its own queue under the same scheduler.
+- Install the runtime and system dependencies in one APT transaction on Ubuntu 22.04 and 24.04.
+
+## 1.7.123 - 2026-12-23
+
+- Collect published plugin install and update jobs over the enrolled HTTPS connection. Submit them to the same local queue as the MCD CLI and report its receipts to MCC.
+
 ## 1.7.119 - 2026-12-17
 - Resolve line-based scenario targets from the approved MCC release catalog. Check the current MCC decision before a line transition and report its reasons on refusal. Retain the exact version bindings from existing scenarios.
+
+## Unreleased
+
+- Verify HTTPS scenario offers with the independently installed publisher key
+  before fetching packages using the exact host enrollment. Reject unsigned
+  offers and keep the active runtime after a failed activation.
+
+- Enroll with a code issued by MCC, include per-instance operation support in state pushes, and collect typed jobs over HTTPS.
 
 ## 1.7.117 - 2026-12-16
 - Keep ordinary segment scheduling independent from super-priority workers and their persisted claims. Reconcile lost super-priority workers as failures in their own lane and preserve process ownership across external observation.
