@@ -913,11 +913,17 @@ def _backup_activation_guard(install_dir: Path, config: Path) -> Iterator[None]:
     backup = snapshot.get("backup") if isinstance(snapshot.get("backup"), dict) else {}
     cluster_backup = backup.get("cluster") if isinstance(backup.get("cluster"), dict) else {}
     cluster = snapshot.get("cluster") if isinstance(snapshot.get("cluster"), dict) else {}
-    lock_dir = Path(str(backup.get("lock_dir") or "/opt/mcd/var/locks"))
-    host_name = str(backup.get("host_name") or socket.gethostname() or "host")
+    runtime = snapshot.get("runtime") if isinstance(snapshot.get("runtime"), dict) else {}
+    lock_dir = install_dir / Path(str(backup.get("lock_dir", "/opt/mcd/var/locks")))
+    host_name = str(backup.get("host_name") or "").strip() or socket.gethostname().strip() or "host"
     lock_paths = [lock_dir / f"backup-{_slug(host_name, 'host')}.lock"]
     cluster_enabled = bool(cluster_backup.get("enabled", False))
-    cluster_name = str(cluster.get("name") or cluster.get("id") or backup.get("instance_name") or host_name)
+    cluster_name = (
+        str(runtime.get("cluster_name", cluster.get("name")) or "").strip()
+        or str(runtime.get("cluster_id", cluster.get("id")) or "").strip()
+        or str(backup.get("instance_name") or "").strip()
+        or host_name
+    ).strip("/") or "cluster"
     if cluster_enabled:
         cluster_slug = _slug(cluster_name, "cluster")
         lock_paths.extend(
@@ -934,7 +940,7 @@ def _backup_activation_guard(install_dir: Path, config: Path) -> Iterator[None]:
                 raise BackupInProgress("MCD update deferred: backup lock is active") from exc
         if cluster_enabled and Path("/proc").is_dir():
             mount_base = Path(str(backup.get("mount_base_dir") or "/opt/mcd/var/backup/mounts"))
-            marker = f"{mount_base / _slug(host_name, 'host')}/backup/{cluster_name.strip('/') or 'cluster'}/daily/.incomplete-"
+            marker = f"{mount_base / _slug(host_name, 'host')}/backup/{cluster_name}/daily/.incomplete-"
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdigit():
                     continue

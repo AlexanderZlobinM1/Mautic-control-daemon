@@ -144,7 +144,7 @@ def test_backup_leases_protect_activation_in_both_directions(tmp_path: Path) -> 
     locks = tmp_path / "locks"
     locks.mkdir()
     config = tmp_path / "mcd.toml"
-    config.write_text(f'[backup]\nhost_name="fixture"\nlock_dir="{locks}"\n')
+    config.write_text('[backup]\nhost_name=" fixture "\nlock_dir="locks"\n')
     backup_lock = locks / "backup-fixture.lock"
     with backup_lock.open("a+") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
