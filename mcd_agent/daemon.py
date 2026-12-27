@@ -27,10 +27,22 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from mcd_agent import __version__
-from mcd_scheduler_core import sqlite_lifecycle
-from mcd_scheduler_core.model import RunningTask
+from mcd_scheduler_core.dispatch import (
+    RunningRegistry as _SchedulerRuntimeRegistry,
+    available_slots,
+    round_robin_order as _scheduler_round_robin_order,
+)
+from mcd_scheduler_core.model import COMMAND_SEPARATOR as _CMD_SEP, RunningTask
+from mcd_scheduler_core.model import running_task_from_row as _running_task_from_row, task_key as _task_key
 from mcd_scheduler_core.process import is_pid_alive as _is_pid_alive, pid_cmdline_args as _pid_cmdline_args
-from mcd_scheduler_core.process import process_identity
+from mcd_scheduler_core.process import process_identity, spawn_command as _spawn_command
+from mcd_scheduler_core.reconciliation import (
+    RECONCILIATION_RECEIPT_KEY as _SCHEDULER_RECONCILIATION_RECEIPT_KEY,
+    TaskObservation,
+    reconcile_tasks,
+    write_reconciliation_receipt as _scheduler_reconciliation_receipt,
+)
+from mcd_scheduler_core.store import SQLiteTaskStore, serialize_store_access as _task_store_serialized
 
 try:
     import fcntl
@@ -85,7 +97,6 @@ from mcd_agent.db_watchdog import collect_db_watchdog_snapshot, effective_db_wat
 from mcd_agent.email_counters import repair_campaign_email_counters
 from mcd_agent.executor import render_mautic_command
 from mcd_agent.native_comparator import shared_root_fence_path
-from mcd_agent.state_db import connect_state_db, passive_checkpoint
 from mcd_agent import state_recovery
 from mcd_agent.empty_leads_cleanup import CleanupBusy, delete_empty_leads_safely
 from mcd_agent.cleanup_schedule import in_hhmm_window as _in_hhmm_window
@@ -262,7 +273,6 @@ from mcd_agent.state_backend import (
 from mcd_agent.commercial_self_hosted import ExternalProcessPolicy, SelfHostedPortalWorker, SelfHostedScenarioExecutor, default_scenario_runner_argv
 from mcd_agent.commercial_portal import CommercialState, PortalClient, build_standalone_settings_snapshot, canonical_json, portal_state_identity
 
-_CMD_SEP = "\x1f"
 _M4_CAMPAIGN_DELETED_CLAUSE_RE = re.compile(r"\s+AND\s*\(?\s*c\.deleted\s+IS\s+NULL\s*\)?", re.IGNORECASE)
 _SEGMENT_STALE_PRIORITY_SEC = 24 * 3600
 _SEGMENT_STUCK_SPILLOVER_SEC = 2 * 3600
@@ -3931,7 +3941,6 @@ _CAMPAIGN_EXACT_TASK_TYPES = frozenset(
 )
 _STATIC_SEGMENT_TASK_TYPES = frozenset({"segment_priority", "segment_super_priority"})
 _SEGMENT_RUNTIME_TASK_TYPES = frozenset({"segment", "segment_sql", "import", *_STATIC_SEGMENT_TASK_TYPES})
-_SCHEDULER_RECONCILIATION_RECEIPT_KEY = "scheduler_reconciliation_last_receipt"
 _SEGMENT_RUNTIME_MARKER_SCHEMA = "mcd-segment-runtime-marker-v1"
 _SEGMENT_RUNTIME_MARKER_PREFIX = "segment_runtime:"
 _SEGMENT_ORPHAN_GRACE_SEC = 60
@@ -9958,27 +9967,6 @@ _SCHEDULER_DISTRIBUTION_SERVED_ROOTS: set[str] = set()
 _SCHEDULER_DISTRIBUTION_CURSOR = 0
 
 
-def _scheduler_round_robin_order(
-    ready_roots: Iterable[object],
-    worker_slots: int,
-    *,
-    cursor: int = 0,
-) -> list[str]:
-    """Return the sliding root order used by shared regular admission.
-
-    The first pass contains each root at most once. When fewer roots than
-    workers are ready, subsequent passes may repeat roots, which is the
-    intended independent-worker behavior under the per-root/profile guards.
-    """
-
-    roots = list(dict.fromkeys(str(root).strip() for root in ready_roots if str(root).strip()))
-    if not roots:
-        return []
-    start = int(cursor or 0) % len(roots)
-    rotated = roots[start:] + roots[:start]
-    return [rotated[index % len(rotated)] for index in range(max(1, int(worker_slots or 1)))]
-
-
 def _scheduler_pending_roots(
     installs: Iterable[object],
     *,
@@ -10830,10 +10818,9 @@ def _scheduler_host_slots_available(
         and host_limit > 0
         and normalized in _SCHEDULER_SHARED_WORK_TASK_TYPES
     ):
-        effective_limit = host_limit
+        reserve = 0
         if normalized in _SCHEDULER_BACKGROUND_TASK_TYPES and host_limit > 1:
             reserve = max(0, int(getattr(config, "scheduler_emergency_reserved_slots", 1) or 0))
-            effective_limit = max(1, host_limit - min(host_limit - 1, reserve))
         running_total = _scheduler_actual_work_count(
             running,
             priority_executor=priority_executor,
@@ -10843,13 +10830,13 @@ def _scheduler_host_slots_available(
         # configured a host-wide safety cap.  With an explicit cap, counting
         # only "additional" work would let one baseline per root bypass the
         # cap and fan out past the host limit.
-        shared_running_total = running_total
         with _SCHEDULER_FAIRNESS_LOCK:
             reserved_root = _SCHEDULER_FAIRNESS_RESERVED_ROOT
             reservation_claimed = reserved_root in _SCHEDULER_FAIRNESS_CLAIMED_ROOTS
-        if reserved_root and not reservation_claimed and root != reserved_root:
-            effective_limit = max(0, effective_limit - 1)
-        return max(0, effective_limit - shared_running_total)
+        return available_slots(
+            host_limit, running_total, emergency_reserve=reserve,
+            reserved_turn=bool(reserved_root and not reservation_claimed and root != reserved_root),
+        )
     limit = _scheduler_host_lane_limit(config, task_type)
     if limit <= 0:
         return None
@@ -10950,15 +10937,14 @@ def _scheduler_instance_slots_available(
         return 1
     if limit <= 0:
         return None
-    if normalized in _SCHEDULER_BACKGROUND_TASK_TYPES and root in _SCHEDULER_PRIORITY_PENDING_ROOTS:
-        limit = max(0, limit - 1)
+    reserved_turn = normalized in _SCHEDULER_BACKGROUND_TASK_TYPES and root in _SCHEDULER_PRIORITY_PENDING_ROOTS
     running_total = _scheduler_actual_work_count(
         running,
         root=root,
         priority_executor=priority_executor,
         store=store,
     )
-    return max(0, limit - running_total)
+    return available_slots(limit, running_total, reserved_turn=reserved_turn)
 
 
 def _segment_sql_running_state_ids(
@@ -11780,23 +11766,6 @@ def _backup_dispatch_pause_state(
     if 0 < sec_to_next <= pre_pause_sec:
         return True, f"pre_backup_window_{sec_to_next}s"
     return False, ""
-
-
-class _SchedulerRuntimeRegistry(dict[str, RunningTask]):
-    """Snapshot iteration for the shared registry's root-local workers.
-
-    The main dispatcher may be inside a slow root-local SQL call while the
-    persisted refill worker admits a different root. Returning snapshots for
-    iteration prevents a cross-root launch from invalidating a concurrent
-    lifecycle/count scan; the actual claim-to-spawn transition remains
-    serialized by ``_SCHEDULER_RUNTIME_LOCK``.
-    """
-
-    def values(self):  # type: ignore[override]
-        return list(super().values())
-
-    def items(self):  # type: ignore[override]
-        return list(super().items())
 
 
 def _load_id_file(path: str | None) -> set[int]:
@@ -13440,38 +13409,10 @@ def _compute_throttle_active(samples: deque[tuple[float, int]], threshold: int, 
     return min(v for _, v in samples) >= threshold
 
 
-def _task_store_serialized(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Serialize every TaskStore operation that can touch a shared DB handle.
-
-    ``TaskStore`` intentionally uses one SQLite connection for the daemon's
-    scheduler and state-push threads. ``check_same_thread=False`` permits that
-    ownership model, but it does not make a connection re-entrant: an
-    overlapping ``execute``/``commit`` can raise ``sqlite3.InterfaceError``
-    and leave the scheduler with in-flight work marked lost. Keep the lock at
-    the store boundary so SQLite and the optional MySQL handle follow the same
-    transaction ordering, without coupling the fix to a host or task type.
-    """
-
-    @wraps(method)
-    def _serialized(self: "TaskStore", *args: Any, **kwargs: Any) -> Any:
-        with self._db_lock:
-            return method(self, *args, **kwargs)
-
-    return _serialized
-
-
-class TaskStore:
+class TaskStore(SQLiteTaskStore):
     def __init__(self, path: str, cfg: AgentConfig | None = None) -> None:
-        self.path = path
         self.cfg = cfg
-        self._db_lock = threading.RLock()
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
-        try:
-            self._init_sqlite_schema()
-        except BaseException:
-            self.conn.close()
-            raise
+        super().__init__(path)
         self._node_id = _state_node_id(cfg)
         aliases = {str(self._node_id or "").strip()}
         if cfg is not None:
@@ -13508,11 +13449,7 @@ class TaskStore:
             pass
         self._mysql_conn = None
         try:
-            passive_checkpoint(self.conn)
-        except Exception:
-            pass
-        try:
-            self.conn.close()
+            super().close()
         except Exception:
             pass
 
@@ -13524,10 +13461,6 @@ class TaskStore:
         aliases = tuple(sorted(self._node_aliases or {self._node_id}))
         placeholders = ",".join(["%s"] * len(aliases))
         return placeholders, aliases
-
-    @_task_store_serialized
-    def _init_sqlite_schema(self) -> None:
-        sqlite_lifecycle.initialize(self.conn)
 
     @_task_store_serialized
     def _mysql_mark_error(self) -> None:
@@ -13601,11 +13534,6 @@ class TaskStore:
         except Exception:
             self._mysql_mark_error()
             raise
-
-    @_task_store_serialized
-    def _sqlite_fetchall_dicts(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
-        cur = self.conn.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
 
     @_task_store_serialized
     def _sqlite_prune_for_failover(self) -> None:
@@ -13995,7 +13923,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        return sqlite_lifecycle.add_running(self.conn, task)
+        return super().add_running(task)
 
     @_task_store_serialized
     def finish(self, row_id: int, state: str, rc: int | None, note: str | None) -> None:
@@ -14020,7 +13948,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        sqlite_lifecycle.finish(self.conn, row_id, state, rc, note, now)
+        super().finish(row_id, state, rc, note, finished_at=now)
 
     @_task_store_serialized
     def running_rows(self) -> list[dict[str, object]]:
@@ -14034,7 +13962,7 @@ class TaskStore:
                     )
                 except Exception:
                     pass
-        return self._sqlite_fetchall_dicts("SELECT * FROM tasks WHERE state='running' ORDER BY id ASC")
+        return super().running_rows()
 
     @_task_store_serialized
     def running_rows_for_root(self, root: str) -> list[dict[str, object]]:
@@ -14054,10 +13982,7 @@ class TaskStore:
                     )
                 except Exception:
                     pass
-        return self._sqlite_fetchall_dicts(
-            "SELECT * FROM tasks WHERE root=? AND state='running' ORDER BY id ASC",
-            (root_value,),
-        )
+        return super().running_rows_for_root(root_value)
 
     @_task_store_serialized
     def running_count(self) -> int:
@@ -14072,8 +13997,7 @@ class TaskStore:
                     return int((rows[0].get("cnt") if rows else 0) or 0)
                 except Exception:
                     pass
-        row = self.conn.execute("SELECT COUNT(*) AS cnt FROM tasks WHERE state='running'").fetchone()
-        return int(row["cnt"] if row else 0)
+        return super().running_count()
 
     @_task_store_serialized
     def running_task_summaries(self) -> list[dict[str, object]]:
@@ -14092,9 +14016,7 @@ class TaskStore:
                     )
                 except Exception:
                     pass
-        return self._sqlite_fetchall_dicts(
-            "SELECT id, root, task_type, entity_id, pid, command_str FROM tasks WHERE state='running' ORDER BY id ASC"
-        )
+        return super().running_task_summaries()
 
     @_task_store_serialized
     def has_running_task_key(self, task_key: str) -> bool:
@@ -14114,11 +14036,7 @@ class TaskStore:
                     return bool(rows)
                 except Exception:
                     pass
-        row = self.conn.execute(
-            "SELECT 1 AS present FROM tasks WHERE state='running' AND task_key=? LIMIT 1",
-            (str(task_key),),
-        ).fetchone()
-        return bool(row)
+        return super().has_running_task_key(task_key)
 
     @_task_store_serialized
     def last_task_started_at(self, task_key: str) -> float:
@@ -14137,11 +14055,7 @@ class TaskStore:
                     return float((rows[0].get("started_at") if rows else 0.0) or 0.0)
                 except Exception:
                     pass
-        row = self.conn.execute(
-            "SELECT MAX(started_at) AS started_at FROM tasks WHERE task_key=?",
-            (str(task_key),),
-        ).fetchone()
-        return float((row["started_at"] if row else 0.0) or 0.0)
+        return super().last_task_started_at(task_key)
 
     @_task_store_serialized
     def recent_task_problem_counts(
@@ -14794,15 +14708,7 @@ class TaskStore:
                     )
                 except Exception:
                     pass
-        self.conn.execute(
-            """
-            INSERT INTO runtime_sync(key, payload_json, updated_at)
-            VALUES(?,?,?)
-            ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
-            """,
-            (str(key), json.dumps(payload, ensure_ascii=False), now),
-        )
-        self.conn.commit()
+        super().put_runtime_sync(key, payload, updated_at=now)
 
     @_task_store_serialized
     def get_runtime_sync(self, key: str) -> dict[str, object] | None:
@@ -14822,20 +14728,7 @@ class TaskStore:
                                 return payload
                 except Exception:
                     pass
-        row = self.conn.execute(
-            "SELECT payload_json FROM runtime_sync WHERE key=? LIMIT 1",
-            (str(key),),
-        ).fetchone()
-        if not row:
-            return None
-        raw = str(row["payload_json"] or "").strip()
-        if not raw:
-            return None
-        try:
-            payload = json.loads(raw)
-        except Exception:
-            return None
-        return payload if isinstance(payload, dict) else None
+        return super().get_runtime_sync(key)
 
     @_task_store_serialized
     def delete_runtime_sync(self, keys: list[str]) -> int:
@@ -14931,9 +14824,9 @@ class TaskStore:
         if request_key is not None:
             if self._mysql_mode or target_host_name is not None or not request_instance_uid:
                 raise ValueError("manual_request_binding_unsupported")
-            return sqlite_lifecycle.enqueue_bound(
-                self.conn, root=str(root), task_type=str(task_type), entity_id=entity_id,
-                command_str=str(command_str), timeout_sec=int(timeout_sec), subject_id=request_instance_uid,
+            return self.enqueue_bound_request(
+                root=root, task_type=task_type, entity_id=entity_id,
+                command_str=command_str, timeout_sec=timeout_sec, subject_id=request_instance_uid,
                 request_key=request_key, requested_at=now,
             )
         target_host = str(target_host_name or self._node_id).strip() or self._node_id
@@ -15011,16 +14904,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        return self._sqlite_fetchall_dicts(
-            """
-            SELECT *
-            FROM manual_requests
-            WHERE status='pending' AND root=?
-            ORDER BY requested_at ASC, id ASC
-            LIMIT ?
-            """,
-            (str(root), lim),
-        )
+        return super().pending_manual_requests(root, lim)
 
     @_task_store_serialized
     def get_manual_request_status(self, req_id: int) -> str | None:
@@ -15048,10 +14932,7 @@ class TaskStore:
                         return str(rows[0].get("status") or "")
                 except Exception:
                     pass
-        row = self.conn.execute("SELECT status FROM manual_requests WHERE id=?", (int(req_id),)).fetchone()
-        if not row:
-            return None
-        return str(row["status"])
+        return super().get_manual_request_status(req_id)
 
     @_task_store_serialized
     def cancel_manual_request(self, req_id: int, note: str = "fallback_direct_exec") -> bool:
@@ -15082,16 +14963,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        cur = self.conn.execute(
-            """
-            UPDATE manual_requests
-            SET status='cancelled', note=?, finished_at=?
-            WHERE id=? AND status='pending'
-            """,
-            (str(note), now, int(req_id)),
-        )
-        self.conn.commit()
-        return int(cur.rowcount or 0) > 0
+        return super().cancel_manual_request(req_id, note, finished_at=now)
 
     @_task_store_serialized
     def mark_manual_request_launched(self, req_id: int, task_key: str) -> None:
@@ -15122,15 +14994,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        self.conn.execute(
-            """
-            UPDATE manual_requests
-            SET status='launched', task_key=?, launched_at=?, note=NULL
-            WHERE id=? AND status='pending'
-            """,
-            (str(task_key), now, int(req_id)),
-        )
-        self.conn.commit()
+        super().mark_manual_request_launched(req_id, task_key, launched_at=now)
 
     @_task_store_serialized
     def finish_manual_request(self, req_id: int, status: str, note: str | None = None) -> None:
@@ -15161,15 +15025,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        self.conn.execute(
-            """
-            UPDATE manual_requests
-            SET status=?, note=?, finished_at=?
-            WHERE id=? AND status IN ('pending','launched')
-            """,
-            (str(status), note, now, int(req_id)),
-        )
-        self.conn.commit()
+        super().finish_manual_request(req_id, status, note, finished_at=now)
 
 
 def _pid_mcd_ownership(pid: int) -> dict[str, str]:
@@ -15882,43 +15738,6 @@ def _terminate_external_task_group(
         "terminated" if not evidence["process_group_alive_after"] else "termination_pending"
     )
     return evidence
-
-
-def _spawn_command(
-    *,
-    root: str,
-    args: list[str],
-    stdout_path: str = "",
-    stderr_path: str = "",
-    ownership: Mapping[str, object] | None = None,
-) -> subprocess.Popen[bytes]:
-    stdout_handle = open(stdout_path, "wb") if stdout_path else None
-    stderr_handle = open(stderr_path, "wb") if stderr_path else None
-    try:
-        child_env = os.environ.copy()
-        if ownership:
-            child_env["MCD_TASK_OWNER"] = "mcd"
-            for key, value in ownership.items():
-                child_env[f"MCD_TASK_{str(key).upper()}"] = str(value)
-        return subprocess.Popen(
-            args,
-            cwd=root,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout_handle or subprocess.DEVNULL,
-            stderr=stderr_handle or subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    finally:
-        if stdout_handle is not None:
-            stdout_handle.close()
-        if stderr_handle is not None:
-            stderr_handle.close()
-
-
-def _task_key(root: str, task_type: str, entity_id: int | None) -> str:
-    eid = "-" if entity_id is None else str(entity_id)
-    return f"{root}|{task_type}|{eid}"
 
 
 def _task_ownership_env(
@@ -20359,85 +20178,6 @@ def _monitor_running(
             )
 
 
-def _running_task_from_row(row: dict[str, object]) -> RunningTask:
-    return RunningTask(
-        row_id=int(row["id"]),
-        root=str(row["root"]),
-        task_key=str(row["task_key"]),
-        task_type=str(row["task_type"]),
-        entity_id=int(row["entity_id"]) if row["entity_id"] is not None else None,
-        command_str=str(row["command_str"]),
-        timeout_sec=int(row["timeout_sec"]),
-        attempts=int(row["attempts"]),
-        started_at=float(row["started_at"]),
-        pid=int(row["pid"]),
-        manual_request_id=int(row["manual_request_id"]) if row["manual_request_id"] is not None else None,
-    )
-
-
-def _scheduler_reconciliation_receipt(
-    store: TaskStore,
-    task: RunningTask,
-    *,
-    state: str,
-    reason: str,
-    note: str,
-    evidence: Mapping[str, object] | None = None,
-) -> None:
-    """Persist an auditable stale/recovered terminal result.
-
-    ``tasks.state`` keeps the historical scheduler states (``lost`` or
-    ``done``) for consumers that depend on them. The receipt is the explicit
-    reconciliation contract: it distinguishes stale release from successful
-    recovery and records the independent evidence for the transition.
-    """
-
-    def _json_safe(value: object) -> object:
-        if value is None or isinstance(value, (bool, int, float, str)):
-            return value
-        if isinstance(value, Mapping):
-            return {str(key): _json_safe(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return [_json_safe(item) for item in value]
-        return repr(value)
-
-    age_sec = max(0.0, time.time() - float(task.started_at or time.time()))
-    evidence_payload: dict[str, object] = {
-        "pid_alive": False,
-        "pid_start_identity": "missing",
-        "age_sec": age_sec,
-    }
-    if isinstance(evidence, Mapping):
-        safe = _json_safe(evidence)
-        if isinstance(safe, Mapping):
-            evidence_payload.update(safe)
-    payload = {
-        "schema": "mcd-scheduler-reconciliation-receipt-v1",
-        "updated_at": time.time(),
-        "state": str(state),
-        "outcome": str(state),
-        "reason": str(reason),
-        "note": str(note),
-        "task_id": int(task.row_id),
-        "task_key": str(task.task_key),
-        "root": str(task.root),
-        "task_type": str(task.task_type),
-        "entity_id": task.entity_id,
-        "pid": int(task.pid),
-        "parent_task_key": str(getattr(task, "parent_task_key", "") or ""),
-        "parent_pid": getattr(task, "parent_pid", None),
-        "child_process": bool(getattr(task, "child_process", False)),
-        "age_sec": age_sec,
-        "pid_alive": bool(evidence_payload.get("pid_alive")),
-        "command": str(task.command_str),
-        "evidence": evidence_payload,
-    }
-    try:
-        store.put_runtime_sync(_SCHEDULER_RECONCILIATION_RECEIPT_KEY, payload)
-    except Exception:
-        logging.debug("scheduler reconciliation receipt write failed", exc_info=True)
-
-
 def _reconcile_running_state(
     *,
     store: TaskStore,
@@ -20445,82 +20185,20 @@ def _reconcile_running_state(
     popens: dict[str, subprocess.Popen[bytes]],
     segment_liveness_probe: Callable[[RunningTask], Mapping[str, object] | bool] | None = None,
 ) -> dict[str, int]:
-    stats = {
-        "tracked_total": 0,
-        "kept": 0,
-        "adopted": 0,
-        "lost_pid": 0,
-        "lost_cmd": 0,
-        "duplicate": 0,
-        "shadow_replaced": 0,
-        "detached_memory": 0,
-    }
-
+    shadow_replaced = 0
     try:
-        shadow = store.sync_sqlite_running_shadow()
-        stats["shadow_replaced"] = int(shadow.get("replaced", 0) or 0)
+        shadow_replaced = int(store.sync_sqlite_running_shadow().get("replaced", 0) or 0)
     except Exception:
         pass
-    # The lifecycle monitor owns the exit status while this daemon holds
-    # the matching Popen. A finished child can already be absent from ps
-    # when reconciliation takes its snapshot. Preserve the actual exit code.
+
     supervised_rows = {
         task.row_id
         for key, task in list(running.items())
         if task.task_type in {"segment", "segment_super_priority"}
         and getattr(popens.get(key), "pid", None) == task.pid
     }
-    rows = store.running_rows()
-    stats["tracked_total"] = len(rows)
-    row_keys = {str(row.get("task_key") or "") for row in rows if str(row.get("task_key") or "")}
 
-    def _detach(task: RunningTask) -> None:
-        current = running.get(task.task_key)
-        if current is not None and (
-            int(getattr(current, "row_id", 0) or 0) == int(task.row_id)
-            and int(getattr(current, "pid", 0) or 0) == int(task.pid)
-        ):
-            running.pop(task.task_key, None)
-            stats["detached_memory"] += 1
-        proc = popens.get(task.task_key)
-        if proc is not None and int(getattr(proc, "pid", 0) or 0) == int(task.pid):
-            popens.pop(task.task_key, None)
-
-    def _receipt(task: RunningTask, note: str, reason: str) -> None:
-        age_sec = max(0.0, time.time() - float(task.started_at or time.time()))
-        _scheduler_reconciliation_receipt(
-            store,
-            task,
-            state="stale",
-            reason=reason,
-            note=note,
-            evidence={
-                "pid_alive": False,
-                "pid_start_identity": "missing",
-            },
-        )
-        logging.warning(
-            "[%s] stale task reconciled: type=%s entity=%s pid=%s age_sec=%.1f reason=%s",
-            task.root,
-            task.task_type,
-            task.entity_id,
-            task.pid,
-            age_sec,
-            reason,
-        )
-
-    # A concurrent lifecycle monitor or a previous reconciliation may have
-    # already terminalized a row. Never retain its in-memory owner: a missing
-    # durable row is not an implicit live lease.
-    for key, current in list(running.items()):
-        if str(key) not in row_keys and int(getattr(current, "row_id", 0) or 0) > 0:
-            _detach(current)
-    if not rows:
-        return stats
-
-    valid_by_key: dict[str, RunningTask] = {}
-
-    def _liveness_active(task: RunningTask) -> bool:
+    def liveness_active(task: RunningTask) -> bool:
         if task.task_type not in _SEGMENT_RUNTIME_TASK_TYPES:
             return False
         evidence: Mapping[str, object] | bool = {}
@@ -20532,130 +20210,56 @@ def _reconcile_running_state(
         if isinstance(evidence, Mapping):
             if bool(evidence.get("confirmed_clear")):
                 return False
-            if any(
-                bool(evidence.get(key))
-                for key in ("active", "process", "db", "db_process", "runtime_confirmed", "completed")
-            ):
-                _segment_runtime_marker_write(store, task, status="running", now_ts=time.time())
-                return True
-        elif bool(evidence):
+            active = any(bool(evidence.get(key)) for key in (
+                "active", "process", "db", "db_process", "runtime_confirmed", "completed",
+            ))
+        else:
+            active = bool(evidence)
+        if active:
             _segment_runtime_marker_write(store, task, status="running", now_ts=time.time())
             return True
         return _segment_runtime_marker_orphan_active(store, task, now_ts=time.time())
 
-    for row in rows:
-        task = _running_task_from_row(row)
+    def observe(task: RunningTask) -> TaskObservation:
+        # A matching local supervisor can still collect the real exit status.
         if task.row_id in supervised_rows:
-            stats["kept"] += 1
-            continue
+            return TaskObservation("supervised")
         if task.task_type == "campaign_native_fallback" and (
             _fallback_local_waiter(task) or store.get_runtime_sync(_fallback_recovery_key(task))
         ):
-            # The priority executor owns normal exit status. After intervention
-            # the watchdog keeps the row until the entire process group exits.
-            valid_by_key[task.task_key] = task
-            continue
+            return TaskObservation("owned_exit")
+        segment = task.task_type in _SEGMENT_RUNTIME_TASK_TYPES
         if not _is_pid_alive(task.pid):
-            if _liveness_active(task):
-                valid_by_key[task.task_key] = task
-                stats.setdefault("deferred_liveness", 0)
-                stats["deferred_liveness"] += 1
-                continue
-            loss_note = (
-                "stale:pid_missing"
-                if task.task_type in _SEGMENT_RUNTIME_TASK_TYPES
-                else "stale:pid_not_alive"
-            )
-            _segment_runtime_marker_write(store, task, status="terminal", now_ts=time.time(), note=loss_note)
-            store.finish(task.row_id, state="lost", rc=None, note=loss_note)
-            _static_lane_terminal_for_task(
-                store,
-                task,
-                success=False,
-                note=loss_note,
-                now_ts=time.time(),
-            )
-            _receipt(task, loss_note, "pid_missing")
-            _detach(task)
-            stats["lost_pid"] += 1
-            continue
+            if liveness_active(task):
+                return TaskObservation("deferred")
+            return TaskObservation("lost_pid", "stale:pid_missing" if segment else "stale:pid_not_alive")
         if not _pid_matches_task_command(task.pid, task.command_str):
-            if _liveness_active(task):
-                valid_by_key[task.task_key] = task
-                stats.setdefault("deferred_liveness", 0)
-                stats["deferred_liveness"] += 1
-                continue
-            loss_note = (
-                "stale:pid_command_mismatch"
-                if task.task_type in _SEGMENT_RUNTIME_TASK_TYPES
-                else "stale:pid_cmd_mismatch"
-            )
-            _segment_runtime_marker_write(store, task, status="terminal", now_ts=time.time(), note=loss_note)
-            store.finish(task.row_id, state="lost", rc=None, note=loss_note)
-            _static_lane_terminal_for_task(
-                store,
-                task,
-                success=False,
-                note=loss_note,
-                now_ts=time.time(),
-            )
-            _receipt(task, loss_note, "pid_command_mismatch")
-            _detach(task)
-            stats["lost_cmd"] += 1
-            continue
-
-        # Refresh the persisted marker for adopted runtime work.  This records
-        # the PID start ticks through the same PID-reuse-safe primitive used by
-        # update admission, so a legacy marker cannot make a recycled PID look
-        # like independent liveness evidence.
-        if task.task_type in _SEGMENT_RUNTIME_TASK_TYPES:
+            if liveness_active(task):
+                return TaskObservation("deferred")
+            return TaskObservation("lost_cmd", "stale:pid_command_mismatch" if segment else "stale:pid_cmd_mismatch")
+        if segment:
             _segment_runtime_marker_write(store, task, status="running", now_ts=time.time())
+        return TaskObservation("live")
 
-        prev = valid_by_key.get(task.task_key)
-        if prev is None:
-            valid_by_key[task.task_key] = task
-            continue
+    def prepare_loss(task: RunningTask, note: str) -> None:
+        _segment_runtime_marker_write(store, task, status="terminal", now_ts=time.time(), note=note)
 
-        keep = prev
-        current = running.get(task.task_key)
-        if current is not None:
-            if task.pid == current.pid:
-                keep = task
-            elif prev.pid == current.pid:
-                keep = prev
-            elif (task.started_at, task.row_id) >= (prev.started_at, prev.row_id):
-                keep = task
-        elif (task.started_at, task.row_id) >= (prev.started_at, prev.row_id):
-            keep = task
+    def record_loss(task: RunningTask, note: str, reason: str) -> None:
+        _static_lane_terminal_for_task(store, task, success=False, note=note, now_ts=time.time())
+        age_sec = max(0.0, time.time() - float(task.started_at or time.time()))
+        _scheduler_reconciliation_receipt(
+            store, task, state="stale", reason=reason, note=note,
+            evidence={"pid_alive": False, "pid_start_identity": "missing"},
+        )
+        logging.warning(
+            "[%s] stale task reconciled: type=%s entity=%s pid=%s age_sec=%.1f reason=%s",
+            task.root, task.task_type, task.entity_id, task.pid, age_sec, reason,
+        )
 
-        loser = prev if keep is task else task
-        store.finish(loser.row_id, state="lost", rc=None, note="duplicate_task_key")
-        stats["duplicate"] += 1
-        valid_by_key[task.task_key] = keep
-
-    for key, task in valid_by_key.items():
-        cur = running.get(key)
-        if cur is None:
-            running[key] = task
-            proc = popens.get(key)
-            if proc is not None and proc.pid != task.pid:
-                popens.pop(key, None)
-            stats["adopted"] += 1
-            continue
-        if (
-            cur.row_id != task.row_id
-            or cur.pid != task.pid
-            or cur.attempts != task.attempts
-            or abs(cur.started_at - task.started_at) > 0.001
-        ):
-            running[key] = task
-            proc = popens.get(key)
-            if proc is not None and proc.pid != task.pid:
-                popens.pop(key, None)
-            stats["adopted"] += 1
-        else:
-            stats["kept"] += 1
-    return stats
+    return reconcile_tasks(
+        store=store, running=running, popens=popens, observe=observe,
+        prepare_loss=prepare_loss, record_loss=record_loss, shadow_replaced=shadow_replaced,
+    )
 
 
 def _mark_external_entities_executed(

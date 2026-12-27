@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcd-scheduler-core"
-version = "1.8.0a1"
-description = "Extracted MCD scheduler lifecycle primitives"
+version = "1.8.0a2"
+description = "MCD scheduler task storage, process lifecycle and lane mechanics"
 requires-python = ">=3.10"
 
 [tool.setuptools]

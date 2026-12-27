@@ -7,6 +7,7 @@ import pytest
 from mcd_agent.daemon import RunningTask, TaskStore
 from mcd_scheduler_core import sqlite_lifecycle
 from mcd_scheduler_core.model import RunningTask as CoreRunningTask
+from mcd_scheduler_core.store import SQLiteTaskStore
 
 
 def test_core_and_compatibility_scheduler_share_the_existing_rows(tmp_path: Path):
@@ -37,3 +38,23 @@ def test_core_and_compatibility_scheduler_share_the_existing_rows(tmp_path: Path
     with closing(sqlite3.connect(path)) as conn:
         assert sqlite_lifecycle.read_bound(conn, input_fields["request_key"])["status"] == "done"
         assert conn.execute("SELECT state,rc FROM tasks WHERE id=?", (task_id,)).fetchone() == ("done", 0)
+
+
+def test_provider_core_queue_is_visible_to_compatibility_dispatch(tmp_path: Path):
+    path = str(tmp_path / "state.db")
+    fields = {
+        "root": "/fixture", "task_type": "opaque-operation", "entity_id": None,
+        "command_str": "one\x1ftwo", "timeout_sec": 30, "subject_id": "uid", "request_key": "exact-request",
+    }
+    with closing(SQLiteTaskStore(path)) as core:
+        request = core.enqueue_bound_request(**fields)
+    with closing(TaskStore(path)) as legacy:
+        assert [row["id"] for row in legacy.pending_manual_requests("/fixture")] == [request]
+        legacy.mark_manual_request_launched(request, "opaque-task")
+    with closing(SQLiteTaskStore(path)) as core:
+        assert core.enqueue_bound_request(**fields) == request
+        assert core.get_manual_request_status(request) == "launched"
+        assert not core.cancel_manual_request(request, "cancel")
+        core.finish_manual_request(request, "done")
+    with closing(TaskStore(path)) as legacy:
+        assert legacy.get_manual_request_status(request) == "done"

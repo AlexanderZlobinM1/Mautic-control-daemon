@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+
+
+COMMAND_SEPARATOR = "\x1f"
 
 
 @dataclass
@@ -31,3 +35,24 @@ class RunningTask:
     parent_task_key: str = ""
     parent_pid: int | None = None
     child_process: bool = False
+
+
+def running_task_from_row(row: Mapping[str, object]) -> RunningTask:
+    return RunningTask(
+        row_id=int(row["id"]),
+        root=str(row["root"]),
+        task_key=str(row["task_key"]),
+        task_type=str(row["task_type"]),
+        entity_id=int(row["entity_id"]) if row["entity_id"] is not None else None,
+        command_str=str(row["command_str"]),
+        timeout_sec=int(row["timeout_sec"]),
+        attempts=int(row["attempts"]),
+        started_at=float(row["started_at"]),
+        pid=int(row["pid"]),
+        manual_request_id=int(row["manual_request_id"]) if row["manual_request_id"] is not None else None,
+    )
+
+
+def task_key(root: str, task_type: str, entity_id: int | None) -> str:
+    entity = "-" if entity_id is None else str(entity_id)
+    return f"{root}|{task_type}|{entity}"

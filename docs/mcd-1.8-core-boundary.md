@@ -78,3 +78,24 @@ MCD 1.8 may be declared only when a built main-package artifact audit proves
 that it contains the scheduler core and contracts only, and contains no domain
 or distro implementation. The machine-readable source of this boundary is
 `etc/mcd-1.8-package-boundary.toml`.
+
+## Current extraction and release gate
+
+The scheduler component built as `1.8.0a2` owns SQLite connection policy,
+task rows and bound requests, local process launch, running-row
+reconciliation and its receipt, round-robin ordering and slot arithmetic.
+The compatibility `TaskStore` delegates its SQLite path to this component.
+The native Mautic API queue adapter opens the same durable store directly.
+The wheel build audits the core's import boundary. Queue binding,
+re-adoption and receipt compatibility are exercised through the existing
+dispatcher regression tests.
+
+The compatibility daemon still combines queue orchestration and watchdog
+decisions with Mautic import, segment and campaign policy, host jobs, and
+the hybrid state adapter. The remaining cutover work is to move those
+domain decisions behind provider contracts and have the neutral runtime
+own queue polling, claims and completion. Validate the existing CLI and
+MCC entry points against the separately installed providers, including
+restart, ordinary and super-priority traffic, provider absence and the
+hybrid backend. After that parity, build `mcd-agent` from the core package
+and qualify the complete pinned Ubuntu kits through the public pilot.

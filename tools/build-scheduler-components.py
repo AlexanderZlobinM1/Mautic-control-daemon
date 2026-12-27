@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import io
 import json
@@ -24,6 +25,22 @@ COMPONENTS = {
 
 def git(source: Path, *args: str) -> bytes:
     return subprocess.check_output(["git", "-C", str(source), *args])
+
+
+def audit_core_imports(wheel: ZipFile, names: list[str], module: str) -> dict[str, object]:
+    imports: set[str] = set()
+    modules = [name for name in names if name.startswith(module + "/") and name.endswith(".py")]
+    for name in modules:
+        tree = ast.parse(wheel.read(name), filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imports.add(node.module.split(".", 1)[0])
+    outside_core = imports - sys.stdlib_module_names - {module}
+    if outside_core:
+        raise ValueError(f"standalone scheduler wheel imports external packages: {sorted(outside_core)}")
+    return {"audited_modules": sorted(modules), "external_imports": []}
 
 
 def build(source: Path, output: Path, component: str, commit: str, epoch: str) -> dict[str, object]:
@@ -55,6 +72,7 @@ def build(source: Path, output: Path, component: str, commit: str, epoch: str) -
         wheel, = wheel_dir.glob("*.whl")
         with ZipFile(wheel) as zipped:
             members = zipped.namelist()
+            boundary = audit_core_imports(zipped, members, module) if component == "scheduler-core" else None
         if not any(member.startswith(module + "/") for member in members):
             raise ValueError(f"module missing in {wheel.name}")
         if any(not (name.split("/")[0] == module or name.split("/")[0].endswith(".dist-info"))
@@ -71,6 +89,7 @@ def build(source: Path, output: Path, component: str, commit: str, epoch: str) -
             "wheel_sha256": hashlib.sha256(data).hexdigest(),
             "wheel_size": len(data),
             "members": sorted(members),
+            **({"package_boundary": boundary} if boundary is not None else {}),
         }
 
 

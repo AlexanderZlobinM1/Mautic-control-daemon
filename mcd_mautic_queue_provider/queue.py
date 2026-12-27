@@ -6,6 +6,8 @@ import sqlite3
 from typing import Any, Mapping
 
 from mcd_scheduler_core import sqlite_lifecycle
+from mcd_scheduler_core.model import COMMAND_SEPARATOR
+from mcd_scheduler_core.store import SQLiteTaskStore
 
 from mcd_agent.executor import build_mautic_exec_args
 from mcd_agent.maintenance_mode import instance_maintenance_paused
@@ -31,8 +33,6 @@ def request_key(receipt: Mapping[str, Any]) -> str:
 
 
 def enqueue(cfg: Any, instance_uid: str, payload: Mapping[str, Any], key: str) -> None:
-    from mcd_agent.daemon import TaskStore, _CMD_SEP
-
     if not available(cfg):
         raise ValueError("mautic_task_backend_unsupported")
     task = payload.get("task")
@@ -65,13 +65,13 @@ def enqueue(cfg: Any, instance_uid: str, payload: Mapping[str, Any], key: str) -
         php_bin=php, root=str(root), command=command, instance_id=entity_id,
         run_as_user=user, console_path=str(console),
     )
-    if any(_CMD_SEP in arg or "\x00" in arg for arg in argv):
+    if any(COMMAND_SEPARATOR in arg or "\x00" in arg for arg in argv):
         raise ValueError("mautic_task_runtime_unavailable")
-    with closing(TaskStore(cfg.state_db_path, cfg)) as store:
-        store.enqueue_manual_request(
+    with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
+        store.enqueue_bound_request(
             root=str(root), task_type=task_type, entity_id=entity_id,
-            command_str=_CMD_SEP.join(argv), timeout_sec=cfg.command_timeout_sec,
-            request_key=key, request_instance_uid=install.instance_uid,
+            command_str=COMMAND_SEPARATOR.join(argv), timeout_sec=cfg.command_timeout_sec,
+            request_key=key, subject_id=install.instance_uid,
         )
 
 

@@ -1,8 +1,32 @@
 """Generic Linux process probes used before scheduler re-adoption."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 import os
 from pathlib import Path
+import subprocess
+
+
+def spawn_command(
+    *,
+    root: str,
+    args: list[str],
+    stdout_path: str = "",
+    stderr_path: str = "",
+    ownership: Mapping[str, object] | None = None,
+) -> subprocess.Popen[bytes]:
+    child_env = os.environ.copy()
+    if ownership:
+        child_env["MCD_TASK_OWNER"] = "mcd"
+        for key, value in ownership.items():
+            child_env[f"MCD_TASK_{str(key).upper()}"] = str(value)
+    with ExitStack() as redirects:
+        stdout = redirects.enter_context(open(stdout_path, "wb")) if stdout_path else subprocess.DEVNULL
+        stderr = redirects.enter_context(open(stderr_path, "wb")) if stderr_path else subprocess.DEVNULL
+        return subprocess.Popen(
+            args, cwd=root, env=child_env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+            start_new_session=True,
+        )
 
 
 def is_pid_alive(pid: int) -> bool:
