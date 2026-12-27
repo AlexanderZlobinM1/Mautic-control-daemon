@@ -501,8 +501,6 @@ def _runtime_manifest(
         raise RuntimeError(f"runtime manifest is unreadable: {path}: {exc}") from exc
     if not isinstance(raw, dict) or str(raw.get("schema") or "") != _RUNTIME_MANIFEST_SCHEMA:
         raise RuntimeError(f"unsupported runtime manifest schema: {path}")
-    if "component_wheels" in raw:
-        raise RuntimeError("runtime component wheel set requires the component-aware bootstrap bridge")
     version = str(raw.get("version") or "").strip()
     wheel_name = str(raw.get("wheel") or "").strip()
     requirements_name = str(raw.get("requirements") or "").strip()
@@ -740,8 +738,11 @@ def _extract_archive_to_dir(archive_path: Path, dst_dir: Path) -> None:
         # A runtime-only release carries a detached manifest and wheel.  Verify
         # it immediately after extraction, before any source switch or
         # dependency/package mutation can occur.
-        if _runtime_manifest(dst_dir) is None:
+        manifest = _runtime_manifest(dst_dir)
+        if manifest is None:
             raise RuntimeError("source checkout updates are forbidden; runtime manifest is required")
+        if "component_wheels" in manifest:
+            raise RuntimeError("runtime component wheel set requires the component-aware bootstrap bridge")
 
 
 def _install_requirements_for_staged_source(install_dir: Path, staged_src_dir: Path) -> None:
@@ -869,6 +870,9 @@ def _install_agent_package_from_runtime_wheel(
     allow_runtime_cache: bool = False,
 ) -> None:
     """Install a verified wheel transactionally into the managed venv."""
+    manifest = _runtime_manifest(source_dir, allow_runtime_cache=allow_runtime_cache) or {}
+    if "component_wheels" in manifest:
+        raise RuntimeError("runtime component wheel set requires the component-aware bootstrap bridge")
     venv_python = install_dir / "venv" / "bin" / "python"
     if not venv_python.exists():
         raise RuntimeError(f"venv python not found: {venv_python}")
@@ -889,7 +893,6 @@ def _install_agent_package_from_runtime_wheel(
     site_dir = Path((site_proc.stdout or "").strip())
     if not site_dir.is_dir():
         raise RuntimeError(f"venv site-packages directory not found: {site_dir}")
-    manifest = _runtime_manifest(source_dir, allow_runtime_cache=allow_runtime_cache) or {}
     expected_ver = str(manifest.get("version") or "").strip()
     payload_hashes = manifest.get("payload_sha256") if isinstance(manifest.get("payload_sha256"), dict) else {}
     expected_daemon = str(payload_hashes.get("mcd_agent/daemon.py") or "").strip().lower()
