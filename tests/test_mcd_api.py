@@ -1,0 +1,489 @@
+from __future__ import annotations
+
+from pathlib import Path
+from io import StringIO
+from types import SimpleNamespace
+import json
+import threading
+from unittest.mock import patch
+from urllib import error, request
+
+import pytest
+
+from mcd_agent.api import (
+    APIError,
+    APIReceiptStore,
+    APICredentialStore,
+    MCDAPIServer,
+    MCDAPIService,
+    registration_for_state,
+    registration_acme_hook,
+    serve,
+)
+from mcd_agent.enrollment import EnrollmentError, enroll_from_bootstrap, enroll_with_mcc, expected_api_url, expected_bootstrap_path
+from mcd_agent.models import MauticInstall
+
+
+def _config(tmp_path: Path) -> SimpleNamespace:
+    return SimpleNamespace(
+        agent_id="mcd-agent-fixture-001",
+        config_file_path=str(tmp_path / "mcd.toml"),
+        config_schema_version=2,
+        config_customized=True,
+        config_sha256="a" * 64,
+        state_db_path=str(tmp_path / "state.db"),
+        mcc_host_name="fixture-host",
+        host_template=False,
+        template_autopromote_on_clone=True,
+        mcd_install_dir=str(tmp_path / "install"),
+    )
+
+
+def _service(tmp_path: Path) -> MCDAPIService:
+    cfg = _config(tmp_path)
+    return MCDAPIService(
+        cfg,
+        credentials=APICredentialStore(tmp_path / "auth.db"),
+        receipts=APIReceiptStore(tmp_path / "receipts"),
+        health_provider=lambda: {
+            "schema": "mcd-agent-health-v1", "status": "ok", "version": "fixture",
+            "identity": {"host_uid": cfg.agent_id},
+        },
+        allow_fixture_enrollment=True,
+    )
+
+
+def test_enrollment_issues_scoped_bearer_once_and_identity_is_bound(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    service.credentials.stage_enrollment_token(
+        token="enrollment-token-012345678901234567890",
+        registration_id="registration-001",
+        host_uid="mcd-agent-fixture-001",
+        expires_at=4_000_000_000,
+    )
+
+    status, enrolled = service.request(
+        "POST",
+        "/api/v1/agent/enrollment",
+        body={
+            "schema": "mcd-agent-enrollment-request-v1",
+            "registration_id": "registration-001",
+            "host_uid": "mcd-agent-fixture-001",
+            "nonce": "nonce-001",
+            "bootstrap_token": "enrollment-token-012345678901234567890",
+        },
+    )
+    assert status == 200
+    assert enrolled["status"] == "enrolled"
+    assert enrolled["identity"]["host_uid"] == "mcd-agent-fixture-001"
+    assert enrolled["generation"] == 1
+    assert enrolled["credential"]
+
+    headers = {"Authorization": f"Bearer {enrolled['credential']}"}
+    status, identity = service.request("GET", "/api/v1/agent/identity", headers=headers)
+    assert status == 200
+    assert identity["schema"] == "mcd-agent-identity-v1"
+    assert identity["config_sha256"] == "a" * 64
+
+    with pytest.raises(APIError, match="enrollment_token_invalid"):
+        service.request(
+            "POST",
+            "/api/v1/agent/enrollment",
+            body={
+                "schema": "mcd-agent-enrollment-request-v1",
+                "registration_id": "registration-001",
+                "host_uid": "mcd-agent-fixture-001",
+                "nonce": "nonce-002",
+                "bootstrap_token": "enrollment-token-012345678901234567890",
+            },
+        )
+
+
+def test_read_operation_is_typed_durable_and_idempotent(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    store = service.credentials
+    store.stage_enrollment_token(
+        token="enrollment-token-012345678901234567890",
+        registration_id="registration-001",
+        host_uid="mcd-agent-fixture-001",
+        expires_at=4_000_000_000,
+    )
+    _status, enrolled = service.request(
+        "POST",
+        "/api/v1/agent/enrollment",
+        body={
+            "schema": "mcd-agent-enrollment-request-v1",
+            "registration_id": "registration-001",
+            "host_uid": "mcd-agent-fixture-001",
+            "nonce": "nonce-001",
+            "bootstrap_token": "enrollment-token-012345678901234567890",
+        },
+    )
+    headers = {"Authorization": f"Bearer {enrolled['credential']}"}
+    request = {
+        "schema": "mcd-agent-operation-request-v1",
+        "operation_id": "op-config-check-001",
+        "run_id": "run-config-check-001",
+        "idempotency_key": "idem-config-check-001",
+        "operation": "config-check",
+        "scope": {"host_uid": "mcd-agent-fixture-001"},
+        "input": {},
+    }
+    status, first = service.request("POST", "/api/v1/agent/operations", headers=headers, body=request)
+    assert status == 200
+    assert first["status"] == "succeeded"
+    assert first["result"]["config_sha256"] == "a" * 64
+
+    status, second = service.request("POST", "/api/v1/agent/operations", headers=headers, body=request)
+    assert status == 200
+    assert second == first
+
+    status, readback = service.request("GET", "/api/v1/agent/operations/op-config-check-001", headers=headers)
+    assert status == 200
+    assert readback == first
+
+    altered = dict(request)
+    altered["input"] = {"unexpected": True}
+    with pytest.raises(APIError, match="operation_id_reuse_mismatch"):
+        service.request("POST", "/api/v1/agent/operations", headers=headers, body=altered)
+
+
+def test_api_rejects_missing_auth_and_host_binding(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with pytest.raises(APIError, match="unauthorized"):
+        service.request("GET", "/api/v1/agent/health")
+
+    service.credentials.stage_enrollment_token(
+        token="enrollment-token-012345678901234567890",
+        registration_id="registration-001",
+        host_uid="mcd-agent-fixture-001",
+        expires_at=4_000_000_000,
+    )
+    _status, enrolled = service.request(
+        "POST",
+        "/api/v1/agent/enrollment",
+        body={
+            "schema": "mcd-agent-enrollment-request-v1",
+            "registration_id": "registration-001",
+            "host_uid": "mcd-agent-fixture-001",
+            "nonce": "nonce-001",
+            "bootstrap_token": "enrollment-token-012345678901234567890",
+        },
+    )
+    with pytest.raises(APIError, match="host_binding_mismatch"):
+        service.request(
+            "POST",
+            "/api/v1/agent/operations",
+            headers={"Authorization": f"Bearer {enrolled['credential']}"},
+            body={
+                "schema": "mcd-agent-operation-request-v1",
+                "operation_id": "op-other-host-001",
+                "idempotency_key": "idem-other-host-001",
+                "operation": "identity",
+                "scope": {"host_uid": "other-host"},
+                "input": {},
+            },
+        )
+
+
+def test_loopback_https_boundary_routes_real_http_requests(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    service.credentials.stage_enrollment_token(
+        token="enrollment-token-012345678901234567890",
+        registration_id="registration-001",
+        host_uid="mcd-agent-fixture-001",
+        expires_at=4_000_000_000,
+    )
+    try:
+        server = MCDAPIServer(("127.0.0.1", 0), service)
+    except PermissionError:
+        pytest.skip("sandbox does not permit loopback sockets")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/v1/agent"
+    try:
+        with pytest.raises(error.HTTPError) as missing:
+            request.urlopen(request.Request(base + "/health"), timeout=2)
+        assert missing.value.code == 401
+
+        payload = {
+            "schema": "mcd-agent-enrollment-request-v1",
+            "registration_id": "registration-001",
+            "host_uid": "mcd-agent-fixture-001",
+            "nonce": "nonce-001",
+            "bootstrap_token": "enrollment-token-012345678901234567890",
+        }
+        enroll_request = request.Request(
+            base + "/enrollment",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with request.urlopen(enroll_request, timeout=2) as response:
+            enrolled = json.loads(response.read())
+        health_request = request.Request(base + "/health", headers={"Authorization": f"Bearer {enrolled['credential']}"})
+        with request.urlopen(health_request, timeout=2) as response:
+            health = json.loads(response.read())
+        assert health["status"] == "ok"
+        assert health["identity"]["host_uid"] == "mcd-agent-fixture-001"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+class _EnrollmentResponse:
+    def __init__(self, value: dict[str, object] | None = None, *, status: int = 200) -> None:
+        self.status = status
+        self._raw = json.dumps(value or {}).encode("utf-8")
+        self.closed = False
+
+    def read(self, _limit: int) -> bytes:
+        return self._raw
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_mcc_enrollment_posts_exact_payload_and_validates_binding() -> None:
+    registration_id = "00000000-0000-0000-0000-000000000001"
+    seen: dict[str, object] = {}
+
+    def opener(req, timeout):
+        seen["url"] = req.full_url
+        seen["timeout"] = timeout
+        seen["authorization"] = req.get_header("Authorization")
+        seen["body"] = json.loads(req.data.decode("utf-8"))
+        return _EnrollmentResponse({
+            "schema": "mcc-mcd-enrollment-response-v1",
+            "registration_id": registration_id,
+            "host_uid": "host-001",
+            "agent_id": "agent-001",
+            "generation": 4,
+            "api_url": expected_api_url(registration_id),
+            "status": "enrolled",
+        })
+
+    result = enroll_with_mcc(
+        bootstrap_url="https://mcc.example" + expected_bootstrap_path(registration_id),
+        bootstrap_proof="proof-001",
+        registration_id=registration_id,
+        host_uid="host-001",
+        agent_id="agent-001",
+        generation=4,
+        credential="local-bearer-001",
+        opener=opener,
+    )
+    assert result.api_url == expected_api_url(registration_id)
+    assert seen["authorization"] == "Bearer proof-001"
+    assert seen["body"] == {
+        "schema": "mcc-mcd-enrollment-v1",
+        "host_uid": "host-001",
+        "agent_id": "agent-001",
+        "generation": 4,
+        "credential": "local-bearer-001",
+    }
+
+
+def test_mcc_enrollment_rejects_non_https_redirect_and_wrong_identity() -> None:
+    registration_id = "00000000-0000-0000-0000-000000000001"
+    with pytest.raises(EnrollmentError, match="bootstrap_url_invalid"):
+        enroll_with_mcc(
+            bootstrap_url="http://mcc.example" + expected_bootstrap_path(registration_id),
+            bootstrap_proof="proof",
+            registration_id=registration_id,
+            host_uid="host",
+            agent_id="agent",
+            generation=1,
+            credential="credential",
+            opener=lambda *_args, **_kwargs: pytest.fail("must reject before network"),
+        )
+
+    def wrong_response(_req, timeout):
+        return _EnrollmentResponse({
+            "schema": "mcc-mcd-enrollment-response-v1",
+            "registration_id": registration_id,
+            "host_uid": "other-host",
+            "agent_id": "agent",
+            "generation": 1,
+            "api_url": expected_api_url(registration_id),
+            "status": "enrolled",
+        })
+
+    with pytest.raises(EnrollmentError, match="enrollment_identity_mismatch"):
+        enroll_with_mcc(
+            bootstrap_url="https://mcc.example" + expected_bootstrap_path(registration_id),
+            bootstrap_proof="proof",
+            registration_id=registration_id,
+            host_uid="host",
+            agent_id="agent",
+            generation=1,
+            credential="credential",
+            opener=wrong_response,
+        )
+
+    with pytest.raises(EnrollmentError, match="redirect_rejected"):
+        enroll_with_mcc(
+            bootstrap_url="https://mcc.example" + expected_bootstrap_path(registration_id),
+            bootstrap_proof="proof",
+            registration_id=registration_id,
+            host_uid="host",
+            agent_id="agent",
+            generation=1,
+            credential="credential",
+            opener=lambda _req, timeout: _EnrollmentResponse(status=302),
+        )
+
+
+def test_instances_list_is_synchronous_host_scoped_and_typed(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    service.credentials.stage_enrollment_token(
+        token="enrollment-token-012345678901234567890",
+        registration_id="registration-001",
+        host_uid="mcd-agent-fixture-001",
+        expires_at=4_000_000_000,
+    )
+    _status, enrolled = service.request(
+        "POST",
+        "/api/v1/agent/enrollment",
+        body={
+            "schema": "mcd-agent-enrollment-request-v1",
+            "registration_id": "registration-001",
+            "host_uid": "mcd-agent-fixture-001",
+            "nonce": "nonce-001",
+            "bootstrap_token": "enrollment-token-012345678901234567890",
+        },
+    )
+    install = MauticInstall(
+        instance_uid="instance-001",
+        name="fixture",
+        root="/var/www/fixture/public_html",
+        console_path="/var/www/fixture/public_html/bin/console",
+        primary_domain="fixture.example",
+        mautic_major=7,
+        source="inventory",
+    )
+    with patch("mcd_agent.inventory.InstanceInventory.list_instances", return_value=[install]):
+        status, receipt = service.request(
+            "POST",
+            "/api/v1/agent/operations",
+            headers={"Authorization": f"Bearer {enrolled['credential']}"},
+            body={
+                "schema": "mcd-agent-operation-request-v1",
+                "operation_id": "op-instances-list-001",
+                "run_id": "run-instances-list-001",
+                "idempotency_key": "idem-instances-list-001",
+                "operation": "instances-list",
+                "scope": {"host_uid": "mcd-agent-fixture-001"},
+                "input": {},
+            },
+        )
+    assert status == 200
+    assert receipt["status"] == "succeeded"
+    result = receipt["result"]
+    assert result["schema"] == "mcd-agent-instances-v1"
+    assert result["status"] == "ok"
+    assert result["instances"] == [install.safe_dict()]
+    assert isinstance(result["observed_at"], str)
+
+
+def test_non_loopback_listener_requires_tls(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="api_tls_required_for_non_loopback"):
+        serve(_config(tmp_path), bind_host="0.0.0.0", port=0)
+
+
+def test_project_bootstrap_binds_distinct_credentials_and_reconciles_receipt(tmp_path, monkeypatch):
+    registration_id = "00000000-0000-0000-0000-000000000001"
+    proof, state_token = "p" * 48, "s" * 48
+    caller_tokens = []
+    outgoing = []
+
+    def enroll_mcc(req, timeout):
+        body = json.loads(req.data)
+        assert req.get_header("Authorization") == f"Bearer {proof}"
+        caller_tokens.append(body["credential"])
+        return _EnrollmentResponse({
+            "schema": "mcc-mcd-enrollment-response-v1", "registration_id": registration_id,
+            "host_uid": body["host_uid"], "agent_id": body["agent_id"], "generation": body["generation"],
+            "project": "team-one", "mcdid": "000h0", "state_credential": state_token,
+            "api_url": "https://team-one-000h0.mcd-mcc.link/api/v1/agent", "status": "enrolled",
+        })
+
+    def post_message(registration, path, body, *, timeout):
+        assert registration["state_credential"] == state_token
+        outgoing.append((path, body))
+        # A first timeout leaves the durable receipt eligible for retry.
+        return len(outgoing) > 1, "fixture"
+
+    monkeypatch.setattr("mcd_agent.api.post_registration_message", post_message)
+    cfg = _config(tmp_path)
+    with_store = APICredentialStore(tmp_path / "mcd-api-auth.db")
+    result = enroll_from_bootstrap(
+        with_store, credentials_input=StringIO(proof + "\n"), api_hostname="team-one-000h0.mcd-mcc.link",
+        bootstrap_url="https://mcc.example" + expected_bootstrap_path(registration_id),
+        registration_id=registration_id, host_uid="host-001", agent_id="agent-001",
+        generation=7, opener=enroll_mcc,
+    )
+    assert state_token not in repr(result)
+    assert "state_credential" not in result.safe_dict()
+    with_store.close()
+    service = MCDAPIService(cfg)
+    headers = {"Authorization": f"Bearer {caller_tokens[0]}"}
+    _, identity = service.request("GET", "/api/v1/agent/identity", headers=headers)
+    assert (identity["host_uid"], identity["agent_id"], identity["generation"]) == ("host-001", "agent-001", 7)
+    with pytest.raises(APIError, match="unauthorized"):
+        service.request("GET", "/api/v1/agent/identity", headers={"Authorization": f"Bearer {state_token}"})
+    with pytest.raises(APIError, match="route_not_found"):
+        service.request("POST", "/api/v1/agent/enrollment", body={})
+    body = {
+        "schema": "mcd-agent-operation-request-v1", "operation_id": "op-r", "run_id": "run-r",
+        "idempotency_key": "idem-r", "scope": {"host_uid": "host-001"},
+        "operation": "instances-list", "input": {},
+    }
+    _, receipt = service.request("POST", "/api/v1/agent/operations", headers=headers, body=body)
+    assert receipt["status"] == "succeeded"
+    with pytest.raises(APIError, match="operation_id_reuse_mismatch"):
+        service.request("POST", "/api/v1/agent/operations", headers=headers, body={**body, "run_id": "other-run"})
+    with pytest.raises(APIError, match="idempotency_key_already_claimed"):
+        service.request("POST", "/api/v1/agent/operations", headers=headers, body={**body, "operation_id": "other-op"})
+    assert registration_for_state(cfg.state_db_path, next_sequence=True)["sequence"] == 1
+    reg = registration_for_state(cfg.state_db_path, next_sequence=True)
+    assert reg["sequence"] == 2
+    service.receipts.retry_pending(reg)
+    service.receipts.retry_pending(reg)
+    assert outgoing[0] == outgoing[1]
+    assert len(outgoing) == 2
+    assert outgoing[0][0] == "/api/v1/agent/receipts/op-r"
+    assert service.request("GET", "/api/v1/agent/receipts/op-r", headers=headers)[1] == receipt
+    service.credentials.close()
+
+
+@pytest.mark.parametrize("hostname", ["wrong.example", "team-000I0.mcd-mcc.link", "team-00001.mcd-mcc.link:443"])
+def test_project_bootstrap_rejects_invalid_hostname_before_network(hostname):
+    with pytest.raises(EnrollmentError, match="enrollment_api_hostname_invalid"):
+        enroll_from_bootstrap(None, credentials_input=StringIO(""), api_hostname=hostname)
+
+
+def test_registration_acme_hook_uses_only_bound_mcc_challenge(monkeypatch, tmp_path):
+    domain = "trial-00001.mcd-mcc.link"
+    monkeypatch.setattr("mcd_agent.api.registration_for_state",
+                        lambda _path: {"api_url": f"https://{domain}/api/v1/agent"})
+    monkeypatch.setattr("mcd_agent.api.time.sleep", lambda _seconds: None)
+    calls = []
+
+    def post(_registration, path, body, **_kwargs):
+        assert path == "/api/v1/agent/acme/registration-dns-01"
+        assert body.keys() == {"operation", "validation"}
+        operation = body["operation"]
+        calls.append(operation)
+        return True, "http_200", {
+            "status": "ok", "record_name": f"_acme-challenge.{domain}",
+            "provider_present": operation != "cleanup", "propagated": operation == "status",
+        }
+
+    monkeypatch.setattr("mcd_agent.api._post_registration", post)
+    registration_acme_hook(tmp_path / "state.db", action="present", domain=domain, validation="v" * 43)
+    registration_acme_hook(tmp_path / "state.db", action="cleanup", domain=domain, validation="v" * 43)
+    with pytest.raises(APIError, match="acme_challenge_binding_invalid"):
+        registration_acme_hook(tmp_path / "state.db", action="present", domain="elsewhere.test", validation="v" * 43)
+    assert calls == ["present", "status", "cleanup"]

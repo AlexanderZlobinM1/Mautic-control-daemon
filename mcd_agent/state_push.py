@@ -2319,7 +2319,12 @@ class MCCStatePusher:
         )
 
     def enabled(self) -> bool:
-        return bool(self.cfg.mcc_push_enabled and self.cfg.mcc_url and self.cfg.mcc_token)
+        from mcd_agent.api import registration_for_state
+
+        return bool(
+            registration_for_state(self.cfg.state_db_path)
+            or (self.cfg.mcc_push_enabled and self.cfg.mcc_url and self.cfg.mcc_token)
+        )
 
     def _plugin_inventory_sync_pending(self) -> bool:
         pending = _plugin_inventory_sync_pending(self.runtime_store)
@@ -2708,7 +2713,10 @@ class MCCStatePusher:
                 force_alert = True
             self.last_alert_level = lvl
 
-        interval_due = (now_ts - self.last_push_ts) >= max(1, int(self.cfg.mcc_push_interval_sec))
+        from mcd_agent.api import registration_for_state
+
+        interval = 60 if registration_for_state(self.cfg.state_db_path) else max(1, int(self.cfg.mcc_push_interval_sec))
+        interval_due = (now_ts - self.last_push_ts) >= interval
         change_due = bool(self.cfg.mcc_push_on_change and changed)
         return (
             self._control_push_pending
@@ -2828,10 +2836,13 @@ class MCCStatePusher:
         profile_event: dict[str, Any] | None = None,
         instances_snapshot_complete: bool = True,
     ) -> dict[str, Any]:
+        from mcd_agent.api import registration_for_state
+
         identity = resolve_agent_identity(self.cfg)
-        control_store = ControlStore(self.cfg.state_db_path)
+        registered = registration_for_state(self.cfg.state_db_path)
+        control_store = None if registered else ControlStore(self.cfg.state_db_path)
         state_identity = state_identity_payload(self.cfg)
-        executed_control = self._execute_pending_control_jobs(control_store)
+        executed_control = self._execute_pending_control_jobs(control_store) if control_store else []
         # Completed resource deletion must also be reflected by the durable
         # local inventory, including old domain-UID aliases. Re-read after
         # control jobs so an outer push cannot publish its pre-delete list.
@@ -2942,7 +2953,7 @@ class MCCStatePusher:
         instances.sort(key=lambda x: str(x["instance_uid"]))
         artifacts.sort(key=lambda x: str(x["instance_uid"]))
 
-        component_projection = external_component_capability_projection(self.cfg, refresh=True)
+        component_projection = external_component_capability_projection(self.cfg, refresh=not registered)
         readiness = collect_mautic_install_readiness(self.cfg)
         if self.runtime_store is not None:
             try:
@@ -2971,8 +2982,10 @@ class MCCStatePusher:
                 self.runtime_store,
                 mcc_enabled=bool(getattr(self.cfg, "mcc_url", None)),
             ),
-            "control_receipts": control_store.receipts(),
-            "control_capabilities": {"schema": "mcd-control-capabilities-v1", "version": "1.0", "commands": ["docker_runtime_preflight_v1"]},
+            **({
+                "control_receipts": control_store.receipts(),
+                "control_capabilities": {"schema": "mcd-control-capabilities-v1", "version": "1.0", "commands": ["docker_runtime_preflight_v1"]},
+            } if control_store else {}),
             "inventory_sync_status": _plugin_inventory_sync_payload(self.runtime_store).get("status", "ok"),
             "plugin_inventory_sync": _plugin_inventory_sync_payload(self.runtime_store),
             "plugin_inventory_observations": plugin_inventory_observations,
@@ -3049,6 +3062,25 @@ class MCCStatePusher:
         payload: dict[str, Any],
         timeout_sec: int = _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
     ) -> tuple[bool, str]:
+        from mcd_agent.api import APIReceiptStore, post_registration_message, registration_for_state
+
+        registered = registration_for_state(self.cfg.state_db_path, next_sequence=True)
+        if registered:
+            # Registration v1 binds these fields to the dedicated outbound bearer.
+            # The response cannot dispatch work on this transport.
+            bound_payload = {
+                **payload,
+                **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "sequence")},
+            }
+            delivered, message = post_registration_message(
+                registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
+            )
+            if delivered:
+                _ack_plugin_inventory_sync(self.runtime_store, payload)
+                receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
+                if receipt_dir.is_dir():
+                    APIReceiptStore(receipt_dir).retry_pending(registered)
+            return delivered, message
         if not self.enabled():
             return False, "push disabled"
         payload_hash = _hash_payload(payload)

@@ -1,0 +1,312 @@
+# MCD Agent API v1
+
+This document defines the first MCD-owned API vertical for MCD 1.8. The API
+executes locally on the MCD host. MCC sends typed requests and reads typed
+status/receipts; MCD does not expose a shell or a caller-selected executable.
+
+## Base URL and transport
+
+The registered API base is:
+
+```text
+https://{project}-{mcdid}.mcd-mcc.link/api/v1/agent
+```
+
+MCC owns DNS for `mcd-mcc.link`. MCD owns the local listener and TLS
+configuration for its registered hostname. A non-loopback listener requires
+TLS 1.2 or newer and an explicit certificate/key. The loopback listener is
+available for the local web-server proxy and isolated tests.
+
+All ordinary requests use:
+
+```http
+Authorization: Bearer <scoped-agent-credential>
+```
+
+The credential is bound to one `host_uid`, registration generation and the
+advertised capability set. It is never written to an operation payload, URL,
+log, receipt or configuration checksum.
+
+## Registration direction
+
+The normal enrollment direction is MCD → MCC. MCC supplies one exact HTTPS
+bootstrap URL. The updater posts to that URL without following redirects:
+
+```http
+POST /api/v1/mcd-registrations/{registration_id}/enrollment
+Authorization: Bearer <one-time-bootstrap-proof>
+Content-Type: application/json
+```
+
+```json
+{
+  "schema": "mcc-mcd-enrollment-v1",
+  "host_uid": "mcd-agent-example",
+  "agent_id": "mcd-agent-example",
+  "generation": 1,
+  "credential": "<local-MCD-API-bearer>"
+}
+```
+
+MCC returns HTTP 200 only after validating the one-time proof and binding:
+
+```json
+{
+  "schema": "mcc-mcd-enrollment-response-v1",
+  "registration_id": "00000000-0000-0000-0000-000000000001",
+  "host_uid": "mcd-agent-example",
+  "agent_id": "mcd-agent-example",
+  "generation": 1,
+  "project": "team-one",
+  "mcdid": "000h0",
+  "api_url": "https://team-one-000h0.mcd-mcc.link/api/v1/agent",
+  "state_credential": "<scoped-MCC-state-bearer>",
+  "status": "enrolled"
+}
+```
+
+The deployment component runs this command with a private stdin pipe:
+
+```text
+mcd-cli api enroll --config <local-config> \
+  --bootstrap-url <exact-MCC-HTTPS-registration-URL> \
+  --registration-id <uuid> --host-uid <internal-host-uid> \
+  --agent-id <internal-agent-id> --generation <positive-integer> \
+  --api-hostname <project>-<mcdid>.mcd-mcc.link
+```
+
+Write the single ASCII bootstrap proof to stdin, optionally followed by
+one newline, then close the pipe. Proofs use 32–256 URL-safe token
+characters. stdout is a single secret-free JSON result. The public client
+requires the assigned project/code/hostname, strict certificate checking,
+exact registration/agent/host/generation and matching response bindings.
+Redirects, HTTP and UUID-based API hostnames fail validation. If the
+enrollment outcome is unknown, MCC checks the existing registration and
+uses the scoped recovery workflow with a fresh proof.
+
+The local API caller bearer is generated during bootstrap and sent to MCC
+exactly in the enrollment request as `credential`. MCC uses it to call
+this registration's API. MCD stores its verifier as a hash. The separate
+`state_credential` is issued by MCC for agent messages to MCC. MCD stores
+it in a mode-0600 registration database next to the state DB. Both
+credentials and the bootstrap proof are excluded from config and output.
+The installed listener only serves ordinary authenticated routes.
+
+### Public TLS lifecycle
+
+After outbound enrollment, MCC owns publication and verification of the
+dedicated DNS-only A record to the admitted direct IPv4. A compatible
+family provider claims renewal and initial issuance with local Certbot
+and MCC-mediated DNS-01. The certificate and key are local. The existing
+host web server terminates HTTPS for the exact hostname and proxies the
+agent prefix to the loopback API listener. The provider verifies the
+replacement certificate and listener before switching and reloading.
+MCC confirms certificate trust, hostname, host/agent identity and
+generation on the public URL before marking ready.
+
+The family provider configures these fixed Certbot manual hooks:
+
+```text
+mcd-cli api acme-hook --config <local-config> present
+mcd-cli api acme-hook --config <local-config> cleanup
+```
+
+Certbot supplies `CERTBOT_DOMAIN` and `CERTBOT_VALIDATION` through the child
+environment. The hook matches the domain to the local registration and
+POSTs only `{operation, validation}` to
+`/api/v1/agent/acme/registration-dns-01` at the enrolled MCC origin. The
+state bearer authenticates the request. The hook waits for propagation
+using `status` for up to 120 seconds and requires provider absence on
+cleanup. The standalone listener can load an assigned certificate/key
+pair and requires TLS 1.2+ when exposed directly. Production readiness
+still requires the family provider for vhost installation, initial Certbot
+issuance and renewal, and end-to-end TLS readback.
+
+### State and terminal receipts
+
+Registered mode posts the full existing `mcd-state-v1` projection to
+`POST /api/v1/agent/state`. The client adds `host_uid`, `agent_id`,
+`generation` and a durable positive `sequence`. Default periodic interval
+is 60 seconds. Local changes use the existing immediate state-push path.
+Registered state push treats the response as a delivery outcome. It
+neither runs stored legacy control commands while building a report nor
+accepts new commands from the response.
+
+The typed listener persists the terminal receipt before attempting
+`POST /api/v1/agent/receipts/{operation_id}` to MCC, using the registered
+outbound credential. The body is the stored `mcd-agent-receipt-v1` object
+including `operation_id`, `run_id`, `host_uid`, `generation`,
+`idempotency_key`, `operation` and `status`. An identical terminal receipt
+can be redelivered on the next state pushes. MCC must scope receipt
+acceptance to the assigned host, generation and operation and persist the
+receipt before returning 2xx. Direct status and receipt reads use the
+original operation ID.
+
+The code in this checkout is a vertical candidate. The existing 1.7
+monolithic archive and bridge require domain modules in `mcd-agent`.
+They cannot certify the scheduler-only 1.8 package boundary documented in
+[mcd-1.8-core-boundary.md](mcd-1.8-core-boundary.md).
+
+## Read endpoints
+
+All read endpoints require the scoped bearer credential.
+
+### `GET /health`
+
+Example response:
+
+```json
+{
+  "schema": "mcd-agent-health-v1",
+  "status": "ok",
+  "version": "1.8.0",
+  "runtime_integrity": {"status": "ok"},
+  "identity": {"host_uid": "mcd-agent-example"},
+  "observed_at": "2026-01-01T00:00:00Z"
+}
+```
+
+### `GET /identity`
+
+The response contains only non-secret identity and configuration metadata:
+
+```json
+{
+  "schema": "mcd-agent-identity-v1",
+  "status": "ok",
+  "host_uid": "mcd-agent-example",
+  "agent_id": "mcd-agent-example",
+  "hostname": "mcd-host",
+  "configured_hostname": "mcd-host",
+  "mcc_host_name": "mcd-host",
+  "clone_detected": false,
+  "config_sha256": "sha256-or-plain-hex",
+  "config_schema_version": 2,
+  "agent_version": "1.8.0"
+}
+```
+
+### `GET /capabilities`
+
+The response advertises only typed operations actually registered by this
+agent build. Each operation has a scope and a mutation flag:
+
+```json
+{
+  "schema": "mcd-agent-capabilities-v1",
+  "contract_version": "1.0",
+  "host_uid": "mcd-agent-example",
+  "agent_version": "1.8.0",
+  "operations": [
+    {"operation": "backup-status", "scope": "host", "mutates_state": false},
+    {"operation": "capabilities", "scope": "host", "mutates_state": false},
+    {"operation": "config-check", "scope": "host", "mutates_state": false},
+    {"operation": "discover", "scope": "host", "mutates_state": false},
+    {"operation": "health", "scope": "host", "mutates_state": false},
+    {"operation": "identity", "scope": "host", "mutates_state": false},
+    {"operation": "instances-list", "scope": "host", "mutates_state": false},
+    {"operation": "instances-rescan", "scope": "host", "mutates_state": true},
+    {"operation": "operation-support", "scope": "host_or_instance", "mutates_state": false}
+  ],
+  "transport": {"api": "mcd-agent-api-v1", "tls_required_for_non_loopback": true},
+  "observed_at": "2026-01-01T00:00:00Z"
+}
+```
+
+## Typed dispatch
+
+### `POST /operations`
+
+The first vertical accepts only explicitly typed operations. Each mutating
+operation is bound to an existing MCD executor or inventory path. The endpoint
+rejects shell text, `argv`, executable paths, scripts and unknown operation
+names.
+
+Request:
+
+```json
+{
+  "schema": "mcd-agent-operation-request-v1",
+  "operation_id": "op-20260101-0001",
+  "run_id": "run-20260101-0001",
+  "idempotency_key": "mcc-request-20260101-0001",
+  "operation": "operation-support",
+  "scope": {
+    "host_uid": "mcd-agent-example",
+    "instance_uid": "instance.example"
+  },
+  "input": {
+    "expected_root": "/var/www/instance/public_html",
+    "expected_domain": "instance.example"
+  },
+  "artifact_pins": []
+}
+```
+
+`operation_id` is durable. Repeating the same request returns the original
+receipt. Reusing the ID with a different canonical request returns
+`operation_id_reuse_mismatch` and never runs a second operation.
+
+### `GET /operations/{operation_id}`
+
+Returns the durable receipt for the exact operation. `/receipts/{operation_id}`
+is an equivalent read path. Unknown IDs return `404 receipt_not_found`.
+
+Receipt:
+
+```json
+{
+  "schema": "mcd-agent-receipt-v1",
+  "contract_version": "1.0",
+  "status": "succeeded",
+  "operation_id": "op-20260101-0001",
+  "run_id": "run-20260101-0001",
+  "host_uid": "mcd-agent-example",
+  "operation": "operation-support",
+  "idempotency_key": "mcc-request-20260101-0001",
+  "generation": 3,
+  "request_sha256": "sha256-of-canonical-request",
+  "accepted_at": "2026-01-01T00:00:00Z",
+  "started_at": "2026-01-01T00:00:00Z",
+  "completed_at": "2026-01-01T00:00:00Z",
+  "result": {}
+}
+```
+
+The current typed adapters are `health`, `identity`, `capabilities`,
+`config-check`, `discover`, `instances-list`, `instances-rescan`,
+`backup-status` and `operation-support`. `instances-rescan` is the first
+mutating adapter and uses the existing inventory rescan plus state-push path;
+it does not accept a command or executable. Long-running adapters will return
+`202` with the same operation/run IDs and use the existing MCD
+TaskStore/supervision/receipt semantics; status polling is never a delivery
+channel for a new job.
+
+## Failure contract
+
+Errors use a stable `error_code` and do not echo secrets, raw subprocess
+output, credentials or arbitrary exception text. Minimum transport failures:
+
+| HTTP | `error_code` |
+|---:|---|
+| 400 | `invalid_request`, `operation_schema_invalid`, `invalid_json` |
+| 401 | `unauthorized`, `enrollment_token_invalid` |
+| 403 | `host_binding_mismatch` |
+| 404 | `route_not_found`, `receipt_not_found` |
+| 409 | `identity_mismatch`, `operation_id_reuse_mismatch` |
+| 413 | `request_body_too_large` |
+| 422 | `unsupported_operation` |
+| 500 | `internal_error`, operation-specific typed failure |
+
+## First vertical acceptance
+
+The first vertical is accepted when an isolated MCD instance demonstrates:
+
+1. local loopback API startup and non-loopback TLS rejection without a cert;
+2. one-time bootstrap token consumption and scoped credential issuance;
+3. identity, health and capabilities readback with no secret fields;
+4. typed operation dispatch with host binding;
+5. durable receipt readback after process-level re-open;
+6. idempotent replay and rejection of changed request content under the same ID;
+7. typed inventory rescan and durable state-push result;
+8. rejection of arbitrary shell/argv fields and unsupported operations.

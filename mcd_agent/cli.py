@@ -20,6 +20,8 @@ import sys
 import time
 
 from mcd_agent import __version__, state_recovery
+from mcd_agent.api import APIError, APICredentialStore, registration_acme_hook, serve as serve_mcd_api
+from mcd_agent.enrollment import EnrollmentError, enroll_from_bootstrap
 from mcd_agent.mautic_upgrade_runtime import owns_admission as _owns_upgrade_admission
 from mcd_agent.backup import (
     backup_preflight,
@@ -2297,6 +2299,28 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     health.add_argument("--json", action="store_true")
     health.add_argument("--config", default=default_cfg)
 
+    api = sub.add_parser("api", help="Run the authenticated MCD HTTPS API")
+    api_sub = api.add_subparsers(dest="api_cmd", required=True)
+    api_serve = api_sub.add_parser("serve", help="Serve the MCD API")
+    api_serve.add_argument("--config", default=default_cfg)
+    api_serve.add_argument("--bind", default="127.0.0.1")
+    api_serve.add_argument("--port", type=int, default=18780)
+    api_serve.add_argument("--tls-cert")
+    api_serve.add_argument("--tls-key")
+    api_serve.add_argument("--max-body-bytes", type=int, default=1_048_576)
+    acme_hook = api_sub.add_parser("acme-hook", help="Certbot hook for the registered MCD API hostname")
+    acme_hook.add_argument("--config", default=default_cfg)
+    acme_hook.add_argument("action", choices=["present", "cleanup"])
+    api_enroll = api_sub.add_parser("enroll", help="Enroll this MCD with MCC over the supplied HTTPS bootstrap URL")
+    api_enroll.add_argument("--config", default=default_cfg)
+    api_enroll.add_argument("--bootstrap-url", required=True)
+    api_enroll.add_argument("--api-hostname", required=True)
+    api_enroll.add_argument("--registration-id", required=True)
+    api_enroll.add_argument("--generation", type=int, required=True)
+    api_enroll.add_argument("--host-uid", required=True)
+    api_enroll.add_argument("--agent-id", required=True)
+    api_enroll.add_argument("--timeout-sec", type=int, default=20)
+
     integrity = sub.add_parser("runtime-integrity", help="Verify release/package/service runtime parity")
     integrity.add_argument("--config", default=default_cfg)
     integrity.add_argument("--json", action="store_true")
@@ -3323,6 +3347,59 @@ def main() -> int:
         else:
             print("mcd-agent ok" if payload["status"] == "ok" else f"mcd-agent error: {payload['reason']}")
         return 0 if payload["status"] == "ok" else 1
+
+    if args.cmd == "api":
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        if args.api_cmd == "serve":
+            try:
+                serve_mcd_api(
+                    cfg,
+                    bind_host=args.bind,
+                    port=args.port,
+                    tls_cert_file=args.tls_cert,
+                    tls_key_file=args.tls_key,
+                    max_body_bytes=args.max_body_bytes,
+                )
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"schema": "mcd-agent-api-v1", "status": "failed", "error_code": str(exc)}, ensure_ascii=True))
+                return 1
+            return 0
+        if args.api_cmd == "acme-hook":
+            try:
+                registration_acme_hook(
+                    cfg.state_db_path, action=args.action,
+                    domain=os.environ.get("CERTBOT_DOMAIN", ""),
+                    validation=os.environ.get("CERTBOT_VALIDATION", ""),
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                code = exc.code if isinstance(exc, APIError) else "acme_hook_failed"
+                print(json.dumps({"schema": "mcd-agent-api-v1", "status": "failed", "error_code": code}))
+                return 1
+            return 0
+        if args.api_cmd == "enroll":
+            cfg = load_config(args.config, allow_recover_from_mcc=False)
+            identity = resolve_agent_identity(cfg)
+            try:
+                if sys.stdin.isatty():
+                    raise EnrollmentError("bootstrap_proof_pipe_required")
+                if identity.get("clone_detected"):
+                    raise EnrollmentError("clone_detected")
+                store = APICredentialStore(Path(cfg.state_db_path).resolve().parent / "mcd-api-auth.db")
+                try:
+                    result = enroll_from_bootstrap(
+                        store, credentials_input=sys.stdin, api_hostname=args.api_hostname,
+                        bootstrap_url=args.bootstrap_url, registration_id=args.registration_id,
+                        host_uid=args.host_uid, agent_id=args.agent_id, generation=args.generation,
+                        timeout_sec=args.timeout_sec,
+                    )
+                finally:
+                    store.close()
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                code = exc.code if isinstance(exc, EnrollmentError) else "registration_store_failed"
+                print(json.dumps({"schema": "mcc-mcd-enrollment-response-v1", "status": "failed", "error_code": code}, ensure_ascii=True))
+                return 1
+            print(json.dumps(result.safe_dict(), ensure_ascii=True, sort_keys=True))
+            return 0
 
     if args.cmd == "runtime-integrity":
         try:

@@ -1,0 +1,922 @@
+"""Authenticated local MCD API.
+
+This module is deliberately small at the transport boundary.  It exposes the
+agent identity and typed read-only operations through HTTPS and delegates all
+operation semantics to existing MCD helpers.  It never interprets shell,
+argv, scripts, or arbitrary command strings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import ssl
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
+from urllib import error, request as http_request
+
+from mcd_agent import __version__
+from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
+from mcd_agent.host_identity import resolve_agent_identity
+from mcd_agent.operation_support import collect_operation_support
+from mcd_agent.runtime_integrity import check_runtime_integrity
+
+
+API_SCHEMA = "mcd-agent-api-v1"
+ENROLLMENT_SCHEMA = "mcd-agent-enrollment-request-v1"
+RECEIPT_SCHEMA = "mcd-agent-receipt-v1"
+API_PREFIX = "/api/v1/agent"
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_PORT = 18780
+DEFAULT_MAX_BODY_BYTES = 1_048_576
+TOKEN_HASH_BYTES = 64
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SUPPORTED_OPERATIONS = {
+    "backup-status",
+    "health",
+    "identity",
+    "capabilities",
+    "config-check",
+    "discover",
+    "instances-list",
+    "instances-rescan",
+    "operation-support",
+}
+
+
+class APIError(ValueError):
+    """A safe typed API failure."""
+
+    def __init__(self, code: str, message: str | None = None, status: int = 400) -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.status = status
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def _json_digest(value: Any) -> str:
+    return _sha256_text(_canonical_json(value))
+
+
+def _as_text(value: Any, *, field: str, required: bool = True, max_length: int = 256) -> str:
+    if not isinstance(value, str):
+        if required:
+            raise APIError("invalid_request", f"{field} must be a string")
+        return ""
+    result = value.strip()
+    if required and not result:
+        raise APIError("invalid_request", f"{field} is required")
+    if len(result) > max_length:
+        raise APIError("invalid_request", f"{field} is too long")
+    return result
+
+
+def _object(value: Any, *, field: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise APIError("invalid_request", f"{field} must be an object")
+    return dict(value)
+
+
+def _safe_identity(cfg: Any) -> dict[str, Any]:
+    resolved = resolve_agent_identity(cfg)
+    agent_id = str(getattr(cfg, "agent_id", "") or "").strip()
+    host_uid = str(getattr(cfg, "host_uid", "") or "").strip()
+    fallback_id = "mcd-agent-" + _sha256_text(str(resolved.get("effective_hostname") or "localhost"))[:24]
+    if not agent_id:
+        agent_id = host_uid or fallback_id
+    if not host_uid:
+        host_uid = agent_id
+    return {
+        "host_uid": host_uid,
+        "agent_id": agent_id,
+        "hostname": str(resolved.get("effective_hostname") or "localhost"),
+        "configured_hostname": resolved.get("configured_host_name"),
+        "mcc_host_name": resolved.get("effective_mcc_host_name") or None,
+        "clone_detected": bool(resolved.get("clone_detected")),
+        "config_sha256": str(getattr(cfg, "config_sha256", "") or "") or None,
+        "config_schema_version": int(getattr(cfg, "config_schema_version", 0) or 0),
+        "agent_version": __version__,
+    }
+
+
+class APICredentialStore:
+    """Keep local registration state in the agent's private state directory."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS api_credentials (
+                token_hash TEXT PRIMARY KEY,
+                host_uid TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                issued_at REAL NOT NULL,
+                revoked_at REAL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS enrollment_tokens (
+                token_hash TEXT PRIMARY KEY,
+                registration_id TEXT NOT NULL,
+                host_uid TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                used_at REAL
+            )
+            """
+        )
+        self._conn.execute(
+            """CREATE TABLE IF NOT EXISTS api_registration (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                registration_id TEXT NOT NULL, host_uid TEXT NOT NULL,
+                agent_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                api_url TEXT NOT NULL, mcc_origin TEXT NOT NULL,
+                state_credential TEXT NOT NULL, sequence INTEGER NOT NULL
+            )"""
+        )
+        self._conn.execute(
+            """CREATE TABLE IF NOT EXISTS api_operation_keys (
+                generation INTEGER NOT NULL, idempotency_key TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                PRIMARY KEY (generation, idempotency_key), UNIQUE (operation_id)
+            )"""
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @staticmethod
+    def _hash(token: str) -> str:
+        return _sha256_text(token)
+
+    def stage_enrollment_token(
+        self,
+        *,
+        token: str,
+        registration_id: str,
+        host_uid: str,
+        expires_at: float,
+    ) -> None:
+        if len(token) < 24:
+            raise ValueError("enrollment_token_too_short")
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO enrollment_tokens(token_hash,registration_id,host_uid,expires_at,used_at) VALUES(?,?,?,?,NULL)",
+                (self._hash(token), registration_id, host_uid, float(expires_at)),
+            )
+            self._conn.commit()
+
+    def consume_enrollment_token(self, *, token: str, registration_id: str, host_uid: str) -> bool:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash,registration_id,host_uid,expires_at,used_at FROM enrollment_tokens WHERE token_hash=?",
+                (self._hash(token),),
+            ).fetchone()
+            if not row:
+                return False
+            if row[1] != registration_id or row[2] != host_uid or row[4] is not None or float(row[3]) <= now:
+                return False
+            self._conn.execute("UPDATE enrollment_tokens SET used_at=? WHERE token_hash=?", (now, row[0]))
+            self._conn.commit()
+            return True
+
+    def issue_credential(self, *, host_uid: str, capabilities: list[str]) -> tuple[str, int]:
+        token = secrets.token_urlsafe(48)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(generation),0) FROM api_credentials WHERE host_uid=?",
+                (host_uid,),
+            ).fetchone()
+            generation = int(row[0] or 0) + 1
+            self._conn.execute(
+                "UPDATE api_credentials SET revoked_at=? WHERE host_uid=? AND revoked_at IS NULL",
+                (time.time(), host_uid),
+            )
+            self._conn.execute(
+                "INSERT INTO api_credentials(token_hash,host_uid,generation,capabilities_json,issued_at,revoked_at) VALUES(?,?,?,?,?,NULL)",
+                (self._hash(token), host_uid, generation, _canonical_json(sorted(set(capabilities))), time.time()),
+            )
+            self._conn.commit()
+        return token, generation
+
+    def check_registration_generation(self, host_uid: str, generation: int) -> None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT host_uid,generation FROM api_registration WHERE singleton=1"
+            ).fetchone()
+            if row and row[0] != host_uid:
+                raise ValueError("registration_host_mismatch")
+            if row and int(row[1]) >= generation:
+                raise ValueError("registration_generation_stale")
+
+    def install_registration(self, result: EnrollmentResult, token: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self.check_registration_generation(result.host_uid, result.generation)
+            self._conn.execute("UPDATE api_credentials SET revoked_at=? WHERE revoked_at IS NULL", (time.time(),))
+            self._conn.execute(
+                "INSERT INTO api_credentials VALUES (?,?,?,?,?,NULL)",
+                (self._hash(token), result.host_uid, result.generation,
+                 _canonical_json(sorted(_SUPPORTED_OPERATIONS)), time.time()),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO api_registration VALUES (1,?,?,?,?,?,?,?,0)",
+                (result.registration_id, result.host_uid, result.agent_id, result.generation,
+                 result.api_url, result.mcc_origin, result.state_credential),
+            )
+
+    def registration(self, *, next_sequence: bool = False) -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            if next_sequence:
+                self._conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
+            cur = self._conn.execute("SELECT * FROM api_registration WHERE singleton=1")
+            row = cur.fetchone()
+            return dict(zip((field[0] for field in cur.description), row)) if row else None
+
+    def claim_operation_key(self, generation: int, key: str, operation_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO api_operation_keys VALUES (?,?,?)",
+                (generation, key, operation_id),
+            )
+            return cur.rowcount == 1
+
+    def authenticate(self, *, token: str, host_uid: str, capability: str | None = None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT host_uid,generation,capabilities_json,issued_at FROM api_credentials WHERE token_hash=? AND revoked_at IS NULL",
+                (self._hash(token),),
+            ).fetchone()
+        if not row or not hmac.compare_digest(str(row[0]), host_uid):
+            return None
+        try:
+            capabilities = json.loads(row[2])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(capabilities, list) or (capability and capability not in capabilities):
+            return None
+        return {
+            "host_uid": str(row[0]),
+            "generation": int(row[1]),
+            "capabilities": sorted(str(item) for item in capabilities),
+            "issued_at": float(row[3]),
+        }
+
+
+def registration_for_state(state_db_path: str | Path, *, next_sequence: bool = False) -> dict[str, Any] | None:
+    path = Path(state_db_path).resolve().parent / "mcd-api-auth.db"
+    if not path.is_file():
+        return None
+    if not next_sequence:
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_registration'").fetchone()
+            row = conn.execute("SELECT * FROM api_registration WHERE singleton=1").fetchone() if exists else None
+            return dict(row) if row else None
+        finally:
+            conn.close()
+    store = APICredentialStore(path)
+    try:
+        return store.registration(next_sequence=next_sequence)
+    finally:
+        store.close()
+
+
+def post_registration_message(
+    registration: Mapping[str, Any], path: str, payload: Mapping[str, Any], *, timeout: float,
+) -> tuple[bool, str]:
+    ok, message, _result = _post_registration(registration, path, payload, timeout=timeout)
+    return ok, message
+
+
+def _post_registration(
+    registration: Mapping[str, Any], path: str, payload: Mapping[str, Any],
+    *, timeout: float, read_result: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    req = http_request.Request(
+        registration["mcc_origin"] + path, data=_canonical_json(payload).encode(),
+        headers={"Authorization": f"Bearer {registration['state_credential']}",
+                 "Content-Type": "application/json", "X-MCD-Agent-Version": __version__},
+        method="POST",
+    )
+    try:
+        with http_request.build_opener(_NoRedirect()).open(req, timeout=timeout) as response:
+            result = {}
+            if read_result:
+                body = response.read(8193)
+                result = json.loads(body) if len(body) <= 8192 else None
+                if not isinstance(result, dict):
+                    return False, "mcc_response_invalid", {}
+            return 200 <= response.status < 300, f"http_{response.status}", result
+    except error.HTTPError as exc:
+        exc.close()
+        return False, f"http_{exc.code}", {}
+    except (OSError, ValueError):
+        return False, "mcc_transport_unavailable", {}
+
+
+def registration_acme_hook(
+    state_db_path: str | Path, *, action: str, domain: str, validation: str,
+    propagation_timeout: int = 120,
+) -> None:
+    """Request DNS-01 for the registered API hostname through MCC."""
+    registration = registration_for_state(state_db_path)
+    if not registration:
+        raise APIError("registration_incomplete")
+    hostname = urlsplit(registration["api_url"]).hostname
+    if domain != hostname or not re.fullmatch(r"[A-Za-z0-9_-]{43}", validation):
+        raise APIError("acme_challenge_binding_invalid")
+    if action not in {"present", "cleanup"}:
+        raise APIError("acme_challenge_action_invalid")
+    deadline = time.monotonic() + propagation_timeout
+    command = action
+    while True:
+        ok, reason, result = _post_registration(
+            registration, API_PREFIX + "/acme/registration-dns-01",
+            {"operation": command, "validation": validation}, timeout=15, read_result=True,
+        )
+        if not ok or result.get("status") != "ok":
+            raise APIError("acme_dns_request_failed", reason)
+        if result.get("record_name") != f"_acme-challenge.{hostname}":
+            raise APIError("acme_challenge_binding_invalid")
+        if action == "cleanup":
+            if result.get("provider_present") is not False:
+                raise APIError("acme_dns_cleanup_unconfirmed")
+            return
+        if result.get("provider_present") is True and result.get("propagated") is True:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise APIError("acme_dns_propagation_timeout")
+        time.sleep(min(2, remaining))
+        command = "status"
+
+
+class APIReceiptStore:
+    """Atomic, durable JSON receipts for API operations."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _path(self, operation_id: str) -> Path:
+        return self.directory / f"{_sha256_text(operation_id)}.json"
+
+    def get(self, operation_id: str) -> dict[str, Any] | None:
+        path = self._path(operation_id)
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def put(self, receipt: Mapping[str, Any]) -> None:
+        operation_id = str(receipt.get("operation_id") or "")
+        if not operation_id:
+            raise ValueError("receipt_operation_id_missing")
+        path = self._path(operation_id)
+        tmp = path.with_name(path.name + f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        data = json.dumps(dict(receipt), ensure_ascii=True, sort_keys=True, indent=2) + "\n"
+        with self._lock:
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, path)
+
+    def deliver(self, registration: Mapping[str, Any], receipt: Mapping[str, Any]) -> None:
+        if (receipt.get("status") not in {"succeeded", "failed"}
+                or receipt.get("generation") != registration["generation"]
+                or receipt.get("host_uid") != registration["host_uid"]):
+            return
+        operation_id = str(receipt["operation_id"])
+        if not _ID_RE.fullmatch(operation_id):
+            return
+        ack = self._path(operation_id).with_suffix(".ack")
+        if ack.exists():
+            return
+        delivered, _message = post_registration_message(
+            registration, f"{API_PREFIX}/receipts/{operation_id}",
+            receipt,
+            timeout=5,
+        )
+        if delivered:
+            ack.touch(mode=0o600)
+
+    def retry_pending(self, registration: Mapping[str, Any]) -> None:
+        for path in self.directory.glob("*.json"):
+            if path.with_suffix(".ack").exists():
+                continue
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (isinstance(receipt, dict) and receipt.get("status") in {"succeeded", "failed"}
+                    and receipt.get("generation") == registration["generation"]
+                    and receipt.get("host_uid") == registration["host_uid"]):
+                self.deliver(registration, receipt)
+                # Bound network work per regular push.
+                return
+
+
+@dataclass(frozen=True)
+class APISettings:
+    bind_host: str = DEFAULT_BIND_HOST
+    port: int = DEFAULT_PORT
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+
+
+class MCDAPIService:
+    """Route authenticated API requests to typed, existing MCD operations."""
+
+    def __init__(
+        self,
+        cfg: Any,
+        *,
+        credentials: APICredentialStore | None = None,
+        receipts: APIReceiptStore | None = None,
+        health_provider: Callable[[], dict[str, Any]] | None = None,
+        allow_fixture_enrollment: bool = False,
+    ) -> None:
+        self.cfg = cfg
+        state_path = str(getattr(cfg, "state_db_path", "") or "")
+        state_dir = Path(state_path).resolve().parent if state_path else Path("/tmp")
+        self.credentials = credentials or APICredentialStore(state_dir / "mcd-api-auth.db")
+        self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts")
+        self.health_provider = health_provider
+        self.local_identity = _safe_identity(cfg)
+        self.allow_fixture_enrollment = allow_fixture_enrollment
+
+    @property
+    def identity(self) -> dict[str, Any]:
+        registered = self.credentials.registration()
+        if not registered:
+            return self.local_identity
+        return {**self.local_identity,
+                **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "registration_id")}}
+
+    def _auth(self, headers: Mapping[str, str], capability: str | None = None) -> dict[str, Any]:
+        raw = ""
+        for key, value in headers.items():
+            if str(key).lower() == "authorization":
+                raw = str(value or "")
+                break
+        prefix, _, token = raw.partition(" ")
+        if prefix.lower() != "bearer" or not token.strip():
+            raise APIError("unauthorized", status=401)
+        result = self.credentials.authenticate(token=token.strip(), host_uid=self.identity["host_uid"], capability=capability)
+        if result is None:
+            raise APIError("unauthorized", status=401)
+        if self.identity["clone_detected"]:
+            raise APIError("identity_mismatch", status=409)
+        return result
+
+    def _health(self) -> dict[str, Any]:
+        if self.health_provider is not None:
+            return dict(self.health_provider())
+        install_dir = str(getattr(self.cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")
+        try:
+            integrity = check_runtime_integrity(install_dir=install_dir, strict=False)
+        except Exception:
+            integrity = {"status": "unavailable"}
+        status = "ok" if integrity.get("status") == "ok" else "error"
+        return {
+            "schema": "mcd-agent-health-v1",
+            "status": status,
+            "version": __version__,
+            "runtime_integrity": integrity,
+            "identity": {"host_uid": self.identity["host_uid"]},
+            "observed_at": _utc_now(),
+        }
+
+    def _capabilities(self) -> dict[str, Any]:
+        mutating = {"instances-rescan"}
+        operations = [
+            {"operation": name, "scope": "host" if name != "operation-support" else "host_or_instance", "mutates_state": name in mutating}
+            for name in sorted(_SUPPORTED_OPERATIONS)
+        ]
+        return {
+            "schema": "mcd-agent-capabilities-v1",
+            "contract_version": "1.0",
+            "host_uid": self.identity["host_uid"],
+            "agent_version": __version__,
+            "operations": operations,
+            "transport": {"api": API_SCHEMA, "tls_required_for_non_loopback": True},
+            "observed_at": _utc_now(),
+        }
+
+    def _config_check(self) -> dict[str, Any]:
+        return {
+            "schema": "mcd-agent-config-check-v1",
+            "status": "ok",
+            "path": str(getattr(self.cfg, "config_file_path", "")),
+            "schema_version": int(getattr(self.cfg, "config_schema_version", 0) or 0),
+            "customized": bool(getattr(self.cfg, "config_customized", False)),
+            "config_sha256": self.identity.get("config_sha256"),
+        }
+
+    def _execute_typed_operation(self, operation: str, value: Mapping[str, Any]) -> dict[str, Any]:
+        if operation == "health":
+            return self._health()
+        if operation == "identity":
+            return {"schema": "mcd-agent-identity-v1", "status": "ok", **self.identity}
+        if operation == "capabilities":
+            return self._capabilities()
+        if operation == "config-check":
+            return self._config_check()
+        if operation == "discover":
+            from mcd_agent.discovery import discover_mautic
+
+            installs = discover_mautic(
+                self.cfg.discovery_roots,
+                self.cfg.exclude_path_contains,
+                self.cfg.supported_mautic_majors,
+                self.cfg.custom_instances,
+            )
+            return {
+                "schema": "mcd-agent-discovery-v1",
+                "status": "ok",
+                "instances": [item.safe_dict() for item in installs],
+                "observed_at": _utc_now(),
+            }
+        if operation == "instances-list":
+            from mcd_agent.inventory import InstanceInventory
+
+            inventory = InstanceInventory(self.cfg.state_db_path)
+            try:
+                rows = inventory.list_instances()
+                return {
+                    "schema": "mcd-agent-instances-v1",
+                    "status": "ok",
+                    "instances": [row.safe_dict() for row in rows],
+                    "observed_at": _utc_now(),
+                }
+            finally:
+                inventory.close()
+        if operation == "instances-rescan":
+            from mcd_agent.inventory import InstanceInventory
+            from mcd_agent.state_push import push_state_now
+
+            activate_verified = value.get("activate_verified_migrations", False)
+            if not isinstance(activate_verified, bool):
+                raise APIError("invalid_request", "activate_verified_migrations must be boolean")
+            inventory = InstanceInventory(self.cfg.state_db_path)
+            try:
+                count = inventory.rescan(self.cfg, activate_verified_migrations=activate_verified)
+            finally:
+                inventory.close()
+            try:
+                pushed, push_message = push_state_now(self.cfg, include_signals=False)
+            except Exception:
+                pushed, push_message = False, "state_push_failed"
+            return {
+                "schema": "mcd-agent-instances-rescan-v1",
+                "status": "ok",
+                "count": int(count),
+                "state_push_delivered": bool(pushed),
+                "state_push_message": str(push_message or "")[:256],
+                "observed_at": _utc_now(),
+            }
+        if operation == "backup-status":
+            from mcd_agent.backup import backup_status
+
+            root = value.get("root")
+            if root is not None and not isinstance(root, str):
+                raise APIError("invalid_request", "root must be a string")
+            return {"schema": "mcd-agent-backup-status-v1", "status": "ok", "backup": backup_status(self.cfg, root)}
+        if operation == "operation-support":
+            instance_uid = value.get("instance_uid")
+            expected_root = value.get("expected_root")
+            expected_domain = value.get("expected_domain")
+            for field_name, field_value in (("instance_uid", instance_uid), ("expected_root", expected_root), ("expected_domain", expected_domain)):
+                if field_value is not None and not isinstance(field_value, str):
+                    raise APIError("invalid_request", f"{field_name} must be a string")
+            return collect_operation_support(
+                self.cfg,
+                operation=str(value.get("operation") or "").strip() or None,
+                instance_uid=instance_uid,
+                expected_root=expected_root,
+                expected_domain=expected_domain,
+            )
+        raise APIError("unsupported_operation", status=422)
+
+    def enrollment(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        request = _object(body, field="body")
+        if request.get("schema") != ENROLLMENT_SCHEMA:
+            raise APIError("enrollment_schema_invalid")
+        registration_id = _as_text(request.get("registration_id"), field="registration_id")
+        host_uid = _as_text(request.get("host_uid"), field="host_uid")
+        nonce = _as_text(request.get("nonce"), field="nonce", max_length=512)
+        bootstrap_token = _as_text(request.get("bootstrap_token"), field="bootstrap_token", max_length=512)
+        if host_uid != self.identity["host_uid"]:
+            raise APIError("identity_mismatch", status=409)
+        if not self.credentials.consume_enrollment_token(token=bootstrap_token, registration_id=registration_id, host_uid=host_uid):
+            raise APIError("enrollment_token_invalid", status=401)
+        capabilities = sorted(_SUPPORTED_OPERATIONS)
+        credential, generation = self.credentials.issue_credential(host_uid=host_uid, capabilities=capabilities)
+        return 200, {
+            "schema": "mcd-agent-enrollment-response-v1",
+            "status": "enrolled",
+            "registration_id": registration_id,
+            "nonce": nonce,
+            "identity": self.identity,
+            "credential": credential,
+            "generation": generation,
+            "capabilities": capabilities,
+            "issued_at": _utc_now(),
+        }
+
+    def operation(self, body: Mapping[str, Any], headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+        request = _object(body, field="body")
+        self._auth(headers)
+        if request.get("schema") != "mcd-agent-operation-request-v1":
+            raise APIError("operation_schema_invalid")
+        if request.keys() - {"schema", "operation", "operation_id", "run_id", "idempotency_key",
+                             "scope", "input", "artifact_pins"}:
+            raise APIError("operation_schema_invalid")
+        operation = _as_text(request.get("operation"), field="operation", max_length=128)
+        if operation not in _SUPPORTED_OPERATIONS:
+            raise APIError("unsupported_operation", status=422)
+        auth = self._auth(headers, operation)
+        operation_id = _as_text(request.get("operation_id"), field="operation_id")
+        if not _ID_RE.fullmatch(operation_id):
+            raise APIError("operation_id_invalid")
+        idempotency_key = _as_text(request.get("idempotency_key"), field="idempotency_key")
+        if not _ID_RE.fullmatch(idempotency_key):
+            raise APIError("idempotency_key_invalid")
+        scope = _object(request.get("scope", {}), field="scope")
+        if scope.keys() - {"host_uid", "instance_uid"}:
+            raise APIError("operation_schema_invalid")
+        scope_host = _as_text(scope.get("host_uid", self.identity["host_uid"]), field="scope.host_uid")
+        if not hmac.compare_digest(scope_host, str(self.identity["host_uid"])):
+            raise APIError("host_binding_mismatch", status=403)
+        value = _object(request.get("input", {}), field="input")
+        run_id = _as_text(request.get("run_id"), field="run_id", required=False) or operation_id
+        request_hash = _json_digest({
+            "schema": request.get("schema"),
+            "operation": operation,
+            "operation_id": operation_id,
+            "run_id": run_id,
+            "idempotency_key": idempotency_key,
+            "scope": scope,
+            "input": value,
+            "artifact_pins": request.get("artifact_pins"),
+        })
+        existing = self.receipts.get(operation_id)
+        if existing is not None:
+            if existing.get("generation") != auth["generation"]:
+                raise APIError("registration_generation_mismatch", status=403)
+            if existing.get("request_sha256") != request_hash:
+                raise APIError("operation_id_reuse_mismatch", status=409)
+            return 200, existing
+        fields = {
+            "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
+        }
+        if request.get("artifact_pins") not in (None, []) or value.keys() - fields.get(operation, set()):
+            raise APIError("operation_schema_invalid")
+        if scope.get("instance_uid") is not None:
+            if operation != "operation-support":
+                raise APIError("operation_schema_invalid")
+            instance_uid = _as_text(scope["instance_uid"], field="scope.instance_uid")
+            if value.get("instance_uid", instance_uid) != instance_uid:
+                raise APIError("instance_binding_mismatch", status=403)
+            value["instance_uid"] = instance_uid
+        elif "instance_uid" in value or "expected_root" in value or "expected_domain" in value:
+            raise APIError("operation_schema_invalid")
+        if not self.credentials.claim_operation_key(auth["generation"], idempotency_key, operation_id):
+            raise APIError("idempotency_key_already_claimed", status=409)
+        now = _utc_now()
+        receipt: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "contract_version": "1.0",
+            "status": "running",
+            "operation_id": operation_id,
+            "run_id": run_id,
+            "host_uid": self.identity["host_uid"],
+            "operation": operation,
+            "idempotency_key": idempotency_key,
+            "generation": auth["generation"],
+            "request_sha256": request_hash,
+            "accepted_at": now,
+            "started_at": now,
+        }
+        if "instance_uid" in scope:
+            receipt["instance_uid"] = scope["instance_uid"]
+        self.receipts.put(receipt)
+        try:
+            result = self._execute_typed_operation(operation, value)
+            receipt.update(status="succeeded", completed_at=_utc_now(), result=result)
+            code = 200
+        except APIError as exc:
+            receipt.update(status="failed", completed_at=_utc_now(), error_code=exc.code)
+            code = exc.status
+        except Exception:
+            receipt.update(status="failed", completed_at=_utc_now(), error_code="operation_failed")
+            code = 500
+        self.receipts.put(receipt)
+        registration = self.credentials.registration()
+        if registration and registration["generation"] == auth["generation"]:
+            self.receipts.deliver(registration, receipt)
+        return code, receipt
+
+    def request(self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: Any = None) -> tuple[int, dict[str, Any]]:
+        headers = headers or {}
+        parsed = urlsplit(path)
+        route = parsed.path.rstrip("/") or "/"
+        if self.allow_fixture_enrollment and method.upper() == "POST" and route == API_PREFIX + "/enrollment":
+            return self.enrollment(_object(body, field="body"))
+        if method.upper() == "GET" and route in {
+            API_PREFIX + "/health",
+            API_PREFIX + "/identity",
+            API_PREFIX + "/capabilities",
+        }:
+            self._auth(headers, route.rsplit("/", 1)[-1])
+            if route.endswith("/health"):
+                return 200, self._health()
+            if route.endswith("/identity"):
+                return 200, {"schema": "mcd-agent-identity-v1", "status": "ok", **self.identity}
+            return 200, self._capabilities()
+        if method.upper() == "POST" and route == API_PREFIX + "/operations":
+            return self.operation(_object(body, field="body"), headers)
+        match = re.fullmatch(re.escape(API_PREFIX) + r"/(?:operations|receipts)/([^/]+)", route)
+        if method.upper() == "GET" and match:
+            auth = self._auth(headers)
+            operation_id = match.group(1)
+            if not _ID_RE.fullmatch(operation_id):
+                raise APIError("operation_id_invalid")
+            receipt = self.receipts.get(operation_id)
+            if receipt is None:
+                raise APIError("receipt_not_found", status=404)
+            if receipt.get("generation") != auth["generation"] or receipt.get("operation") not in auth["capabilities"]:
+                raise APIError("receipt_not_found", status=404)
+            return 200, receipt
+        raise APIError("route_not_found", status=404)
+
+
+class _APIHandler(BaseHTTPRequestHandler):
+    server: "MCDAPIServer"
+
+    def log_message(self, _format: str, *_args: Any) -> None:  # pragma: no cover - avoid secret-bearing access logs
+        return
+
+    def _send(self, status: int, payload: Mapping[str, Any]) -> None:
+        raw = json.dumps(dict(payload), ensure_ascii=True, sort_keys=True).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length < 0 or length > self.server.max_body_bytes:
+            raise APIError("request_body_too_large", status=413)
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise APIError("invalid_json") from None
+        return _object(value, field="body")
+
+    def _handle(self) -> None:
+        try:
+            body = self._body() if self.command.upper() == "POST" else None
+            status, payload = self.server.service.request(self.command, self.path, headers=self.headers, body=body)
+        except APIError as exc:
+            status, payload = exc.status, {
+                "schema": API_SCHEMA,
+                "status": "failed",
+                "error_code": exc.code,
+            }
+        except Exception:
+            status, payload = 500, {"schema": API_SCHEMA, "status": "failed", "error_code": "internal_error"}
+        self._send(status, payload)
+
+    do_GET = _handle
+    do_POST = _handle
+
+
+class MCDAPIServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], service: MCDAPIService, *, max_body_bytes: int = DEFAULT_MAX_BODY_BYTES) -> None:
+        super().__init__(address, _APIHandler)
+        self.service = service
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+
+
+def serve(
+    cfg: Any,
+    *,
+    bind_host: str = DEFAULT_BIND_HOST,
+    port: int = DEFAULT_PORT,
+    tls_cert_file: str | None = None,
+    tls_key_file: str | None = None,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+) -> None:
+    if (tls_cert_file is None) != (tls_key_file is None):
+        raise ValueError("api_tls_cert_and_key_required_together")
+    if bind_host not in {"127.0.0.1", "::1", "localhost"} and not (tls_cert_file and tls_key_file):
+        raise ValueError("api_tls_required_for_non_loopback")
+    service = MCDAPIService(cfg)
+    server = MCDAPIServer((bind_host, int(port)), service, max_body_bytes=max_body_bytes)
+    if tls_cert_file and tls_key_file:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(tls_cert_file, tls_key_file)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        service.credentials.close()
+
+
+def stage_enrollment_token(
+    state_db_path: str | Path,
+    *,
+    token: str,
+    registration_id: str,
+    host_uid: str,
+    ttl_sec: int = 900,
+) -> dict[str, Any]:
+    """Stage a one-time token without ever persisting the token itself."""
+    store = APICredentialStore(Path(state_db_path).resolve().parent / "mcd-api-auth.db")
+    try:
+        store.stage_enrollment_token(token=token, registration_id=registration_id, host_uid=host_uid, expires_at=time.time() + max(1, int(ttl_sec)))
+    finally:
+        store.close()
+    return {"status": "staged", "registration_id": registration_id, "host_uid": host_uid, "expires_in_sec": max(1, int(ttl_sec))}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone API entrypoint; the installed service may use this directly."""
+    from mcd_agent.config import load_config
+
+    parser = argparse.ArgumentParser(description="MCD authenticated HTTPS API")
+    parser.add_argument("--config", default=os.getenv("MCD_CONFIG", "/opt/mcd/etc/mcd.toml"))
+    parser.add_argument("--bind", default=DEFAULT_BIND_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--tls-cert")
+    parser.add_argument("--tls-key")
+    parser.add_argument("--max-body-bytes", type=int, default=DEFAULT_MAX_BODY_BYTES)
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        serve(
+            cfg,
+            bind_host=args.bind,
+            port=args.port,
+            tls_cert_file=args.tls_cert,
+            tls_key_file=args.tls_key,
+            max_body_bytes=args.max_body_bytes,
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"schema": API_SCHEMA, "status": "failed", "error_code": str(exc)}, ensure_ascii=True))
+        return 1
+    return 0
