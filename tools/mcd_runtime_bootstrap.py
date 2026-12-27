@@ -1555,6 +1555,10 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
     target = ""
     package_snapshot: Path | None = None
     config_migration: dict[str, Any] = {"changed": False, "replacements": []}
+    companion = getattr(args, "companion_service", None)
+    companion_active = not args.no_systemd and bool(companion) and _run(
+        [args.systemctl, "is-active", "--quiet", companion], cwd=Path("/"), check=False,
+    ).returncode == 0
 
     with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
         if journal_path.exists():
@@ -1658,6 +1662,8 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                 service_result: dict[str, Any] = {"skipped": True}
                 if not args.no_systemd:
                     service_result = _restart_and_health(args.systemctl, args.service_name, args.health_timeout_sec)
+                if companion_active:
+                    service_result["companion"] = _restart_and_health(args.systemctl, companion, args.health_timeout_sec)
 
                 post_scheduler = _scheduler_status(install_dir, config)
                 post_import = _install_runtime_probe(install_dir, target)
@@ -1722,6 +1728,8 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
                     if recovered["status"] == "rolled_back" and not args.no_systemd:
                         _systemd_reload(args.systemctl)
                         _restart_and_health(args.systemctl, args.service_name, args.health_timeout_sec)
+                        if companion_active:
+                            _restart_and_health(args.systemctl, companion, args.health_timeout_sec)
                     raise
                 if runtime_switched and runtime_dir.exists():
                     shutil.rmtree(runtime_dir)
@@ -1879,6 +1887,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-manifest-sha256")
     parser.add_argument("--expected-target")
     parser.add_argument("--service-name", default="mcd")
+    parser.add_argument("--companion-service", choices=("mcd-api",), help="Restart the installed API if it was already running")
     parser.add_argument("--systemctl", default="systemctl")
     parser.add_argument("--systemd-dir", default="/etc/systemd/system")
     parser.add_argument("--health-timeout-sec", type=int, default=45)

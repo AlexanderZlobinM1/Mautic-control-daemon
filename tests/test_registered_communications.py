@@ -1,7 +1,7 @@
 from threading import Event
 from types import SimpleNamespace
 
-from mcd_agent import communications, self_update
+from mcd_agent import communications
 
 
 def test_registered_communications_reuses_outbound_state_and_stops(monkeypatch):
@@ -21,11 +21,3 @@ def test_registered_communications_reuses_outbound_state_and_stops(monkeypatch):
     monkeypatch.setattr(communications, "push_state_now", push)
     communications.publish_registered_state("mcd.toml", stop)
     assert calls == [(cfg, {"include_signals": True, "registered_only": True})]
-
-
-def test_updater_timer_obeys_disabled_policy(monkeypatch):
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("disabled updater spent a check cycle")
-
-    monkeypatch.setattr(self_update, "maybe_auto_update", forbidden)
-    assert self_update.run_update_tick(SimpleNamespace(mcd_auto_update_enabled=False)) == {"status": "disabled"}

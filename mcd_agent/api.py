@@ -170,9 +170,15 @@ class APICredentialStore:
                 registration_id TEXT NOT NULL, host_uid TEXT NOT NULL,
                 agent_id TEXT NOT NULL, generation INTEGER NOT NULL,
                 api_url TEXT NOT NULL, mcc_origin TEXT NOT NULL,
-                state_credential TEXT NOT NULL, sequence INTEGER NOT NULL
+                state_credential TEXT NOT NULL, sequence INTEGER NOT NULL,
+                catalog_credential TEXT NOT NULL DEFAULT ''
             )"""
         )
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(api_registration)")}
+            if "catalog_credential" not in columns:
+                self._conn.execute("ALTER TABLE api_registration ADD COLUMN catalog_credential TEXT NOT NULL DEFAULT ''")
         self._conn.execute(
             """CREATE TABLE IF NOT EXISTS api_operation_keys (
                 generation INTEGER NOT NULL, idempotency_key TEXT NOT NULL,
@@ -262,9 +268,12 @@ class APICredentialStore:
                  _canonical_json(sorted(_SUPPORTED_OPERATIONS)), time.time()),
             )
             self._conn.execute(
-                "INSERT OR REPLACE INTO api_registration VALUES (1,?,?,?,?,?,?,?,0)",
+                """INSERT OR REPLACE INTO api_registration (
+                    singleton, registration_id, host_uid, agent_id, generation, api_url,
+                    mcc_origin, state_credential, sequence, catalog_credential
+                ) VALUES (1,?,?,?,?,?,?,?,0,?)""",
                 (result.registration_id, result.host_uid, result.agent_id, result.generation,
-                 result.api_url, result.mcc_origin, result.state_credential),
+                 result.api_url, result.mcc_origin, result.state_credential, result.catalog_credential),
             )
 
     def registration(self, *, next_sequence: bool = False) -> dict[str, Any] | None:

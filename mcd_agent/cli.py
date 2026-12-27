@@ -3004,7 +3004,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
 
     upd = sub.add_parser("self-update", help="MCD self-update via MCC approved/test/dev/lts/cluster channels")
     upd.add_argument("--config", default=default_cfg)
-    upd.add_argument("op", choices=["check", "apply", "status", "tick"], nargs="?", default="status")
+    upd.add_argument("op", choices=["check", "apply", "status"], nargs="?", default="status")
     upd.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     upd.add_argument("--json", action="store_true")
 
@@ -5706,13 +5706,6 @@ def main() -> int:
         return 0 if str(payload.get("status")) == "ok" else 1
 
     if args.cmd == "self-update":
-        if args.op == "tick":
-            cfg = load_config(args.config, allow_recover_from_mcc=False)
-            from mcd_agent.self_update import run_update_tick
-
-            result = run_update_tick(cfg)
-            print(json.dumps(result, ensure_ascii=True))
-            return 0
         cfg = load_config(args.config)
         if args.op == "status":
             st = update_status(cfg)

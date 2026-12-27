@@ -49,6 +49,7 @@ class EnrollmentResult:
     status: str
     mcc_origin: str = ""
     state_credential: str = field(default="", repr=False)
+    catalog_credential: str = field(default="", repr=False)
 
     def safe_dict(self) -> dict[str, Any]:
         return {
@@ -278,6 +279,7 @@ def enroll_with_mcc(
     ):
         raise EnrollmentError("enrollment_api_url_invalid")
     state_credential = ""
+    catalog_credential = ""
     if api_hostname is not None:
         project, mcdid = api_hostname.removesuffix(".mcd-mcc.link").rsplit("-", 1)
         if value.get("project") != project or value.get("mcdid") != mcdid:
@@ -289,6 +291,12 @@ def enroll_with_mcc(
             or state_credential in {bootstrap_proof, credential}
         ):
             raise EnrollmentError("enrollment_state_credential_invalid")
+        candidate = value.get("catalog_credential")
+        if candidate is not None:
+            if (not isinstance(candidate, str) or not _PROOF_RE.fullmatch(candidate)
+                    or candidate in {bootstrap_proof, credential, state_credential}):
+                raise EnrollmentError("enrollment_catalog_credential_invalid")
+            catalog_credential = candidate
     endpoint = urlsplit(bootstrap_url)
     return EnrollmentResult(
         registration_id=registration_id,
@@ -299,4 +307,5 @@ def enroll_with_mcc(
         status="enrolled",
         mcc_origin=f"https://{endpoint.netloc}",
         state_credential=state_credential,
+        catalog_credential=catalog_credential,
     )

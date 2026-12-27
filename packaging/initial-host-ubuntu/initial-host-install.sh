@@ -9,7 +9,7 @@ fi
 bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 cd -- "$bundle"
 members=(initial-host-install.sh deployment.json runtime.tar.gz mcd-runtime-manifest.json
-    mcd_runtime_bootstrap.py mcd-registration-nginx-debian.deb initial-mcd.toml mcd.service
+    mcd_runtime_bootstrap.py mcd_runtime_updater.py mcd-registration-nginx-debian.deb initial-mcd.toml mcd.service
     mcd-updater.service mcd-updater.timer mcd-updater-recover.service)
 for artifact in SHA256SUMS "${members[@]}"; do
     if [[ ! -f $artifact || -L $artifact ]]; then
@@ -71,16 +71,17 @@ runtime_install=(/usr/bin/python3 -I mcd_runtime_bootstrap.py --install-dir /opt
 "${runtime_install[@]}" --check-initial >&2
 
 export DEBIAN_FRONTEND=noninteractive
-apt_inputs=(python3-venv ./mcd-registration-nginx-debian.deb)
+apt_inputs=(python3-venv "$bundle/mcd-registration-nginx-debian.deb")
 if ! apt-get -y --no-install-recommends --download-only install "${apt_inputs[@]}" >&2; then
     apt-get update >&2
     apt-get -y --no-install-recommends --download-only install "${apt_inputs[@]}" >&2
 fi
-apt-get -y --no-install-recommends --no-download install "${apt_inputs[@]}" >&2
+apt-get -y --no-install-recommends install "${apt_inputs[@]}" >&2
 
 "${runtime_install[@]}" >&2
 
 install -D -m 0755 mcd_runtime_bootstrap.py /opt/mcd/libexec/mcd_runtime_bootstrap.py
+install -m 0755 mcd_runtime_updater.py /opt/mcd/libexec/mcd_runtime_updater.py
 install -m 0644 mcd.service /etc/systemd/system/mcd.service
 install -m 0644 mcd-updater.service mcd-updater.timer mcd-updater-recover.service /etc/systemd/system/
 systemctl daemon-reload >&2

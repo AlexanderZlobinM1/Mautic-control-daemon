@@ -16,10 +16,18 @@ MCC verifies the outer SHA-256 before extraction and invokes
 installer validates the OS, interpreter and complete local payload before
 APT installs anything. It stages the Ubuntu dependencies, verifies the
 runtime, initializes `/opt/mcd/etc/mcd.toml` and the managed venv, then
-starts `mcd.service` and reads strict runtime health. It refuses to replace
+starts the local scheduler in `mcd.service` and enables `mcd-updater.timer`.
+It reads strict runtime health and refuses to replace
 an existing MCD runtime or unit. First enrollment remains a separate step
 through the packaged registration provider with the one-time proof on a
 private stdin pipe.
+
+The API service sends registered telemetry independently of the scheduler.
+The catalog updater and boot recovery run with the system Python from
+`/opt/mcd/libexec`. The updater accepts only a newer stable target from the
+registered MCC origin and passes the exact archive and inner manifest pins
+to the runtime bridge. Local recovery uses the bridge's durable journal
+and requires no agent virtual environment or MCC access.
 
 After enrollment, MCC provisions and verifies the dedicated A record. The
 provider uses the existing Nginx with its own vhost and certificate. The

@@ -3227,6 +3227,18 @@ def push_state_now(
         finally:
             inv.close()
         now_ts = datetime.now(timezone.utc).timestamp()
+        if registered_only and include_signals:
+            from mcd_agent.signals import collect_signals
+            from mcd_agent.web_availability import collect_web_availability
+
+            try:
+                signals = collect_signals(window_min=cfg.mcc_push_alert_window_min, cfg=cfg)
+                web = collect_web_availability(cfg, installs)
+                if web is not None:
+                    signals["web_availability"] = web
+                pusher.set_signals(signals, now_ts)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logging.warning("MCD registered telemetry collection failed (%s)", type(exc).__name__)
         profile_event = read_pending_profile_event(cfg)
         payload = pusher.build_payload(
             installs=installs,

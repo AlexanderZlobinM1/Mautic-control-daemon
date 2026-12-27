@@ -65,6 +65,7 @@ def build(args: argparse.Namespace) -> None:
         "initial-host-install.sh": (INSTALLER / "initial-host-install.sh").read_bytes(),
         "initial-mcd.toml": (INSTALLER / "initial-mcd.toml").read_bytes(),
         "mcd_runtime_bootstrap.py": (ROOT / "tools" / "mcd_runtime_bootstrap.py").read_bytes(),
+        "mcd_runtime_updater.py": (ROOT / "tools" / "mcd_runtime_updater.py").read_bytes(),
     }
     hashes = {name: digest for name, (_, digest) in inputs.items()}
     hashes.update({name: hashlib.sha256(data).hexdigest() for name, data in bytes_members.items()})
