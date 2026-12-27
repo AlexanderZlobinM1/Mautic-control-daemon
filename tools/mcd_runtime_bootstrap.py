@@ -480,6 +480,8 @@ def _runtime_component_wheels(stage: Path, manifest: dict[str, Any]) -> list[tup
     if layout not in (None, SCHEDULER_CORE_LAYOUT):
         raise BridgeError("unknown runtime package layout")
     core_layout = layout == SCHEDULER_CORE_LAYOUT
+    if re.fullmatch(r"1\.8\.\d+", str(manifest.get("version") or "")) and not core_layout:
+        raise BridgeError("MCD 1.8 requires a scheduler-core runtime package")
     if core_layout and not isinstance(manifest.get("payload_sha256", {}).get("mcd_scheduler_core/runtime.py"), str):
         raise BridgeError("scheduler-core source identity is missing from the payload")
     modules = CORE_PROVIDER_MODULES if core_layout else COMPONENT_MODULES
@@ -1373,12 +1375,7 @@ def _systemd_dropin_path(systemd_dir: Path, service_name: str) -> Path:
     return systemd_dir / f"{service_name}.service.d" / SERVICE_DROPIN_NAME
 
 
-def _write_systemd_dropin(
-    systemd_dir: Path, service_name: str, install_dir: Path, *, config: Path | None = None,
-) -> tuple[Path, bytes | None]:
-    path = _systemd_dropin_path(systemd_dir, service_name)
-    previous = path.read_bytes() if path.exists() else None
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _systemd_dropin_content(install_dir: Path, config: Path | None = None) -> str:
     content = f"[Service]\nWorkingDirectory={install_dir}\nKillMode=process\n"
     if config is not None:
         def quote(value: Path) -> str:
@@ -1386,10 +1383,19 @@ def _write_systemd_dropin(
 
         content += (
             "ExecStart=\n"
-            f"ExecStart={quote(_venv_python(install_dir))} -I -m mcd_scheduler_core "
+            f"ExecStart={quote(install_dir / 'venv' / 'bin' / 'python')} -I -m mcd_scheduler_core "
             f"--provider mautic --config {quote(config)}\n"
         )
-    path.write_text(content, encoding="utf-8")
+    return content
+
+
+def _write_systemd_dropin(
+    systemd_dir: Path, service_name: str, install_dir: Path, *, config: Path | None = None,
+) -> tuple[Path, bytes | None]:
+    path = _systemd_dropin_path(systemd_dir, service_name)
+    previous = path.read_bytes() if path.exists() else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_durable(path, _systemd_dropin_content(install_dir, config).encode(), 0o644)
     return path, previous
 
 

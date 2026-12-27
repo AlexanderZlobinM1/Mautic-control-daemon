@@ -56,6 +56,15 @@ if [ -e "$owner_file" ] && [ "$(cat "$owner_file")" != apt ]; then
     exit 1
 fi
 printf 'apt\n' > "$owner_file"
+dropin=/etc/systemd/system/mcd.service.d/99-mcd-runtime-package.conf
+if [ -f "$payload/scheduler-core.conf" ] && ! cmp -s "$payload/scheduler-core.conf" "$dropin"; then
+    install -d -m 0755 "$(dirname "$dropin")"
+    staged_dropin=$(mktemp "$(dirname "$dropin")/.scheduler-core.XXXXXX")
+    trap 'rm -f -- "$staged_dropin"' 0
+    install -m 0644 "$payload/scheduler-core.conf" "$staged_dropin"
+    mv -fT -- "$staged_dropin" "$dropin"
+    trap - 0
+fi
 systemctl daemon-reload
 systemctl enable --now mcd.service mcd-updater.timer
 systemctl is-active --quiet mcd.service

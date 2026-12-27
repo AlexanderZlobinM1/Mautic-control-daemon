@@ -86,7 +86,19 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     shutil.copyfile(INSTALLER / "initial-mcd.toml", payload / "initial-mcd.toml")
     units = output / "usr" / "lib" / "systemd" / "system"
     units.mkdir(parents=True)
-    (units / "mcd.service").write_bytes(kit.scheduler_unit(core_layout=core_layout))
+    # dpkg unpacks this before the runtime is activated. Keep the compatible
+    # base command until the activation transaction selects the new entrypoint.
+    (units / "mcd.service").write_bytes(kit.scheduler_unit())
+    if core_layout:
+        bridge_spec = importlib.util.spec_from_file_location(
+            "mcd_initial_bridge", ROOT / "tools" / "mcd_runtime_bootstrap.py",
+        )
+        assert bridge_spec and bridge_spec.loader
+        bridge = importlib.util.module_from_spec(bridge_spec)
+        bridge_spec.loader.exec_module(bridge)
+        (payload / "scheduler-core.conf").write_text(
+            bridge._systemd_dropin_content(Path("/opt/mcd"), Path("/opt/mcd/etc/mcd.toml")), encoding="utf-8",
+        )
     stage_updater(args.updater_output, updater_version)
     return {
         "schema": "mcd-initial-ubuntu-deb-v1", "version": package_version, "runtime_version": version,
