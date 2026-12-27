@@ -254,14 +254,17 @@ def main(argv: list[str] | None = None) -> int:
         store = TaskStore(cfg.state_db_path, cfg)
         for key, payload in queue_state.items():
             store.put_runtime_sync(key, payload)
-        worker = subprocess.Popen([args.python, "-c", "import time; time.sleep(180)"])
+        # A slow installer (including emulated amd64) must not outlive the
+        # fixture on its own. EOF also stops it if this harness exits early.
+        worker_code = "import sys; sys.stdin.buffer.read(1)"
+        worker = subprocess.Popen([args.python, "-c", worker_code], stdin=subprocess.PIPE)
         task = RunningTask(
             row_id=0,
             root="/var/www/qa",
             task_key="/var/www/qa|segment|101",
             task_type="segment",
             entity_id=101,
-            command_str="python -c import time; time.sleep(180)",
+            command_str=f"python -c {worker_code}",
             timeout_sec=3600,
             attempts=1,
             started_at=time.time(),
@@ -413,14 +416,14 @@ def main(argv: list[str] | None = None) -> int:
         failure_store = TaskStore(failure_cfg.state_db_path, failure_cfg)
         for key, payload in failure_queue.items():
             failure_store.put_runtime_sync(key, payload)
-        failure_worker = subprocess.Popen([args.python, "-c", "import time; time.sleep(180)"])
+        failure_worker = subprocess.Popen([args.python, "-c", worker_code], stdin=subprocess.PIPE)
         failure_task = RunningTask(
             row_id=0,
             root="/var/www/legacy-133",
             task_key="/var/www/legacy-133|segment|201",
             task_type="segment",
             entity_id=201,
-            command_str="python -c import time; time.sleep(180)",
+            command_str=f"python -c {worker_code}",
             timeout_sec=3600,
             attempts=1,
             started_at=time.time(),

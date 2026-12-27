@@ -26,6 +26,12 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from mcd_agent import __version__
+from mcd_mautic_queue_provider.scheduling import (
+    campaign_priority_capacity as _campaign_priority_capacity,
+    effective_segment_regular_slot_limit as _effective_segment_regular_slot_limit,
+    effective_segment_slot_limit as _effective_segment_slot_limit,
+    task_repeat_interval_sec as _task_repeat_interval_sec,
+)
 from mcd_mautic_queue_provider.state import HybridTaskStore, state_node_id as _state_node_id
 from mcd_mautic_queue_provider.ranking import (
     _SEGMENT_STALE_PRIORITY_SEC,
@@ -13456,31 +13462,6 @@ def _campaign_dispatch_end(root: str, task_type: str) -> None:
             _CAMPAIGN_DISPATCHING_ROOTS.pop(root, None)
 
 
-def _campaign_priority_capacity(config: AgentConfig) -> int | None:
-    """Return the shared per-instance cap for priority campaign work.
-
-    The ordinary ring scheduler already applies ``campaign_total_parallel``.
-    Priority/liveness work is admitted by a separate executor, so it must
-    derive the same cap locally or trigger and rebuild lanes can bypass it.
-    ``None`` preserves compatibility for configurations that predate the
-    campaign lane settings.
-    """
-    explicit = max(0, int(getattr(config, "campaign_total_parallel", 0) or 0))
-    if explicit > 0:
-        return explicit
-    configured = max(
-        max(0, int(getattr(config, "campaign_priority_parallel", 0) or 0))
-        + max(0, int(getattr(config, "campaign_regular_parallel", 0) or 0)),
-        max(0, int(getattr(config, "campaign_trigger_priority_parallel", 0) or 0))
-        + max(0, int(getattr(config, "campaign_trigger_regular_parallel", 0) or 0)),
-        max(0, int(getattr(config, "campaign_rebuild_priority_parallel", 0) or 0))
-        + max(0, int(getattr(config, "campaign_rebuild_regular_parallel", 0) or 0)),
-        max(0, int(getattr(config, "campaign_update_priority_parallel", 0) or 0))
-        + max(0, int(getattr(config, "campaign_update_regular_parallel", 0) or 0)),
-    )
-    return configured or None
-
-
 def _campaign_fallback_try_begin(
     root: str,
     *,
@@ -14732,28 +14713,6 @@ def _campaign_rebuild_liveness_cycle_reconcile(
         return state
 
 
-def _task_repeat_interval_sec(config: AgentConfig, task_type: str) -> int:
-    if task_type == "segment":
-        return max(0, int(getattr(config, "segment_full_scan_interval_sec", 0) or 0))
-    if task_type == "segment_sql":
-        return max(0, int(getattr(config, "segment_sql_min_repeat_sec", 0)))
-    if task_type == "import":
-        return max(0, int(getattr(config, "import_poll_interval_sec", 0) or 0))
-    if task_type == "campaign_trigger":
-        min_repeat = max(0, int(getattr(config, "campaign_trigger_min_repeat_sec", 0)))
-        audit_interval = max(0, int(getattr(config, "campaign_trigger_audit_interval_sec", 0) or 0))
-        # One per-campaign trigger pass processes all currently available
-        # batches. If SQL still sees the campaign as due immediately after
-        # that pass, relaunching the same ID every daemon tick creates a
-        # no-op storm. Keep retries aligned with the audit/planner cadence.
-        return max(min_repeat, audit_interval)
-    if task_type in {"campaign_super_priority", "segment_super_priority"}:
-        return 60
-    if task_type in {"campaign_rebuild", "campaign_update"}:
-        return max(0, int(getattr(config, "campaign_rebuild_min_repeat_sec", 0)))
-    return 0
-
-
 def _entity_launch_guard_key(root: str, task_type: str, entity_id: int | None) -> str:
     return f"{_task_key(root, task_type, entity_id)}|launch"
 
@@ -15218,39 +15177,6 @@ def _running_count_for_entities(
         for t in running.values()
         if t.root == root and t.task_type == task_type and t.entity_id is not None and t.entity_id in entity_ids
     )
-
-
-def _effective_segment_slot_limit(
-    config: AgentConfig,
-    throttled_active: bool,
-) -> int:
-    if config.segment_mode == "classic_loop":
-        return 1
-    if throttled_active:
-        if config.segment_throttle_whitelist_only:
-            return max(0, int(config.segment_throttle_whitelist_parallel or 0))
-        return max(0, int(config.segment_priority_parallel_throttled or 0)) + max(
-            0,
-            int(config.segment_regular_parallel_throttled or 0),
-        )
-    return max(0, int(config.segment_priority_parallel_idle or 0)) + max(
-        0,
-        int(config.segment_regular_parallel_idle or 0),
-    )
-
-
-def _effective_segment_regular_slot_limit(
-    config: AgentConfig,
-    throttled_active: bool,
-) -> int:
-    """Return the ordinary worker budget without static priority capacity."""
-    if config.segment_mode == "classic_loop":
-        return 1
-    if throttled_active:
-        if config.segment_throttle_whitelist_only:
-            return 0
-        return max(0, int(config.segment_regular_parallel_throttled or 0))
-    return max(0, int(config.segment_regular_parallel_idle or 0))
 
 
 def _effective_segment_priority_slot_limit(

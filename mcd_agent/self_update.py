@@ -195,6 +195,21 @@ def _runtime_source_dir(cfg: AgentConfig) -> Path:
     return Path(str(getattr(cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")) / "runtime"
 
 
+def _legacy_update_blocker(cfg: AgentConfig) -> str | None:
+    owner_path = _runtime_source_dir(cfg).parent / "etc" / "runtime-update-owner"
+    try:
+        owner = owner_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return "runtime_update_owner_unreadable"
+    if owner == "apt":
+        return "runtime_update_owned_by_apt"
+    if owner == "https":
+        return "runtime_update_uses_registered_updater"
+    return "runtime_update_owner_invalid"
+
+
 def _version_payload_for_config(cfg: AgentConfig) -> dict[str, Any]:
     """Include source identity only when the managed runtime source exists."""
     runtime_dir = _runtime_source_dir(cfg)
@@ -334,6 +349,8 @@ def _active_campaign_processes(timeout_sec: int = 4) -> list[dict[str, Any]]:
 
 
 def check_with_mcc(cfg: AgentConfig, *, auto_update_enabled: bool) -> dict[str, Any]:
+    if blocker := _legacy_update_blocker(cfg):
+        return {"status": "disabled", "reason": blocker}
     base = _api_base(cfg)
     if not base:
         return {"status": "disabled", "reason": "mcc_url_not_set"}
@@ -1981,6 +1998,8 @@ def maybe_cluster_auto_update(
 
 
 def apply_update(cfg: AgentConfig, plan: dict[str, Any]) -> tuple[bool, str]:
+    if blocker := _legacy_update_blocker(cfg):
+        return False, blocker
     assert_production_runtime_origin(getattr(cfg, "mcd_install_dir", "/opt/mcd"))
     # Use the existing source-update lock for the entire mutation path,
     # including package-sync repairs and restart-only updates. Operations
@@ -2280,15 +2299,9 @@ def _apply_update_locked(cfg: AgentConfig, plan: dict[str, Any], lock_f) -> tupl
         _release_update_lock(lock_f)
 
 
-def run_update_tick(cfg: AgentConfig) -> dict[str, Any]:
-    """Run from the updater timer, independently of the scheduler process."""
-    if not cfg.mcd_auto_update_enabled or _update_policy(cfg) == "off":
-        return {"status": "disabled"}
-    message, retry = maybe_auto_update(cfg)
-    return {"status": "checked", "message": message, "retry_after_sec": retry}
-
-
 def maybe_auto_update(cfg: AgentConfig, *, force: bool = False) -> tuple[str | None, int]:
+    if blocker := _legacy_update_blocker(cfg):
+        return blocker, 0
     state = _read_state(cfg)
     now_s = int(time.time())
     cleanup_state_changed = _maybe_run_update_cleanup(cfg, state, now_s=now_s)

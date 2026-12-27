@@ -123,8 +123,8 @@ the manual queue's FIFO and durable dispatch outcome. It also owns running
 attempt registration, process ownership and signalling, and the shared
 watchdog progress lease and confirmation window. The Mautic component owns
 campaign and segment ranking, campaign progress queries, import monitor
-classification, the domain's retry policy, and the existing MySQL-hybrid
-task-store adapter. The provider also retains compatibility reports and
+classification, retry cadence, the instance limits for campaign and segment
+work, and the existing MySQL-hybrid task-store adapter. The provider also retains compatibility reports and
 archive retention behavior for that adapter.
 The compatibility `TaskStore` delegates its SQLite path to this component.
 The native Mautic API queue adapter opens the same durable store directly.

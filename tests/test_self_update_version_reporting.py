@@ -24,6 +24,33 @@ def _cfg(tmp: str) -> SimpleNamespace:
 
 
 class SelfUpdateVersionReportingTests(unittest.TestCase):
+    def test_explicit_update_owner_disables_legacy_update_entrypoints(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            cfg.mcd_install_dir = tmp
+            owner_path = Path(tmp) / "etc" / "runtime-update-owner"
+            owner_path.parent.mkdir()
+            plan = {"status": "update", "target": "1.8.1", "package_url": "https://mcc.invalid/update.tar.gz"}
+            with (
+                patch.object(self_update, "_api_base") as api_base,
+                patch.object(self_update, "_apply_update_locked") as apply,
+                patch.object(self_update, "_read_state") as read_state,
+            ):
+                for owner, reason in (
+                    ("apt", "runtime_update_owned_by_apt"),
+                    ("https", "runtime_update_uses_registered_updater"),
+                    ("", "runtime_update_owner_invalid"),
+                ):
+                    with self.subTest(owner=owner):
+                        owner_path.write_text(owner + "\n", encoding="utf-8")
+                        self.assertEqual(self_update.check_with_mcc(cfg, auto_update_enabled=True),
+                                         {"status": "disabled", "reason": reason})
+                        self.assertEqual(self_update.apply_update(cfg, plan), (False, reason))
+                        self.assertEqual(self_update.maybe_auto_update(cfg, force=True), (reason, 0))
+            api_base.assert_not_called()
+            apply.assert_not_called()
+            read_state.assert_not_called()
+
     def test_active_mautic_detector_includes_segment_updates(self) -> None:
         ps = SimpleNamespace(
             returncode=0,
