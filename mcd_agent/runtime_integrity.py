@@ -15,7 +15,10 @@ from typing import Any
 
 
 _MANIFEST_NAME = "mcd-runtime-manifest.json"
-_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+_VERSION_RE = re.compile(
+    r"(?<![\w.+-])(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?"
+    r"(?:\.post\d+)?(?:\.dev\d+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?)(?![\w.+-])"
+)
 
 
 def _clean_env(*, extra_path: str = "") -> dict[str, str]:

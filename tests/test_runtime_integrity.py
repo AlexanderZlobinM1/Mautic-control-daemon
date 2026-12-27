@@ -92,6 +92,17 @@ def test_exact_parity_is_accepted(tmp_path: Path) -> None:
     assert result["errors"] == []
 
 
+def test_wrapper_probe_keeps_the_complete_candidate_version(tmp_path: Path) -> None:
+    wrapper = tmp_path / "mcd-cli"
+    version = "1.8.0a1+splitqa.05458cbe"
+    with patch.object(integrity.subprocess, "run", return_value=SimpleNamespace(
+        returncode=0, stdout=f"mcd-cli {version}\n", stderr="",
+    )):
+        result = integrity._wrapper_probe(wrapper)
+    assert result["status"] == "ok"
+    assert result["version"] == version
+
+
 def test_health_returns_nonzero_on_parity_failure(monkeypatch, capsys, tmp_path: Path) -> None:
     monkeypatch.setattr("sys.argv", ["mcd-cli", "health", "--json"])
     with (
