@@ -1,11 +1,8 @@
 # MCD execution boundary
 
-Target architecture: 1.7.0. This is a hard prohibition, not a recommendation.
-
-Version boundary: external scenarios apply only to MCD 1.7 and later.
-MCD 1.6 retains its native in-code implementation; never introduce a scenario
-dependency or port the 1.7 external execution architecture into the 1.6 line.
-Shared fixes preserve equivalent behavior and receipts across both lines.
+MCD 1.8 is the primary development and release line and continues MCD 1.7.
+MCD 1.6 is unsupported. Preserve its published artifacts and source history.
+External scenarios apply to MCD 1.7 and later.
 
 Operation availability and dispatch follow the operator rule in
 [PROJECT_TASK_ROUTING_v1.md:1264](/Users/azlobin/Documents/Projects/sales-snap-control-contracts/PROJECT_TASK_ROUTING_v1.md:1264).
@@ -80,7 +77,7 @@ never prefer or recreate /opt/mcd/src for version/import/update logic. Legacy
 migration validates all consumers and successor runtime before retiring the old
 tree. Preserve working tasks, config and original baseline evidence.
 
-Future 1.8 package boundary is separate from the 1.7 extraction boundary. The
+The 1.8 package boundary is separate from the 1.7 extraction boundary. The
 main 1.8 package contains only the distro-neutral scheduler/task lifecycle core;
 all domain and system implementations are external components/plugins with
 family-specific Debian and Red Hat packages. Follow

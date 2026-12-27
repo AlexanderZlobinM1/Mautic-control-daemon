@@ -24,6 +24,10 @@ def _canonical_source_fixture(parent: Path) -> tuple[Path, str]:
     shutil.copytree(repository / "mcd_agent", source / "mcd_agent", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     for name in ("pyproject.toml", "requirements.txt", "README.md", "sitecustomize.py"):
         shutil.copyfile(repository / name, source / name)
+    # This fixture represents the historical monolithic package lane.
+    for name in ("mcd_agent/__init__.py", "pyproject.toml"):
+        metadata = source / name
+        metadata.write_text(metadata.read_text().replace('"1.8.0"', '"1.7.124"', 1))
     (source / "tests").mkdir()
     (source / "tests" / "excluded.py").write_text("# development only\n")
     (source / "docs").mkdir()
