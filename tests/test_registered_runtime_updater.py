@@ -67,6 +67,8 @@ def test_registered_catalog_checks_binding_and_passes_exact_verified_archive_to_
     opener = SimpleNamespace(open=open_request)
     assert updater.run(tmp_path, bridge, opener)["status"] == "updated"
     assert calls == [origin + updater._PREFIX, url]
+    # The Ubuntu 22.04 system Python has no hashlib.file_digest.
+    monkeypatch.delattr(updater.hashlib, "file_digest", raising=False)
     assert updater.run(tmp_path, bridge, opener)["status"] == "updated"
     assert calls[-1] == origin + updater._PREFIX and calls.count(url) == 1
 

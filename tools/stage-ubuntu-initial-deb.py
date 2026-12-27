@@ -45,6 +45,8 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
     if version.startswith("1.8.") and not core_layout:
         raise ValueError("MCD 1.8 requires a scheduler-core runtime package")
     package_version = getattr(args, "package_version", None) or version
+    if manifest.get("status") == "sandbox_core_fixture" and package_version == version:
+        raise ValueError("a sandbox core runtime requires a distinct .aptqaN package version")
     if package_version != version and (
         not sandbox_fixture
         or not re.fullmatch(re.escape(version) + r"\.aptqa[1-9][0-9]*", package_version)
@@ -57,6 +59,7 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
         raise ValueError("invalid updater DEB version")
     if not sandbox_fixture and "~qa" in updater_version:
         raise ValueError("release runtime requires a released updater version")
+    registration_min_version = "0.1.0" if core_layout and not sandbox_fixture else "0.1.0~qa2"
     output.mkdir()
     control = output / "DEBIAN"
     control.mkdir()
@@ -64,7 +67,7 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
         "Package: mcd-initial-host\n"
         f"Version: {package_version}\nArchitecture: {args.architecture}\n"
         "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
-        "Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= 0.1.0~qa2), "
+        f"Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= {registration_min_version}), "
         f"mcd-runtime-updater (>= {updater_version})\n"
         "Description: MCD first installation and scheduler service\n",
     )

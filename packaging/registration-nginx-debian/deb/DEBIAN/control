@@ -1,5 +1,5 @@
 Package: mcd-registration-nginx-debian
-Version: 0.1.0~qa2
+Version: 0.1.0
 Section: admin
 Priority: optional
 Architecture: all

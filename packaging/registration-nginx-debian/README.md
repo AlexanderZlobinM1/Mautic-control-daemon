@@ -1,6 +1,6 @@
 # Debian Nginx provider for the registered MCD API
 
-This QA package installs the provider and three systemd units. The installed
+This package installs the provider and three systemd units. The installed
 MCD runtime supplies the CLI at `/opt/mcd/venv/bin/mcd-cli`. The external
 deployment workflow checks the signed runtime and provider pins before install.
 The DEB has no maintainer scripts that start services or request enrollment.
@@ -8,7 +8,7 @@ The DEB has no maintainer scripts that start services or request enrollment.
 ## Deployment handoff
 
 1. The installer provisions the verified MCD runtime and starts
-   `mcd-agent.service` through the usual deployment workflow.
+   `mcd.service` through the usual deployment workflow.
 2. After MCC allocates the registration, the installer invokes the provider.
    The one-time proof goes through a private stdin pipe which the installer
    closes after writing the proof.

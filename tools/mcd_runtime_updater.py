@@ -95,9 +95,12 @@ def _download(opener, artifact: dict[str, Any], headers: dict[str, str], cache: 
     expected_sha = artifact["sha256"]
     path = cache / f"{expected_sha}.tar.gz"
     if path.is_file() and not path.is_symlink() and path.stat().st_size == expected_size:
+        cached_digest = hashlib.sha256()
         with path.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() == expected_sha:
-                return path
+            while block := handle.read(1024 * 1024):
+                cached_digest.update(block)
+        if cached_digest.hexdigest() == expected_sha:
+            return path
     if shutil.disk_usage(cache).free <= expected_size:
         raise CatalogError("runtime_catalog_disk_space_insufficient")
     req = request.Request(artifact["url"], headers=headers)
