@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcd-mautic-queue-provider"
+version = "0.1.0a1"
+description = "Typed native Mautic command provider for MCD"
+requires-python = ">=3.10"
+dependencies = ["mcd-scheduler-core==1.8.0a1"]
+
+[tool.setuptools]
+packages = ["mcd_mautic_queue_provider"]

@@ -27,6 +27,10 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from mcd_agent import __version__
+from mcd_scheduler_core import sqlite_lifecycle
+from mcd_scheduler_core.model import RunningTask
+from mcd_scheduler_core.process import is_pid_alive as _is_pid_alive, pid_cmdline_args as _pid_cmdline_args
+from mcd_scheduler_core.process import process_identity
 
 try:
     import fcntl
@@ -11778,36 +11782,6 @@ def _backup_dispatch_pause_state(
     return False, ""
 
 
-@dataclass
-class RunningTask:
-    row_id: int
-    root: str
-    task_key: str
-    task_type: str
-    entity_id: int | None
-    command_str: str
-    timeout_sec: int
-    attempts: int
-    started_at: float
-    pid: int
-    manual_request_id: int | None = None
-    external: bool = False
-    stdout_path: str = ""
-    stderr_path: str = ""
-    # Runtime identity captured when an externally observed process is
-    # admitted.  These values are deliberately in-memory: they fence a
-    # recycled PID/process-group before a watchdog is allowed to signal it.
-    pid_start_time: int | None = None
-    process_group_id: int | None = None
-    session_id: int | None = None
-    # A sequential shell batch can own a live Mautic console child while the
-    # parent task remains healthy.  These fields identify that child without
-    # turning it into a second scheduler slot or durable task row.
-    parent_task_key: str = ""
-    parent_pid: int | None = None
-    child_process: bool = False
-
-
 class _SchedulerRuntimeRegistry(dict[str, RunningTask]):
     """Snapshot iteration for the shared registry's root-local workers.
 
@@ -13553,85 +13527,7 @@ class TaskStore:
 
     @_task_store_serialized
     def _init_sqlite_schema(self) -> None:
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              root TEXT NOT NULL,
-              task_key TEXT NOT NULL,
-              task_type TEXT NOT NULL,
-              entity_id INTEGER,
-              command_str TEXT NOT NULL,
-              pid INTEGER NOT NULL,
-              timeout_sec INTEGER NOT NULL,
-              attempts INTEGER NOT NULL DEFAULT 1,
-              manual_request_id INTEGER,
-              state TEXT NOT NULL,
-              note TEXT,
-              started_at REAL NOT NULL,
-              finished_at REAL,
-              rc INTEGER
-            )
-            """
-        )
-        self._ensure_sqlite_column("tasks", "manual_request_id", "ALTER TABLE tasks ADD COLUMN manual_request_id INTEGER")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_running ON tasks(state, root, task_type)")
-        self.conn.execute("DROP INDEX IF EXISTS idx_tasks_task_key_running")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_task_key_started ON tasks(task_key, started_at)")
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS weight_cache (
-              kind TEXT NOT NULL,
-              root TEXT NOT NULL,
-              entity_id INTEGER NOT NULL,
-              weight REAL NOT NULL,
-              computed_at REAL NOT NULL,
-              PRIMARY KEY(kind, root, entity_id)
-            )
-            """
-        )
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_weight_cache_lookup ON weight_cache(kind, root, computed_at)")
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS runtime_sync (
-              key TEXT PRIMARY KEY,
-              payload_json TEXT NOT NULL,
-              updated_at REAL NOT NULL
-            )
-            """
-        )
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS manual_requests (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              root TEXT NOT NULL,
-              task_type TEXT NOT NULL,
-              entity_id INTEGER,
-              command_str TEXT NOT NULL,
-              timeout_sec INTEGER NOT NULL,
-              status TEXT NOT NULL DEFAULT 'pending',
-              note TEXT,
-              task_key TEXT,
-              requested_at REAL NOT NULL,
-              launched_at REAL,
-              finished_at REAL
-            )
-            """
-        )
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_manual_requests_pending ON manual_requests(status, root, requested_at)"
-        )
-        self._ensure_sqlite_column("manual_requests", "request_key", "ALTER TABLE manual_requests ADD COLUMN request_key TEXT")
-        self._ensure_sqlite_column("manual_requests", "request_instance_uid", "ALTER TABLE manual_requests ADD COLUMN request_instance_uid TEXT")
-        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_request_key ON manual_requests(request_key)")
-        self.conn.commit()
-
-    @_task_store_serialized
-    def _ensure_sqlite_column(self, table: str, column: str, ddl: str) -> None:
-        cur = self.conn.execute(f"PRAGMA table_info({table})")
-        cols = {str(r["name"]) for r in cur.fetchall()}
-        if column not in cols:
-            self.conn.execute(ddl)
+        sqlite_lifecycle.initialize(self.conn)
 
     @_task_store_serialized
     def _mysql_mark_error(self) -> None:
@@ -14099,28 +13995,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        cur = self.conn.execute(
-            """
-            INSERT INTO tasks(
-              root, task_key, task_type, entity_id, command_str, pid, timeout_sec, attempts, manual_request_id, state, started_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                task.root,
-                task.task_key,
-                task.task_type,
-                task.entity_id,
-                task.command_str,
-                task.pid,
-                task.timeout_sec,
-                task.attempts,
-                task.manual_request_id,
-                "running",
-                task.started_at,
-            ),
-        )
-        self.conn.commit()
-        return int(cur.lastrowid)
+        return sqlite_lifecycle.add_running(self.conn, task)
 
     @_task_store_serialized
     def finish(self, row_id: int, state: str, rc: int | None, note: str | None) -> None:
@@ -14145,11 +14020,7 @@ class TaskStore:
                 except Exception:
                     pass
 
-        self.conn.execute(
-            "UPDATE tasks SET state=?, rc=?, note=?, finished_at=? WHERE id=?",
-            (state, rc, note, now, int(row_id)),
-        )
-        self.conn.commit()
+        sqlite_lifecycle.finish(self.conn, row_id, state, rc, note, now)
 
     @_task_store_serialized
     def running_rows(self) -> list[dict[str, object]]:
@@ -15060,23 +14931,11 @@ class TaskStore:
         if request_key is not None:
             if self._mysql_mode or target_host_name is not None or not request_instance_uid:
                 raise ValueError("manual_request_binding_unsupported")
-            binding = (str(root), str(task_type), entity_id, str(command_str), int(timeout_sec), request_instance_uid)
-            with self.conn:
-                self.conn.execute(
-                    """
-                    INSERT INTO manual_requests(
-                      root, task_type, entity_id, command_str, timeout_sec, request_instance_uid,
-                      request_key, status, requested_at
-                    ) VALUES(?,?,?,?,?,?,?,'pending',?) ON CONFLICT(request_key) DO NOTHING
-                    """, (*binding, request_key, now),
-                )
-                row = self.conn.execute(
-                    """SELECT root,task_type,entity_id,command_str,timeout_sec,request_instance_uid,id
-                       FROM manual_requests WHERE request_key=?""", (request_key,),
-                ).fetchone()
-                if row is None or tuple(row)[:-1] != binding:
-                    raise ValueError("manual_request_binding_mismatch")
-                return int(row["id"])
+            return sqlite_lifecycle.enqueue_bound(
+                self.conn, root=str(root), task_type=str(task_type), entity_id=entity_id,
+                command_str=str(command_str), timeout_sec=int(timeout_sec), subject_id=request_instance_uid,
+                request_key=request_key, requested_at=now,
+            )
         target_host = str(target_host_name or self._node_id).strip() or self._node_id
         if self._mysql_mode:
             table = self._mysql_tables.get("manual_requests", "")
@@ -15313,36 +15172,6 @@ class TaskStore:
         self.conn.commit()
 
 
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def _pid_cmdline_args(pid: int) -> list[str]:
-    if pid <= 0:
-        return []
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except Exception:
-        return []
-    if not raw:
-        return []
-    args: list[str] = []
-    for chunk in raw.split(b"\x00"):
-        if not chunk:
-            continue
-        try:
-            args.append(chunk.decode("utf-8", errors="replace"))
-        except Exception:
-            continue
-    return args
-
-
 def _pid_mcd_ownership(pid: int) -> dict[str, str]:
     """Read the immutable ownership marker inherited by an MCD child."""
 
@@ -15407,54 +15236,7 @@ def _pid_matches_task_command(pid: int, command_str: str) -> bool:
 
 
 def _pid_process_identity(pid: int) -> dict[str, object]:
-    """Read the PID identity and kernel state used by external-task fencing.
-
-    ``os.kill(pid, 0)`` is only an existence check.  A PID can be recycled,
-    and a process can remain alive in uninterruptible sleep (``D``) while it
-    makes no scheduler progress.  Keep this probe small and read-only so the
-    watchdog can prove that a later signal still targets the process that was
-    observed originally.
-    """
-
-    value: dict[str, object] = {"pid": int(pid or 0)}
-    if int(pid or 0) <= 0:
-        return value
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
-        stat_tail = raw.rsplit(")", 1)[-1].split()
-        # The tail starts at field 3 (state); field 22 (starttime) is index 19.
-        if len(stat_tail) > 19:
-            value["process_state"] = str(stat_tail[0] or "")
-            value["parent_process_id"] = int(stat_tail[1])
-            value["process_group_id"] = int(stat_tail[2])
-            value["session_id"] = int(stat_tail[3])
-            value["pid_start_time"] = int(stat_tail[19])
-    except (OSError, TypeError, ValueError, IndexError):
-        pass
-    try:
-        wchan = Path(f"/proc/{int(pid)}/wchan").read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        wchan = ""
-    if wchan:
-        value["process_wchan"] = wchan[:200]
-    value["pid_alive"] = _is_pid_alive(int(pid))
-    pgid = int(value.get("process_group_id") or 0)
-    if pgid <= 0:
-        try:
-            pgid = int(os.getpgid(int(pid)))
-        except (OSError, TypeError, ValueError):
-            pgid = 0
-        if pgid > 0:
-            value["process_group_id"] = pgid
-    if pgid > 1:
-        try:
-            os.killpg(pgid, 0)
-            value["process_group_alive"] = True
-        except (OSError, ProcessLookupError, PermissionError):
-            value["process_group_alive"] = False
-    else:
-        value["process_group_alive"] = bool(value.get("pid_alive"))
-    return value
+    return process_identity(pid, alive=_is_pid_alive)
 
 
 def _normalize_root_path(path: str) -> str:
