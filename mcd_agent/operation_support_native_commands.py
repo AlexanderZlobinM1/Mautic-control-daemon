@@ -6,7 +6,9 @@ from mcd_agent.operation_support import NativeOperation
 
 def native_mautic_operations(*, console_selector: str = "instance_uid"):
     # These are actual management handlers, not OS recipes or parser guesses.
-    from mcd_agent.cli import _run_manual_command_with_scheduler, _run_cache_hard_clear_cluster_aware, _plugin_job_cli
+    from mcd_agent.cli import (
+        _plugin_job_cli, _run_cache_hard_clear_cluster_aware, _run_manual_command_with_scheduler, _run_permissions_fix,
+    )
     from mcd_agent.admin_user import reset_admin_password
     from mcd_agent.plugins import run_plugins_interactive
 
@@ -43,6 +45,10 @@ def native_mautic_operations(*, console_selector: str = "instance_uid"):
     rows.append(NativeOperation("mautic-cache:hard", _run_cache_hard_clear_cluster_aware, {
         "tokens": ["cache:hard"], "inputs": {"required": [root], "optional": []},
         "fixed_arguments": [], "metadata_arguments": []}, scope="instance", runtime_operation="cache",
+        instance_bindings={"root": "application_root"}))
+    rows.append(NativeOperation("mautic-permissions:fix", _run_permissions_fix, {
+        "tokens": ["permissions:fix"], "inputs": {"required": [root], "optional": []},
+        "fixed_arguments": [], "metadata_arguments": []}, scope="instance", runtime_operation="filesystem-operations",
         instance_bindings={"root": "application_root"}))
     rows.append(NativeOperation("mautic-admin:reset_password", reset_admin_password, {
         "tokens": ["admin:reset-password"], "inputs": {"required": [root] + [
