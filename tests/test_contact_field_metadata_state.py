@@ -106,7 +106,9 @@ def test_ordinary_state_push_sends_new_field_and_durable_restart_no_ui(tmp_path,
         'mcc_origin': 'https://mcc.example', 'state_credential': 'fixture-state-bearer',
         'host_uid': 'host', 'agent_id': 'agent', 'generation': 1, 'sequence': 1,
     })
-    monkeypatch.setattr(api.http_request, 'build_opener', lambda *args: SimpleNamespace(open=receive))
+    monkeypatch.setattr(api, 'http_request', SimpleNamespace(
+        build_opener=lambda *handlers: SimpleNamespace(open=receive),
+    ))
     with patch.object(metadata,'collect_contact_field_metadata_report',side_effect=[report([{'alias':'email'}]),report([{'alias':'email'},{'alias':'new_custom'}])]) as collect:
         for now in [100,160]:
             payload=pusher.build_payload(installs=[inst],profile_name='fixture',now_ts=now,include_signals=False)
@@ -178,7 +180,9 @@ def test_registered_state_sends_capabilities_and_metadata_on_first_and_event_pus
             response.status = 200
             return response
 
-        monkeypatch.setattr(api.http_request, "build_opener", lambda *handlers: SimpleNamespace(open=receive))
+        monkeypatch.setattr(api, "http_request", SimpleNamespace(
+            build_opener=lambda *handlers: SimpleNamespace(open=receive),
+        ))
         with patch.object(metadata, "collect_contact_field_metadata_report", return_value=report([{"alias": "email"}])):
             assert state_push.push_state_now(cfg, runtime_store=store, include_signals=True) == (
                 True, "http_200",
