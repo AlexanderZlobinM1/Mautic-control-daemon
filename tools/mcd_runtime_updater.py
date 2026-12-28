@@ -161,7 +161,10 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
     origin = _origin(registration["mcc_origin"])
     binding = {key: registration[key] for key in ("host_uid", "agent_id", "generation")}
     payload = {"schema": "mcd-runtime-catalog-request-v1", **binding, "current_version": current}
-    headers = {"Authorization": f"Bearer {registration['catalog_credential']}"}
+    headers = {
+        "Authorization": f"Bearer {registration['catalog_credential']}",
+        "User-Agent": f"mcd-agent/{current} corporate-managed/1.0",
+    }
     req = request.Request(origin + _PREFIX, json.dumps(payload).encode(),
                           headers={**headers, "Content-Type": "application/json"}, method="POST")
     with opener.open(req, timeout=12) as response:

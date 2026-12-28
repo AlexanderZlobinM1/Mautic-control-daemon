@@ -46,6 +46,7 @@ def test_registered_catalog_checks_binding_and_passes_exact_verified_archive_to_
 
     def open_request(req, timeout):
         assert req.headers["Authorization"] == f"Bearer {token}"
+        assert req.get_header("User-agent") == "mcd-agent/1.8.0 corporate-managed/1.0"
         calls.append(req.full_url)
         if req.get_method() == "POST":
             assert json.loads(req.data) == {
