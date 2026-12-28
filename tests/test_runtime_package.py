@@ -13,7 +13,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from mcd_agent import self_update
+from mcd_agent import __version__, self_update
 
 
 def _canonical_source_fixture(parent: Path) -> tuple[Path, str]:
@@ -27,7 +27,9 @@ def _canonical_source_fixture(parent: Path) -> tuple[Path, str]:
     # This fixture represents the historical monolithic package lane.
     for name in ("mcd_agent/__init__.py", "pyproject.toml"):
         metadata = source / name
-        metadata.write_text(metadata.read_text().replace('"1.8.0"', '"1.7.124"', 1))
+        text = metadata.read_text()
+        assert f'"{__version__}"' in text
+        metadata.write_text(text.replace(f'"{__version__}"', '"1.7.124"', 1))
     (source / "tests").mkdir()
     (source / "tests" / "excluded.py").write_text("# development only\n")
     (source / "docs").mkdir()

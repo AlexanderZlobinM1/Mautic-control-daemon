@@ -141,7 +141,10 @@ def reconcile_recorded_deletions(cfg: Any) -> dict[str, Any]:
     resource cleanup. New registrations newer than the terminal are preserved.
     """
     from mcd_agent.state_db import connect_state_db
-    connection = connect_state_db(Path(cfg.state_db_path).resolve().as_uri() + '?mode=ro', uri=True, read_only=True)
+    state_db = Path(cfg.state_db_path).resolve()
+    if not state_db.is_file():
+        return {'status': 'ok', 'removed': 0, 'observed': 0}
+    connection = connect_state_db(state_db.as_uri() + '?mode=ro', uri=True, read_only=True)
     try:
         rows = connection.execute("SELECT payload_json,updated_at FROM runtime_sync WHERE key LIKE 'scenario_command:%'").fetchall()
     except Exception:

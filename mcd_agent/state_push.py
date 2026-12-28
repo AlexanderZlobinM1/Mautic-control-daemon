@@ -2798,7 +2798,8 @@ class MCCStatePusher:
                     "message_queue": collect_message_queue_snapshot(i),
                     "plugin_operations_runtime": self._plugin_operations_runtime(i.root),
                 }
-            instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
+            if registered is not None:
+                instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
             if isinstance(patch_observation, dict):
                 instance_payload["patch_inventory"] = patch_observation
             if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
