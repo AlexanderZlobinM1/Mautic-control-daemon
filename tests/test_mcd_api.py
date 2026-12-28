@@ -595,9 +595,15 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
     ("task", "command", "arguments", "entity"),
     [
         ("segments-update", "mautic:segments:update", {}, None),
+        ("segments-update", "mautic:segments:update", None, None),
+        ("segments-update", "mautic:segments:update", {"segment_id": 17}, 17),
         ("campaigns-update", "mautic:campaigns:rebuild", {}, None),
         ("campaigns-rebuild", "mautic:campaigns:rebuild", {}, None),
+        ("campaigns-rebuild", "mautic:campaigns:rebuild", None, None),
+        ("campaigns-rebuild", "mautic:campaigns:rebuild", {"campaign_id": 19}, 19),
         ("campaign-trigger", "mautic:campaigns:trigger", {}, None),
+        ("campaign-trigger", "mautic:campaigns:trigger", None, None),
+        ("campaign-trigger", "mautic:campaigns:trigger", {"campaign_id": 23}, 23),
         ("import", "mautic:import", {}, None),
         ("import", "mautic:import", {"import_id": 41}, 41),
         ("cache-hard", "cache-hard", {}, None),
@@ -609,9 +615,10 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
     import sys
 
     from mcd_agent import api_mautic_queue
+    from mcd_agent.enrollment import EnrollmentResult
     from mcd_scheduler_core.store import SQLiteTaskStore
 
-    service = _service(tmp_path)
+    service = MCDAPIService(_config(tmp_path))
     service.cfg.command_timeout_sec = 60
     config = tmp_path / "mcd.toml"
     config.touch()
@@ -626,10 +633,14 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
     )
     monkeypatch.setattr(api_mautic_queue, "load_cached_install", lambda *a, **kw: install)
     monkeypatch.setattr(api_mautic_queue, "instance_maintenance_paused", lambda *a: False)
-    token, generation = service.credentials.issue_credential(
-        host_uid=service.identity["host_uid"], capabilities=["mautic-task", "capabilities"],
+    generation = 11
+    service.credentials.install_registration(
+        EnrollmentResult(
+            "fixture-registration", "fixture-host", "fixture-agent", generation,
+            "https://fixture-agent.example/api/v1/agent", "enrolled", "https://mcc.example", "fixture-state",
+        ), "fixture-inbound",
     )
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": "Bearer fixture-inbound"}
     _, capabilities = service.request("GET", "/api/v1/agent/capabilities", headers=headers)
     advertised = next(item for item in capabilities["operations"] if item["operation"] == "mautic-task")
     assert task in advertised["tasks"]
@@ -642,7 +653,7 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
         "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
         "operation_id": "variant-op", "idempotency_key": "variant-key",
         "scope": {"host_uid": service.identity["host_uid"], "instance_uid": install.instance_uid},
-        "input": {"task": task, "arguments": arguments},
+        "input": {"task": task, **({"arguments": arguments} if arguments is not None else {})},
     }
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[0] == 202
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[1]["status"] == "queued"
@@ -659,6 +670,7 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
             ]
         elif entity is None:
             assert argv[-2:] == [command, "--no-interaction"]
+            assert not {"-i", "--id", "--segment-id", "--campaign-id"}.intersection(argv)
         else:
             assert argv[-4:] == [command, "-i", str(entity), "--no-interaction"]
         store.mark_manual_request_launched(row["id"], "fixture")
