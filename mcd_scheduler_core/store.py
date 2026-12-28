@@ -28,9 +28,14 @@ def serialize_store_access(method: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class SQLiteTaskStore:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, read_only: bool = False) -> None:
         self.path = path
         self._db_lock = threading.RLock()
+        self._read_only = read_only
+        if read_only:
+            self.conn = connect_state_db(Path(path).absolute().as_uri() + "?mode=ro", uri=True, read_only=True,
+                                         check_same_thread=False, row_factory=sqlite3.Row)
+            return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = connect_state_db(path, check_same_thread=False, row_factory=sqlite3.Row)
         try:
@@ -42,7 +47,8 @@ class SQLiteTaskStore:
     @serialize_store_access
     def close(self) -> None:
         try:
-            passive_checkpoint(self.conn)
+            if not self._read_only:
+                passive_checkpoint(self.conn)
         except sqlite3.Error:
             pass
         finally:

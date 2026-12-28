@@ -26,7 +26,7 @@ from mcd_agent.maintenance_mode import instance_maintenance_paused
 from mcd_agent.mautic_local_context import load_cached_install
 from mcd_agent.mcc_transport import mcc_request
 from mcd_scheduler_core.model import COMMAND_SEPARATOR
-from mcd_scheduler_core.store import SQLiteTaskStore
+from mcd_mautic_queue_provider.state import HybridTaskStore
 
 
 MUTATIONS = {
@@ -88,7 +88,7 @@ def capabilities(cfg, registration: dict | None, projection: dict[str, Any]) -> 
     operations = {"plugin-status"}
     scopes = registration.get("capabilities", [])
     if (set(MUTATIONS).intersection(scopes) and registration.get("catalog_credential")
-            and api_mautic_queue.available(cfg) and not _cluster_plugin_required(cfg)
+            and not _cluster_plugin_required(cfg)
             and any(row.get("identity") == "plugin-filesystem-component" and row.get("status") == "ready"
                     for row in projection.get("components", ()) if isinstance(row, dict))):
         operations.update(MUTATIONS)
@@ -117,7 +117,7 @@ def enqueue(cfg, receipt: dict[str, Any], inputs: dict[str, Any], pins: Any, reg
 
     operation = receipt["operation"]
     _validate(operation, inputs, pins)
-    if not api_mautic_queue.available(cfg) or _cluster_plugin_required(cfg):
+    if _cluster_plugin_required(cfg):
         raise ValueError("plugin_task_backend_unsupported")
     if (not registration or receipt["host_uid"] != registration["host_uid"]
             or receipt["generation"] not in (0, registration["generation"])
@@ -140,7 +140,7 @@ def enqueue(cfg, receipt: dict[str, Any], inputs: dict[str, Any], pins: Any, reg
     ]
     if any(COMMAND_SEPARATOR in arg or "\x00" in arg for arg in command):
         raise ValueError("plugin_task_runtime_unavailable")
-    with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
+    with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
         store.enqueue_bound_request(
             root=install.root, task_type="plugins_apply", entity_id=None, command_str=COMMAND_SEPARATOR.join(command),
             timeout_sec=max(6 * 60 * 60, cfg.command_timeout_sec), request_key=api_mautic_queue.request_key(receipt),

@@ -12,6 +12,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+from pymysql import MySQLError
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX development environments
@@ -27,6 +29,7 @@ from mcd_agent.state_backend import (
     mysql_state_table_names,
     normalized_state_backend,
 )
+from mcd_scheduler_core import sqlite_lifecycle
 from mcd_scheduler_core.model import RunningTask
 from mcd_scheduler_core.store import SQLiteTaskStore, serialize_store_access as _task_store_serialized
 
@@ -47,13 +50,20 @@ def state_node_id(cfg: AgentConfig | None) -> str:
     return "unknown-host"
 
 
+_BOUND_INSTANCE_NOTE = "mcd-bound-instance:"
+
+
+def _bound_request_record(request_key: str) -> str:
+    return "manual-request:" + hashlib.sha256(request_key.encode()).hexdigest()
+
+
 class HybridTaskStore(SQLiteTaskStore):
     def __init__(
         self, path: str, cfg: AgentConfig | None = None, *,
-        node_identity: Callable[[AgentConfig | None], str] = state_node_id,
+        node_identity: Callable[[AgentConfig | None], str] = state_node_id, migrate: bool = True, read_only: bool = False,
     ) -> None:
         self.cfg = cfg
-        super().__init__(path)
+        super().__init__(path, read_only=read_only)
         self._node_id = node_identity(cfg)
         aliases = {str(self._node_id or "").strip()}
         if cfg is not None:
@@ -78,7 +88,7 @@ class HybridTaskStore(SQLiteTaskStore):
                     ensure_mysql_state_schema(self.cfg)
                 except Exception:
                     self._mysql_mark_error()
-            if self._mysql_available(force_probe=True) and self._migrate_sqlite_to_mysql_once():
+            if migrate and not read_only and self._mysql_available(force_probe=True) and self._migrate_sqlite_to_mysql_once():
                 self._sqlite_prune_for_failover()
 
     @_task_store_serialized
@@ -183,7 +193,9 @@ class HybridTaskStore(SQLiteTaskStore):
             return
         try:
             self.conn.execute("DELETE FROM tasks WHERE state!='running'")
-            self.conn.execute("DELETE FROM manual_requests WHERE status NOT IN ('pending','launched')")
+            self.conn.execute(
+                "DELETE FROM manual_requests WHERE request_key IS NULL AND status NOT IN ('pending','launched')"
+            )
             self.conn.execute("DELETE FROM weight_cache")
             # Keep only bounded current-state keys needed for failover. Logical
             # issues use one overwritten key per instance, never an append-only
@@ -1449,6 +1461,87 @@ class HybridTaskStore(SQLiteTaskStore):
         return sorted(out.items())
 
     @_task_store_serialized
+    def enqueue_bound_request(
+        self, *, root: str, task_type: str, entity_id: int | None, command_str: str,
+        timeout_sec: int, subject_id: str, request_key: str, requested_at: float | None = None,
+    ) -> int:
+        request = dict(root=root, task_type=task_type, entity_id=entity_id, command_str=command_str,
+                       timeout_sec=timeout_sec, subject_id=subject_id, request_key=request_key, requested_at=requested_at)
+        if sqlite_lifecycle.read_bound(self.conn, request_key) is not None or not self._mysql_mode:
+            return super().enqueue_bound_request(**request)
+        if not self._mysql_available():
+            raise OSError("manual_request_store_unavailable")
+
+        connection = self._mysql_conn
+        assert connection is not None
+        records = self._mysql_tables["runtime_sync"]
+        requests = self._mysql_tables["manual_requests"]
+        key = _bound_request_record(request_key)
+        fingerprint = hashlib.sha256(json.dumps(request | {"requested_at": None}, sort_keys=True).encode()).hexdigest()
+        now = time.time() if requested_at is None else requested_at
+        try:
+            connection.begin()
+            with connection.cursor() as cursor:
+                # Use the scheduler's existing per-host state to claim the replay key.
+                # The binding and the ordinary manual queue row commit together.
+                cursor.execute(
+                    f"INSERT INTO `{records}`(host_name,`key`,payload_json,updated_at) VALUES(%s,%s,%s,%s) "
+                    "ON DUPLICATE KEY UPDATE `key`=VALUES(`key`)",
+                    (self._node_id, key, "{}", now),
+                )
+                cursor.execute(
+                    f"SELECT payload_json FROM `{records}` WHERE host_name=%s AND `key`=%s FOR UPDATE",
+                    (self._node_id, key),
+                )
+                binding = json.loads(cursor.fetchone()["payload_json"])
+                if binding:
+                    if binding.get("fingerprint") != fingerprint:
+                        raise ValueError("manual_request_binding_mismatch")
+                    request_id = int(binding["id"])
+                else:
+                    cursor.execute(
+                        f"INSERT INTO `{requests}`(host_name,root,task_type,entity_id,command_str,"
+                        "timeout_sec,status,requested_at,note) VALUES(%s,%s,%s,%s,%s,%s,'pending',%s,%s)",
+                        (self._node_id, root, task_type, entity_id, command_str, timeout_sec, now,
+                         _BOUND_INSTANCE_NOTE + subject_id),
+                    )
+                    request_id = int(cursor.lastrowid)
+                    cursor.execute(
+                        f"UPDATE `{records}` SET payload_json=%s WHERE host_name=%s AND `key`=%s",
+                        (json.dumps({"id": request_id, "fingerprint": fingerprint}), self._node_id, key),
+                    )
+            connection.commit()
+        except ValueError:
+            try:
+                connection.rollback()
+            except MySQLError:
+                self._mysql_mark_error()
+            raise
+        except (MySQLError, OSError) as exc:
+            self._mysql_mark_error()
+            raise OSError("manual_request_store_unavailable") from exc
+        return request_id
+
+    @_task_store_serialized
+    def read_bound_request(self, request_key: str) -> dict[str, object] | None:
+        local = sqlite_lifecycle.read_bound(self.conn, request_key)
+        if local is not None or not self._mysql_available():
+            return local
+        records = self._mysql_tables["runtime_sync"]
+        requests = self._mysql_tables["manual_requests"]
+        placeholders, aliases = self._mysql_alias_where()
+        try:
+            rows = self._mysql_query(
+                f"SELECT r.status,r.launched_at,r.finished_at FROM `{records}` AS b JOIN `{requests}` AS r "
+                "ON r.host_name=b.host_name AND r.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(b.payload_json,'$.id')) AS UNSIGNED) "
+                f"WHERE b.host_name IN ({placeholders}) AND b.`key`=%s",
+                (*aliases, _bound_request_record(request_key)),
+            )
+        except (MySQLError, OSError, RuntimeError):
+            return None
+        return rows[0] if len(rows) == 1 else None
+
+    @_task_store_serialized
     def enqueue_manual_request(
         self,
         *,
@@ -1464,7 +1557,7 @@ class HybridTaskStore(SQLiteTaskStore):
     ) -> int:
         now = time.time()
         if request_key is not None:
-            if self._mysql_mode or target_host_name is not None or not request_instance_uid:
+            if (target_host_name is not None and not self._is_local_host_alias(target_host_name)) or not request_instance_uid:
                 raise ValueError("manual_request_binding_unsupported")
             return self.enqueue_bound_request(
                 root=root, task_type=task_type, entity_id=entity_id,
@@ -1548,7 +1641,7 @@ class HybridTaskStore(SQLiteTaskStore):
             if table and self._mysql_available():
                 try:
                     placeholders, aliases = self._mysql_alias_where()
-                    return self._mysql_query(
+                    rows = self._mysql_query(
                         f"""
                         SELECT *
                         FROM `{table}`
@@ -1558,6 +1651,11 @@ class HybridTaskStore(SQLiteTaskStore):
                         """,
                         (*aliases, str(root)),
                     )
+                    for row in rows:
+                        note = str(row.get("note") or "")
+                        if note.startswith(_BOUND_INSTANCE_NOTE):
+                            row["request_instance_uid"] = note.removeprefix(_BOUND_INSTANCE_NOTE)
+                    return rows
                 except Exception:
                     pass
 
@@ -1611,7 +1709,7 @@ class HybridTaskStore(SQLiteTaskStore):
                         """
                         UPDATE manual_requests
                         SET status='cancelled', note=?, finished_at=?
-                        WHERE id=? AND status='pending'
+                        WHERE id=? AND request_key IS NULL AND status='pending'
                         """,
                         (str(note), now, int(req_id)),
                     )
@@ -1642,7 +1740,7 @@ class HybridTaskStore(SQLiteTaskStore):
                         """
                         UPDATE manual_requests
                         SET status='launched', task_key=?, launched_at=?, note=NULL
-                        WHERE id=? AND status='pending'
+                        WHERE id=? AND request_key IS NULL AND status='pending'
                         """,
                         (str(task_key), now, int(req_id)),
                     )
@@ -1673,7 +1771,7 @@ class HybridTaskStore(SQLiteTaskStore):
                         """
                         UPDATE manual_requests
                         SET status=?, note=?, finished_at=?
-                        WHERE id=? AND status IN ('pending','launched')
+                        WHERE id=? AND request_key IS NULL AND status IN ('pending','launched')
                         """,
                         (str(status), note, now, int(req_id)),
                     )

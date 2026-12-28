@@ -479,11 +479,12 @@ def registration_acme_hook(
 class APIReceiptStore:
     """Atomic, durable JSON receipts for API operations."""
 
-    def __init__(self, directory: str | Path, *, state_db_path: str | Path | None = None) -> None:
+    def __init__(self, directory: str | Path, *, state_db_path: str | Path | None = None, cfg: Any = None) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.state_db_path = Path(state_db_path) if state_db_path else None
+        self.cfg = cfg
 
     def _path(self, operation_id: str) -> Path:
         return self.directory / f"{_sha256_text(operation_id)}.json"
@@ -535,7 +536,7 @@ class APIReceiptStore:
         if (self.state_db_path is None or operation not in _QUEUED_OPERATIONS
                 or receipt.get("status") != "accepted"):
             return receipt
-        row = api_mautic_queue.read_queue_row(self.state_db_path, api_mautic_queue.request_key(receipt))
+        row = api_mautic_queue.read_queue_row(self.state_db_path, api_mautic_queue.request_key(receipt), self.cfg)
         if row is None:
             return receipt
         status = row["status"]
@@ -613,7 +614,7 @@ class MCDAPIService:
         state_path = str(getattr(cfg, "state_db_path", "") or "")
         state_dir = Path(state_path).resolve().parent if state_path else Path("/tmp")
         self.credentials = credentials or APICredentialStore(state_dir / "mcd-api-auth.db")
-        self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts", state_db_path=state_path)
+        self.receipts = receipts or APIReceiptStore(state_dir / "mcd-api-receipts", state_db_path=state_path, cfg=cfg)
         self._submission_lock = threading.RLock()
         self._plugin_lock = threading.RLock()
         self.health_provider = health_provider

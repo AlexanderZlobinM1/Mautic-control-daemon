@@ -1,8 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import io
 import json
+import os
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 import pytest
 
@@ -12,8 +15,10 @@ from mcd_agent.enrollment import EnrollmentResult
 from mcd_agent.models import MauticInstall
 from mcd_agent.operation_support import collect_operation_support
 from mcd_mautic_queue_provider import filesystem, queue, twig_cache
+from mcd_mautic_queue_provider.state import HybridTaskStore
 from mcd_scheduler_core.model import COMMAND_SEPARATOR
-from mcd_scheduler_core.store import SQLiteTaskStore
+from mcd_agent.daemon import TaskStore
+from mcd_agent.state_backend import _install_mysql_schema, _mysql_conn, mysql_state_table_names
 from test_mcd_api import _config
 from test_operation_support import instance_fixture
 
@@ -93,10 +98,24 @@ def test_operation_report_for_exact_supported_instance_only(tmp_path):
     assert not (root / 'var').exists()
 
 
-def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize('database', ['sqlite', 'hybrid-fallback', 'mysql'])
+def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monkeypatch, tmp_path, capsys, database):
     cfg = _config(tmp_path)
     cfg.command_timeout_sec = 60
     cfg.mautic_run_as_user = 'fixture-user'
+    cfg.state_backend = 'sqlite' if database == 'sqlite' else 'mysql_hybrid'
+    if database == 'hybrid-fallback':
+        cfg.state_mysql_host, cfg.state_mysql_user, cfg.state_mysql_password = 'localhost', 'root', ''
+    elif database == 'mysql':
+        port = os.getenv('MCD_BOUND_QUEUE_MYSQL_PORT')
+        if port is None:
+            pytest.skip('requires disposable MySQL fixture')
+        cfg.state_mysql_host, cfg.state_mysql_user = '127.0.0.1', 'mcd_fixture'
+        cfg.state_mysql_port, cfg.state_mysql_password = int(port), os.environ['MCD_BOUND_QUEUE_MYSQL_PASSWORD']
+        cfg.state_mysql_database = 'mcd_bound_queue_fixture'
+        cfg.state_mysql_table_prefix = f'q_{uuid4().hex[:10]}_'
+        with _mysql_conn(cfg) as connection:
+            _install_mysql_schema(cfg, connection)
     Path(cfg.config_file_path).touch()
     root = tmp_path / 'mautic'
     _layout(root)
@@ -133,7 +152,7 @@ def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monk
     assert cli.main() == 0
     assert json.loads(capsys.readouterr().out)['status'] == 'queued'
     other_cache = _write(root / 'var/cache/prod/container.php', 'keep')
-    with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
+    with closing(TaskStore(cfg.state_db_path, cfg)) as store:
         rows = store.pending_manual_requests(str(root))
         assert len(rows) == 3 and {row['task_type'] for row in rows} == {'cache_twig'}
         commands = {row['command_str'] for row in rows}
@@ -151,3 +170,23 @@ def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monk
         monkeypatch.setattr(sys, 'argv', ['mcd-cli', 'operations', 'status', '--operation-id', opid])
         assert cli.main() == 0
         assert json.loads(capsys.readouterr().out)['status'] == 'succeeded'
+
+    if database == 'mysql':
+        with _mysql_conn(cfg) as connection, connection.cursor() as cursor:
+            table = mysql_state_table_names(cfg)['manual_requests']
+            cursor.execute(f"SELECT host_name, status FROM `{table}` ORDER BY id")
+            assert len(rows := cursor.fetchall()) == 3 and {row['status'] for row in rows} == {'done'}
+        request = dict(root=str(root), task_type='cache_twig', entity_id=None, command_str='fixture',
+                       timeout_sec=60, subject_id=install.instance_uid, request_key='same-bound-request')
+
+        def enqueue_once():
+            with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
+                return store.enqueue_bound_request(**request)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            assert len(set(pool.map(lambda _: enqueue_once(), range(10)))) == 1
+        with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
+            with pytest.raises(ValueError, match='manual_request_binding_mismatch'):
+                store.enqueue_bound_request(**{**request, 'subject_id': 'another-instance'})
+            pending, = store.pending_manual_requests(str(root))
+            assert pending['request_instance_uid'] == install.instance_uid

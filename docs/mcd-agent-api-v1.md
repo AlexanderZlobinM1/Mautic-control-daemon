@@ -181,7 +181,7 @@ The `mautic-task` capability includes the supported task names in its
 The authenticated listener and normal registered reports emit the same
 `api_capabilities` object with schema `mcd-agent-operation-capabilities-v1`
 and sorted `mautic_tasks` and `run_all_tasks` arrays. Both arrays are empty
-for passive hosts and for state backends without this queue adapter.
+for passive hosts.
 The queue adapter recognizes these inputs:
 
 | `task` | `arguments` |
@@ -215,9 +215,11 @@ Local root can submit the same JSON input to `mcd-cli operations run
 --action mautic-task --input-stdin --execute`. It selects the sole instance
 or an explicit local `--instance` selector. `--operation-id` provides
 repeatable local submission and `operations status --operation-id <id>`
-reads the same scheduler receipt. Initial qualification covers the SQLite
-scheduler, native host-installed Mautic and one local target. The API omits
-this capability on MySQL-hybrid and rejects non-host runtime bindings.
+reads the same scheduler receipt. The existing TaskStore owns backend
+selection and request replay. It uses the same queue for local CLI and
+registered API calls, including when the scheduler runs in MySQL-hybrid
+mode. The operations in this section require a native host-installed
+Mautic runtime.
 
 `cache-twig-clear` clears the contents of the selected instance's dedicated
 Twig directory while preserving the directory and the Symfony application
