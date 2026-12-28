@@ -602,6 +602,11 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
     _, capabilities = service.request("GET", "/api/v1/agent/capabilities", headers=headers)
     advertised = next(item for item in capabilities["operations"] if item["operation"] == "mautic-task")
     assert task in advertised["tasks"]
+    assert capabilities["api_capabilities"] == {
+        "schema": "mcd-agent-operation-capabilities-v1",
+        "mautic_tasks": advertised["tasks"],
+        "run_all_tasks": advertised["run_all_tasks"],
+    }
     body = {
         "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
         "operation_id": "variant-op", "idempotency_key": "variant-key",

@@ -130,7 +130,7 @@ def test_registered_state_sends_capabilities_and_metadata_on_first_and_event_pus
     import json
     from io import BytesIO
 
-    from mcd_agent import __version__, api
+    from mcd_agent import __version__, api, api_mautic_queue
     from mcd_agent.daemon import TaskStore
     from mcd_agent.enrollment import EnrollmentResult
     from mcd_agent.models import MauticInstall
@@ -194,6 +194,9 @@ def test_registered_state_sends_capabilities_and_metadata_on_first_and_event_pus
         assert (payload["host_uid"], payload["agent_id"], payload["generation"], payload["sequence"]) == (
             "registered-host", "registered-agent", 7, sequence,
         )
+        assert payload["api_capabilities"] == api_mautic_queue.capability(cfg)
+        assert "import" in payload["api_capabilities"]["run_all_tasks"]
+        assert "permissions-repair" in payload["api_capabilities"]["mautic_tasks"]
         row, = payload["instances"]
         assert (row["instance_uid"], row["root"], row["domains"]) == ("instance-uid", root, [domain])
         assert row["operation_support"] == support

@@ -593,12 +593,14 @@ class MCDAPIService:
                    if item["descriptor"].get("descriptor_schema") == "mcd-external-plugin-v1"]
         if not plugins:
             operations_enabled = operations_enabled - {"external-plugin"}
-        if not api_mautic_queue.available(self.cfg):
+        api_capabilities = api_mautic_queue.capability(self.cfg)
+        if not api_capabilities["mautic_tasks"]:
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
             {"operation": name, "scope": {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host"),
              "mutates_state": name in mutating,
-             **({"tasks": api_mautic_queue.supported_tasks()} if name == "mautic-task" else {})}
+             **({"tasks": api_capabilities["mautic_tasks"],
+                 "run_all_tasks": api_capabilities["run_all_tasks"]} if name == "mautic-task" else {})}
             for name in sorted(operations_enabled)
         ]
         return {
@@ -607,6 +609,7 @@ class MCDAPIService:
             "host_uid": self.identity["host_uid"],
             "agent_version": __version__,
             "operations": operations,
+            "api_capabilities": api_capabilities,
             **({"external_plugins": plugins} if plugins else {}),
             "transport": {"api": API_SCHEMA, "tls_required_for_non_loopback": True},
             "observed_at": _utc_now(),

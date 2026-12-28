@@ -2894,6 +2894,10 @@ class MCCStatePusher:
             component_projection,
             transport_capabilities={"plugin": plugin_job_capability()},
         )
+        if registered is not None:
+            from mcd_agent import api_mautic_queue
+
+            payload["api_capabilities"] = api_mautic_queue.capability(self.cfg)
         _advertise_image_compatibility(payload)
         runtime_dir = Path(str(getattr(self.cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")) / "runtime"
         if runtime_dir.is_dir():

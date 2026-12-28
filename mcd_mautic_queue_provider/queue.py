@@ -32,8 +32,17 @@ def available(cfg: Any) -> bool:
     return normalized_state_backend(cfg) == "sqlite"
 
 
-def supported_tasks() -> list[str]:
-    return sorted(_TASKS.keys() | _FILESYSTEM_TASKS.keys())
+def _passive(cfg: Any) -> bool:
+    return str(getattr(cfg, "profile_name", "") or "").strip().lower() == "passive"
+
+
+def capability(cfg: Any) -> dict[str, Any]:
+    eligible = available(cfg) and not _passive(cfg)
+    return {
+        "schema": "mcd-agent-operation-capabilities-v1",
+        "mautic_tasks": sorted(_TASKS.keys() | _FILESYSTEM_TASKS.keys()) if eligible else [],
+        "run_all_tasks": sorted(task for task, (_, _, argument) in _TASKS.items() if argument) if eligible else [],
+    }
 
 
 def request_key(receipt: Mapping[str, Any]) -> str:
@@ -68,7 +77,7 @@ def enqueue(cfg: Any, instance_uid: str, payload: Mapping[str, Any], key: str) -
         raise ValueError("mautic_task_runtime_unavailable")
     if instance_maintenance_paused(cfg, str(root)):
         raise ValueError("instance_maintenance_admission_blocked")
-    if str(getattr(cfg, "profile_name", "") or "").strip().lower() == "passive":
+    if _passive(cfg):
         raise ValueError("passive_profile_user_dispatch_disabled")
     if filesystem:
         cfg_path = Path(str(cfg.config_file_path or ""))
