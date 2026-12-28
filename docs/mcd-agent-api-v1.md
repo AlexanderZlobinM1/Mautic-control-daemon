@@ -177,7 +177,12 @@ They cannot certify the scheduler-only 1.8 package boundary documented in
 `mautic-task` accepts instance scope and typed `input`. The request uses
 the existing operation envelope and exact registered `scope.instance_uid`.
 The `mautic-task` capability includes the supported task names in its
-`tasks` array. The queue adapter recognizes these inputs:
+`tasks` array and the tasks with an all-entities mode in `run_all_tasks`.
+The authenticated listener and normal registered reports emit the same
+`api_capabilities` object with schema `mcd-agent-operation-capabilities-v1`
+and sorted `mautic_tasks` and `run_all_tasks` arrays. Both arrays are empty
+for passive hosts and for state backends without this queue adapter.
+The queue adapter recognizes these inputs:
 
 | `task` | `arguments` |
 |---|---|
