@@ -194,7 +194,7 @@ def test_registered_state_sends_capabilities_and_metadata_on_first_and_event_pus
         assert (payload["host_uid"], payload["agent_id"], payload["generation"], payload["sequence"]) == (
             "registered-host", "registered-agent", 7, sequence,
         )
-        assert payload["api_capabilities"] == api_mautic_queue.capability(cfg)
+        assert payload["api_capabilities"] == {**api_mautic_queue.capability(cfg), "plugin_operations": ["plugin-status"]}
         assert "import" in payload["api_capabilities"]["run_all_tasks"]
         assert "permissions-repair" in payload["api_capabilities"]["mautic_tasks"]
         row, = payload["instances"]

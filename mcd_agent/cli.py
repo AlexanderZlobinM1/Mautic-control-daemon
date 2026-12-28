@@ -3502,13 +3502,16 @@ def main() -> int:
                 if len(data) > 8192:
                     raise APIError("operation_input_too_large", status=413)
                 payload = json.loads(data)
+                pins = []
+                if isinstance(payload, dict) and "artifact_pins" in payload:
+                    pins = payload.pop("artifact_pins")
                 inst = _select_instance_for_ops(cfg, args.instance, cached_only=True)
                 operation_id = args.operation_id or str(uuid4())
                 status, result = service.local_operation({
                     "schema": "mcd-agent-operation-request-v1", "operation": args.action,
                     "operation_id": operation_id, "run_id": operation_id, "idempotency_key": operation_id,
                     "scope": {"host_uid": service.identity["host_uid"], "instance_uid": inst.instance_uid},
-                    "input": payload, "artifact_pins": [],
+                    "input": payload, "artifact_pins": pins,
                 })
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             status = exc.status if isinstance(exc, APIError) else 422

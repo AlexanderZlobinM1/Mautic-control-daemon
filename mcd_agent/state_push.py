@@ -2693,7 +2693,7 @@ class MCCStatePusher:
         from mcd_agent.api import registration_for_state
 
         identity = resolve_agent_identity(self.cfg)
-        registered = registration_for_state(self.cfg.state_db_path)
+        registered = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
         state_identity = state_identity_payload(self.cfg)
         # Completed resource deletion must also be reflected by the durable
         # local inventory, including old domain-UID aliases. Re-read after
@@ -2895,9 +2895,12 @@ class MCCStatePusher:
             transport_capabilities={"plugin": plugin_job_capability()},
         )
         if registered is not None:
-            from mcd_agent import api_mautic_queue
+            from mcd_agent import api_mautic_queue, api_plugin_queue
 
-            payload["api_capabilities"] = api_mautic_queue.capability(self.cfg)
+            payload["api_capabilities"] = {
+                **api_mautic_queue.capability(self.cfg),
+                "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered, component_projection),
+            }
         _advertise_image_compatibility(payload)
         runtime_dir = Path(str(getattr(self.cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")) / "runtime"
         if runtime_dir.is_dir():

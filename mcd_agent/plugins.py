@@ -6,7 +6,7 @@ from mcd_agent.mcc_transport import mcc_request
 
 from contextlib import contextmanager, redirect_stdout
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import json
@@ -78,6 +78,17 @@ _PLUGIN_OPERATION_RESULT_PREFIX = "MCD_PLUGIN_OPERATION_RESULT="
 _PLUGIN_OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _PLUGIN_FILESYSTEM_COMPONENT_IDENTITY = "plugin-filesystem-component"
 _PLUGIN_FILESYSTEM_STATUS_SCHEMA = "mcd-plugin-filesystem-status-v1"
+
+
+@dataclass(frozen=True)
+class PreparedPluginPublication:
+    manifest: dict[str, Any]
+    manifest_url: str
+    package_uid: str
+    archive_path: Path | None = None
+    archive_url: str | None = None
+
+
 _GALERA_DANGEROUS_SQL_RE = re.compile(
     r"^\s*(ALTER|CREATE|DROP|RENAME|TRUNCATE|OPTIMIZE|ANALYZE|CHECK|REPAIR|LOCK|UNLOCK)\b",
     re.IGNORECASE,
@@ -1515,21 +1526,25 @@ def _build_plugin_rows(
     *,
     config: AgentConfig,
     install,
+    publication: PreparedPluginPublication | None = None,
 ) -> tuple[str, str | None, str, list[dict[str, Any]]]:
     install_root = install.root
     major = install.mautic_major or 6
-    base = _repo_base_url(config)
-    manifest_url = base + config.plugins_manifest_path_template.format(major=major)
-    fallback_ip = _plugins_fallback_ip(config)
-    logging.info("plugins manifest: %s", manifest_url)
-    if fallback_ip:
-        logging.info("plugins manifest fallback_ip: %s", fallback_ip)
-    manifest = _fetch_json(
-        manifest_url,
-        config.mcc_token,
-        timeout_sec=12,
-        fallback_ip=fallback_ip,
-    )
+    if publication is None:
+        base = _repo_base_url(config)
+        manifest_url = base + config.plugins_manifest_path_template.format(major=major)
+        fallback_ip = _plugins_fallback_ip(config)
+        logging.info("plugins manifest: %s", manifest_url)
+        if fallback_ip:
+            logging.info("plugins manifest fallback_ip: %s", fallback_ip)
+        manifest = _fetch_json(
+            manifest_url,
+            config.mcc_token,
+            timeout_sec=12,
+            fallback_ip=fallback_ip,
+        )
+    else:
+        manifest_url, manifest, fallback_ip = publication.manifest_url, publication.manifest, None
     manifest_sha256 = hashlib.sha256(
         json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -1726,11 +1741,14 @@ def _install_or_replace_plugin(
     fallback_ip: str | None,
     state_filename: str,
     state_payload: dict[str, Any],
+    prepared_archive: Path | None = None,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix=f"mcd-plugin-{bundle}-") as td:
-        td_path = Path(td)
-        archive_path = td_path / package_url.rsplit("/", 1)[-1]
-        _fetch_file(package_url, token, archive_path, fallback_ip=fallback_ip)
+        if prepared_archive is None:
+            archive_path = Path(td) / package_url.rsplit("/", 1)[-1]
+            _fetch_file(package_url, token, archive_path, fallback_ip=fallback_ip)
+        else:
+            archive_path = prepared_archive
         expected = str(state_payload.get("sha256") or "")
         if expected:
             with archive_path.open("rb") as archive:
@@ -2390,7 +2408,8 @@ def _apply_plugin_file_changes_impl(
 
         assert isinstance(item, dict)
         package = row["package"]
-        package_url = str(item.get("url", "")).strip()
+        prepared_archive = row.get("_prepared_archive")
+        package_url = str(row.get("_prepared_archive_url") or item.get("url") or "").strip()
         if not package_url:
             package_url = urllib.parse.urljoin(manifest_dir, package)
 
@@ -2442,6 +2461,7 @@ def _apply_plugin_file_changes_impl(
                 "installed_at": datetime_now_iso(),
                 "source": package_url,
             },
+            **({"prepared_archive": prepared_archive} if prepared_archive is not None else {}),
         )
         if install_bundle != bundle:
             alias_plugins_dir = _resolve_plugins_dir(install_root, create=False)
@@ -3528,6 +3548,8 @@ def run_plugins_interactive(
     operation_id: str | None = None,
     _component_preflight_done: bool = False,
     expected_packages: dict[str, str] | None = None,
+    publication: PreparedPluginPublication | None = None,
+    expected_root: str | None = None,
 ) -> int:
     if (list_available or list_installed) and root is None:
         if not _component_preflight_done:
@@ -3569,6 +3591,8 @@ def run_plugins_interactive(
         return rc
 
     install = _select_install_with_db(config, root)
+    if expected_root is not None and install.root != expected_root:
+        raise ValueError("plugin_instance_binding_changed")
     config = _plugin_config_for_install_root(config, install.root)
     if cluster_sync_check_key or cluster_sync_check_digest:
         key = str(cluster_sync_check_key or "").strip()
@@ -3586,12 +3610,17 @@ def run_plugins_interactive(
             bundles=check_bundles,
         )
     if not _component_preflight_done:
-        _require_plugin_filesystem_bindings(config)
+        if publication is None:
+            _require_plugin_filesystem_bindings(config)
+        elif plugin_filesystem_component_preflight(config, refresh=False)["status"] != "ready":
+            raise RuntimeError("plugin_filesystem_component_unavailable")
     major = install.mautic_major or 6
     if not catalog_json:
         print("Loading plugin manifest...")
     try:
-        manifest_url, fallback_ip, install_root, rows = _build_plugin_rows(config=config, install=install)
+        manifest_url, fallback_ip, install_root, rows = _build_plugin_rows(
+            config=config, install=install, **({"publication": publication} if publication is not None else {}),
+        )
     except urllib.error.URLError as e:
         raise RuntimeError(f"Cannot fetch manifest (network/timeout): {e}") from e
 
@@ -3849,6 +3878,16 @@ def run_plugins_interactive(
 
     action = chosen_action
 
+    if publication is not None:
+        if (len(selected) != 1 or selected[0].get("package_uid") != publication.package_uid
+                or _cluster_plugin_required(config)):
+            raise RuntimeError("registered_plugin_selection_mismatch")
+        if action != "remove":
+            if publication.archive_path is None or publication.archive_url is None:
+                raise RuntimeError("registered_plugin_artifact_unavailable")
+            selected = [{**selected[0], "_prepared_archive": publication.archive_path,
+                         "_prepared_archive_url": publication.archive_url}]
+
     rows_by_bundle = {
         str(row.get("bundle", "")).strip(): row
         for row in rows
@@ -4048,6 +4087,8 @@ def run_plugins_machine(
     operation_id: str,
     legacy_root: str | None = None,
     expected_packages: dict[str, str] | None = None,
+    expected_root: str | None = None,
+    publication: PreparedPluginPublication | None = None,
 ) -> int:
     """Run the existing local plugin transaction and expose one terminal receipt.
 
@@ -4101,6 +4142,8 @@ def run_plugins_machine(
         actual_uid = canonical_instance_uid(str(getattr(install, "instance_uid", "") or ""))
         if not actual_uid:
             raise ValueError("plugin_instance_uid_not_found")
+        if expected_root is not None and (install.root != expected_root or actual_uid != normalized_selector):
+            raise ValueError("plugin_instance_binding_changed")
         safe_instance_uid = actual_uid
 
         with redirect_stdout(captured):
@@ -4116,6 +4159,8 @@ def run_plugins_machine(
                 yes=True,
                 operation_id=normalized_operation_id,
                 **({"expected_packages": expected_packages} if expected_packages is not None else {}),
+                **({"publication": publication} if publication is not None else {}),
+                **({"expected_root": expected_root} if expected_root is not None else {}),
             )
         terminal = _terminal_plugin_apply_result(captured.getvalue())
         if terminal is None:

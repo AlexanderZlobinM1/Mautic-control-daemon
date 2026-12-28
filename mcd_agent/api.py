@@ -34,6 +34,7 @@ from mcd_agent import api_mautic_queue
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
+from mcd_agent import api_plugin_queue
 from mcd_agent.mcc_transport import mcc_request
 from mcd_agent.operation_support import collect_operation_support
 from mcd_agent.runtime_integrity import check_runtime_integrity
@@ -60,7 +61,8 @@ _SUPPORTED_OPERATIONS = {
     "instances-rescan",
     "mautic-task",
     "operation-support",
-}
+} | api_plugin_queue.OPERATIONS
+_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"}
 
 
 class APIError(ValueError):
@@ -338,21 +340,35 @@ def _read_registration_row(conn: sqlite3.Connection) -> dict[str, Any] | None:
     return dict(zip((field[0] for field in cur.description), row)) if row else None
 
 
-def registration_for_state(state_db_path: str | Path | None, *, next_sequence: bool = False) -> dict[str, Any] | None:
+def registration_for_state(
+    state_db_path: str | Path | None, *, next_sequence: bool = False, include_capabilities: bool = False,
+) -> dict[str, Any] | None:
     if not state_db_path:
         return None
     path = Path(state_db_path).resolve().parent / "mcd-api-auth.db"
     if not path.is_file():
         return None
     uri = path.as_uri() + ("?mode=rw" if next_sequence else "?mode=ro")
-    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_registration'").fetchone()
-        if not exists:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn, conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_registration'").fetchone():
             return None
-        with conn:
-            if next_sequence:
-                conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
-            return _read_registration_row(conn)
+        if next_sequence:
+            conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
+        binding = _read_registration_row(conn)
+        if binding and include_capabilities:
+            credential = conn.execute(
+                """SELECT capabilities_json FROM api_credentials
+                   WHERE host_uid=? AND generation=? AND revoked_at IS NULL""",
+                (binding["host_uid"], binding["generation"]),
+            ).fetchone()
+            try:
+                scopes = json.loads(credential[0]) if credential else []
+            except (TypeError, ValueError):
+                scopes = []
+            binding["capabilities"] = scopes if isinstance(scopes, list) and all(
+                isinstance(item, str) for item in scopes
+            ) else []
+        return binding
 
 
 def post_registration_message(
@@ -480,7 +496,8 @@ class APIReceiptStore:
             ack.touch(mode=0o600)
 
     def observe_queue(self, receipt: dict[str, Any]) -> dict[str, Any]:
-        if (self.state_db_path is None or receipt.get("operation") != "mautic-task"
+        operation = receipt.get("operation")
+        if (self.state_db_path is None or operation not in _QUEUED_OPERATIONS
                 or receipt.get("status") != "accepted"):
             return receipt
         row = api_mautic_queue.read_queue_row(self.state_db_path, api_mautic_queue.request_key(receipt))
@@ -495,7 +512,17 @@ class APIReceiptStore:
         result = {**receipt, "status": terminal, "completed_at": datetime.fromtimestamp(
             row["finished_at"], tz=timezone.utc).isoformat().replace("+00:00", "Z")}
         result["result"] = {"queue_status": status}
-        if terminal != "succeeded":
+        if operation in api_plugin_queue.MUTATIONS:
+            if status not in {"cancelled", "skipped"}:
+                native, error_code = api_plugin_queue.terminal_result(self.state_db_path, receipt)
+                if native is not None:
+                    result["result"]["plugin_receipt"] = native
+                if terminal == "succeeded" and (native is None or native.get("status") != "success"
+                                                or native.get("rc") != 0):
+                    result["status"] = terminal = "failed"
+                if terminal == "failed":
+                    result["error_code"] = error_code
+        if terminal != "succeeded" and "error_code" not in result:
             result["error_code"] = {
                 "skipped": "mautic_task_admission_rejected", "lost": "mautic_task_process_lost",
                 "timeout": "mautic_task_timeout", "cancelled": "mautic_task_cancelled",
@@ -601,7 +628,7 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan", "mautic-task", "external-plugin"}
+        mutating = {"instances-rescan", "mautic-task", "external-plugin"} | api_plugin_queue.MUTATIONS.keys()
         operations_enabled = _SUPPORTED_OPERATIONS
         external = external_component_capability_projection(self.cfg, refresh=False, repair_cache=False)
         plugins = [{"identity": item["identity"], "operations": item["operations"]}
@@ -610,10 +637,15 @@ class MCDAPIService:
         if not plugins:
             operations_enabled = operations_enabled - {"external-plugin"}
         api_capabilities = api_mautic_queue.capability(self.cfg)
+        registration = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
+        plugin_operations = api_plugin_queue.capabilities(self.cfg, registration, external)
+        api_capabilities["plugin_operations"] = plugin_operations
+        operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
         if not api_capabilities["mautic_tasks"]:
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
-            {"operation": name, "scope": {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host"),
+            {"operation": name, "scope": ("instance" if name in api_plugin_queue.OPERATIONS
+                                         else {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host")),
              "mutates_state": name in mutating,
              **({"tasks": api_capabilities["mautic_tasks"],
                  "run_all_tasks": api_capabilities["run_all_tasks"]} if name == "mautic-task" else {})}
@@ -770,7 +802,8 @@ class MCDAPIService:
         }
 
     def operation(self, body: Mapping[str, Any], headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
-        if body.get("operation") == "mautic-task":
+        operation = body.get("operation")
+        if isinstance(operation, str) and operation in _QUEUED_OPERATIONS:
             with self._submission_lock:
                 return self._operation(body, headers)
         if body.get("operation") == "external-plugin":
@@ -831,18 +864,22 @@ class MCDAPIService:
             if existing.get("request_sha256") != request_hash:
                 raise APIError("operation_id_reuse_mismatch", status=409)
             observed = self.receipts.observe_queue(existing)
-            if operation == "mautic-task" and observed["status"] == "accepted":
-                return self._submit_mautic_task(observed, value)
+            if operation in _QUEUED_OPERATIONS and observed["status"] == "accepted":
+                return self._submit_queued(observed, value, request.get("artifact_pins"))
             return (202 if observed["status"] in {"accepted", "queued", "running"} else 200), observed
         fields = {
             "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
             "mautic-task": {"task", "arguments"},
             "external-plugin": {"identity", "action", "arguments"},
+            "plugin-status": {"plugin_uid"},
+            **{name: {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version"}
+               for name in api_plugin_queue.MUTATIONS},
         }
-        if request.get("artifact_pins") not in (None, []) or value.keys() - fields.get(operation, set()):
+        pins = request.get("artifact_pins")
+        if (operation not in api_plugin_queue.MUTATIONS and pins not in (None, [])) or value.keys() - fields.get(operation, set()):
             raise APIError("operation_schema_invalid")
         if scope.get("instance_uid") is not None:
-            if operation not in {"operation-support", "mautic-task"}:
+            if operation not in {"operation-support", "mautic-task"} | api_plugin_queue.OPERATIONS:
                 raise APIError("operation_schema_invalid")
             instance_uid = _as_text(scope["instance_uid"], field="scope.instance_uid")
             if value.get("instance_uid", instance_uid) != instance_uid:
@@ -851,7 +888,7 @@ class MCDAPIService:
                 value["instance_uid"] = instance_uid
         elif "instance_uid" in value or "expected_root" in value or "expected_domain" in value:
             raise APIError("operation_schema_invalid")
-        if operation == "mautic-task" and scope.get("instance_uid") is None:
+        if operation in {"mautic-task"} | api_plugin_queue.OPERATIONS and scope.get("instance_uid") is None:
             raise APIError("operation_schema_invalid")
         if not self.credentials.claim_operation_key(auth["generation"], idempotency_key, operation_id):
             raise APIError("idempotency_key_already_claimed", status=409)
@@ -872,14 +909,20 @@ class MCDAPIService:
         }
         if "instance_uid" in scope:
             receipt["instance_uid"] = scope["instance_uid"]
-        if operation == "mautic-task":
+        if operation in _QUEUED_OPERATIONS:
             receipt["status"] = "accepted"
             receipt.pop("started_at")
             self.receipts.put(receipt)
-            return self._submit_mautic_task(receipt, value)
+            return self._submit_queued(receipt, value, pins)
         self.receipts.put(receipt)
         try:
-            result = self._execute_typed_operation(operation, value)
+            if operation == "plugin-status":
+                try:
+                    result = api_plugin_queue.local_status(self.cfg, receipt["instance_uid"], value)
+                except ValueError as exc:
+                    raise APIError(str(exc), status=422) from exc
+            else:
+                result = self._execute_typed_operation(operation, value)
             receipt.update(status="succeeded", completed_at=_utc_now(), result=result)
             code = 200
         except APIError as exc:
@@ -894,13 +937,17 @@ class MCDAPIService:
             self.receipts.deliver(registration, receipt)
         return code, receipt
 
-    def _submit_mautic_task(self, receipt: dict[str, Any], value: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _submit_queued(self, receipt: dict[str, Any], value: dict[str, Any], pins: Any) -> tuple[int, dict[str, Any]]:
         try:
-            api_mautic_queue.enqueue(self.cfg, receipt["instance_uid"], value, api_mautic_queue.request_key(receipt))
+            if receipt["operation"] == "mautic-task":
+                api_mautic_queue.enqueue(self.cfg, receipt["instance_uid"], value, api_mautic_queue.request_key(receipt))
+            else:
+                registered = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
+                api_plugin_queue.enqueue(self.cfg, receipt, value, pins, registered)
         except ValueError as exc:
             code = str(exc)
             if not re.fullmatch(r"[a-z0-9_]{1,80}", code):
-                code = "mautic_task_rejected"
+                code = "plugin_task_rejected" if receipt["operation"] in api_plugin_queue.MUTATIONS else "mautic_task_rejected"
             receipt.update(status="blocked", completed_at=_utc_now(), error_code=code)
             self.receipts.put(receipt)
             return 422, receipt

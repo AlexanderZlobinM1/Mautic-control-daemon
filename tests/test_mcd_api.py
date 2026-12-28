@@ -648,6 +648,7 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
         "schema": "mcd-agent-operation-capabilities-v1",
         "mautic_tasks": advertised["tasks"],
         "run_all_tasks": advertised["run_all_tasks"],
+        "plugin_operations": [],
     }
     body = {
         "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
