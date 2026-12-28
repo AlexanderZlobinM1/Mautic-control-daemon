@@ -84,9 +84,7 @@ _PLUGIN_FILESYSTEM_STATUS_SCHEMA = "mcd-plugin-filesystem-status-v1"
 class PreparedPluginPublication:
     manifest: dict[str, Any]
     manifest_url: str
-    package_uid: str
-    archive_path: Path | None = None
-    archive_url: str | None = None
+    packages: dict[str, tuple[Path, str] | None]
 
 
 _GALERA_DANGEROUS_SQL_RE = re.compile(
@@ -3879,14 +3877,18 @@ def run_plugins_interactive(
     action = chosen_action
 
     if publication is not None:
-        if (len(selected) != 1 or selected[0].get("package_uid") != publication.package_uid
-                or _cluster_plugin_required(config)):
+        package_uids = {row.get("package_uid") for row in selected}
+        if package_uids != publication.packages.keys() or _cluster_plugin_required(config):
             raise RuntimeError("registered_plugin_selection_mismatch")
         if action != "remove":
-            if publication.archive_path is None or publication.archive_url is None:
-                raise RuntimeError("registered_plugin_artifact_unavailable")
-            selected = [{**selected[0], "_prepared_archive": publication.archive_path,
-                         "_prepared_archive_url": publication.archive_url}]
+            prepared = []
+            for row in selected:
+                archive = publication.packages[row["package_uid"]]
+                if archive is None:
+                    raise RuntimeError("registered_plugin_artifact_unavailable")
+                archive_path, archive_url = archive
+                prepared.append({**row, "_prepared_archive": archive_path, "_prepared_archive_url": archive_url})
+            selected = prepared
 
     rows_by_bundle = {
         str(row.get("bundle", "")).strip(): row

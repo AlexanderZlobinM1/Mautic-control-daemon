@@ -908,7 +908,7 @@ class MCDAPIService:
             "mautic-task": {"task", "arguments"},
             "external-plugin": {"identity", "action", "arguments"},
             "plugin-status": {"plugin_uid"},
-            **{name: {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version"}
+            **{name: {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version", "selections"}
                for name in api_plugin_queue.MUTATIONS},
         }
         pins = request.get("artifact_pins")

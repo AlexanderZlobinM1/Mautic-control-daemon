@@ -44,30 +44,57 @@ _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 _MAX_MANIFEST = 16 * 1024 * 1024
 
 
-def _validate(operation: str, inputs: dict[str, Any], artifact_pins: Any) -> None:
+def _validate(
+    operation: str, inputs: dict[str, Any], artifact_pins: Any,
+) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any] | None]]]:
     if operation not in MUTATIONS:
         raise ValueError("plugin_request_invalid")
-    if operation == "plugin-remove":
-        if set(inputs) != {"plugin_uid", "package_uid", "manifest_sha256"} or artifact_pins not in (None, []):
+    digest = inputs.get("manifest_sha256")
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise ValueError("plugin_publication_identity_invalid")
+    if "selections" in inputs:
+        selections = inputs["selections"]
+        if set(inputs) != {"manifest_sha256", "selections"} or not isinstance(selections, list) or not selections:
             raise ValueError("plugin_request_invalid")
     else:
-        if set(inputs) != {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version"}:
+        selections = [{key: value for key, value in inputs.items() if key != "manifest_sha256"}]
+
+    fields = {"plugin_uid", "package_uid"}
+    if operation != "plugin-remove":
+        fields |= {"plugin_package", "target_version"}
+    plugin_uids = set()
+    package_uids = set()
+    for selection in selections:
+        if not isinstance(selection, dict) or set(selection) != fields:
             raise ValueError("plugin_request_invalid")
-        if not isinstance(artifact_pins, list) or len(artifact_pins) != 1:
+        for field in ("plugin_uid", "package_uid"):
+            if not isinstance(selection[field], str) or not _UID.fullmatch(selection[field]):
+                raise ValueError("plugin_publication_identity_invalid")
+        if operation != "plugin-remove" and (
+            not isinstance(selection["plugin_package"], str) or not _PACKAGE.fullmatch(selection["plugin_package"])
+            or not isinstance(selection["target_version"], str) or not _VERSION.fullmatch(selection["target_version"])
+        ):
+            raise ValueError("plugin_publication_identity_invalid")
+        plugin_uids.add(selection["plugin_uid"])
+        package_uids.add(selection["package_uid"])
+    if len(plugin_uids) != len(selections) or len(package_uids) != len(selections):
+        raise ValueError("plugin_selection_duplicate")
+
+    pins = {}
+    if operation == "plugin-remove":
+        if artifact_pins not in (None, []):
+            raise ValueError("plugin_request_invalid")
+    else:
+        if not isinstance(artifact_pins, list) or len(artifact_pins) != len(selections):
             raise ValueError("plugin_artifact_pin_required")
-        pin = artifact_pins[0]
-        if (not isinstance(pin, dict) or set(pin) != {"id", "sha256", "size"}
-                or pin["id"] != inputs["package_uid"]
-                or not isinstance(pin["sha256"], str) or not _DIGEST.fullmatch(pin["sha256"])
-                or type(pin["size"]) is not int or not 1 <= pin["size"] <= 2**31 - 1):
-            raise ValueError("plugin_artifact_pin_invalid")
-        if (not isinstance(inputs["plugin_package"], str) or not _PACKAGE.fullmatch(inputs["plugin_package"])
-                or not isinstance(inputs["target_version"], str) or not _VERSION.fullmatch(inputs["target_version"])):
-            raise ValueError("plugin_publication_identity_invalid")
-    for field in ("plugin_uid", "package_uid", "manifest_sha256"):
-        pattern = _DIGEST if field == "manifest_sha256" else _UID
-        if not isinstance(inputs[field], str) or not pattern.fullmatch(inputs[field]):
-            raise ValueError("plugin_publication_identity_invalid")
+        for pin in artifact_pins:
+            if (not isinstance(pin, dict) or set(pin) != {"id", "sha256", "size"}
+                    or not isinstance(pin["id"], str) or pin["id"] not in package_uids or pin["id"] in pins
+                    or not isinstance(pin["sha256"], str) or not _DIGEST.fullmatch(pin["sha256"])
+                    or type(pin["size"]) is not int or not 1 <= pin["size"] <= 2**31 - 1):
+                raise ValueError("plugin_artifact_pin_invalid")
+            pins[pin["id"]] = pin
+    return digest, [(selection, pins.get(selection["package_uid"])) for selection in selections]
 
 
 def _bound_install(cfg, instance_uid: str, root: str | None = None):
@@ -130,14 +157,20 @@ def enqueue(cfg, receipt: dict[str, Any], inputs: dict[str, Any], pins: Any, reg
     if plugin_filesystem_component_preflight(cfg, refresh=False)["status"] != "ready":
         raise ValueError("plugin_filesystem_component_unavailable")
     payload = {"operation": operation, "input": inputs, "pins": pins}
+    encoded = json.dumps(payload, separators=(",", ":"))
     config = Path(str(cfg.config_file_path or ""))
     if not config.is_file():
         raise ValueError("plugin_task_runtime_unavailable")
     command = [
         sys.executable, "-I", "-m", "mcd_agent.api_plugin_queue", "--config", str(config.resolve()),
         "--root", install.root, "--instance-uid", install.instance_uid, "--operation-id", receipt["operation_id"],
-        "--generation", str(registration["generation"]), "--request", json.dumps(payload, separators=(",", ":")),
+        "--generation", str(registration["generation"]),
     ]
+    # Linux limits each argv entry separately from the whole command. JSON
+    # escapes non-ASCII characters, so each chunk has at most this many bytes.
+    chunk_size = 32 * 1024
+    for offset in range(0, len(encoded), chunk_size):
+        command.append("--request=" + encoded[offset:offset + chunk_size])
     if any(COMMAND_SEPARATOR in arg or "\x00" in arg for arg in command):
         raise ValueError("plugin_task_runtime_unavailable")
     with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
@@ -232,7 +265,7 @@ def _cache_directory(cfg, directory: Path) -> Path:
     return cache
 
 
-def _read_publication(registration, cfg, install, inputs, pins, directory):
+def _read_publication(registration, cfg, install, manifest_digest, selections, directory):
     from mcd_agent.plugins import PreparedPluginPublication
 
     origin = registration["mcc_origin"]
@@ -242,7 +275,6 @@ def _read_publication(registration, cfg, install, inputs, pins, directory):
         raise ValueError("plugin_catalog_origin_invalid")
     headers = {"Authorization": f"Bearer {registration['catalog_credential']}", "Accept": "application/json"}
     major = install.mautic_major
-    manifest_digest = inputs["manifest_sha256"]
     cache = _cache_directory(cfg, directory)
     manifest_path = cache / f"{manifest_digest}.json"
     opener = request.build_opener(_NoRedirect())
@@ -265,40 +297,51 @@ def _read_publication(registration, cfg, install, inputs, pins, directory):
             tmp = Path(staging) / "manifest.json"
             tmp.write_bytes(data)
             tmp.replace(manifest_path)
-    matches = [item for item in manifest["plugins"] if isinstance(item, dict)
-               and item.get("package_uid") == inputs["package_uid"]]
-    if (len(matches) != 1 or matches[0].get("plugin_uid") != inputs["plugin_uid"]
-            or matches[0].get("enabled") is not True):
-        raise ValueError("plugin_catalog_package_mismatch")
-    if not pins:
-        return PreparedPluginPublication(manifest, origin + _CATALOG, inputs["package_uid"])
-    row, pin = matches[0], pins[0]
-    if (row.get("version") != inputs["target_version"] or row.get("package") != inputs["plugin_package"]
-            or row.get("sha256") != pin["sha256"] or type(row.get("size_bytes")) is not int
-            or row["size_bytes"] != pin["size"]):
-        raise ValueError("plugin_catalog_package_mismatch")
-    _check_compatibility(cfg, install, row)
-    url = f"{origin}{_CATALOG}/artifacts/{pin['sha256']}/{parse.quote(inputs['package_uid'], safe='')}"
+    packages = {}
+    for selection, pin in selections:
+        package_uid = selection["package_uid"]
+        matches = [row for row in manifest["plugins"] if isinstance(row, dict)
+                   and row.get("package_uid") == package_uid]
+        if (len(matches) != 1 or matches[0].get("plugin_uid") != selection["plugin_uid"]
+                or matches[0].get("enabled") is not True):
+            raise ValueError("plugin_catalog_package_mismatch")
+        if pin is None:
+            packages[package_uid] = None
+            continue
+        row = matches[0]
+        if (row.get("version") != selection["target_version"] or row.get("package") != selection["plugin_package"]
+                or row.get("sha256") != pin["sha256"] or type(row.get("size_bytes")) is not int
+                or row["size_bytes"] != pin["size"]):
+            raise ValueError("plugin_catalog_package_mismatch")
+        _check_compatibility(cfg, install, row)
+        url = f"{origin}{_CATALOG}/artifacts/{pin['sha256']}/{parse.quote(package_uid, safe='')}"
+        path = _prepare_archive(cache, selection["plugin_package"], pin, url, headers["Authorization"], opener)
+        packages[package_uid] = (path, url)
+    return PreparedPluginPublication(manifest, origin + _CATALOG, packages)
+
+
+def _prepare_archive(cache: Path, package: str, pin: dict, url: str, authorization: str, opener) -> Path:
     archive_path = cache / f"{pin['sha256']}.zip"
-    if not _archive_matches(archive_path, pin):
-        with tempfile.TemporaryDirectory(dir=cache) as staging:
-            path = Path(staging) / inputs["plugin_package"]
-            remaining, digest = pin["size"], hashlib.sha256()
-            with (opener.open(mcc_request(url, headers={"Authorization": headers["Authorization"]}),
-                              timeout=90) as response, path.open("xb") as file):
-                while remaining:
-                    chunk = response.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        raise ValueError("plugin_artifact_size_mismatch")
-                    file.write(chunk)
-                    digest.update(chunk)
-                    remaining -= len(chunk)
-                if response.read(1):
+    if _archive_matches(archive_path, pin):
+        return archive_path
+    with tempfile.TemporaryDirectory(dir=cache) as staging:
+        path = Path(staging) / package
+        remaining, digest = pin["size"], hashlib.sha256()
+        with (opener.open(mcc_request(url, headers={"Authorization": authorization}),
+                          timeout=90) as response, path.open("xb") as file):
+            while remaining:
+                chunk = response.read(min(remaining, 1024 * 1024))
+                if not chunk:
                     raise ValueError("plugin_artifact_size_mismatch")
-            if digest.hexdigest() != pin["sha256"]:
-                raise ValueError("plugin_artifact_digest_mismatch")
-            path.replace(archive_path)
-    return PreparedPluginPublication(manifest, origin + _CATALOG, inputs["package_uid"], archive_path, url)
+                file.write(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if response.read(1):
+                raise ValueError("plugin_artifact_size_mismatch")
+        if digest.hexdigest() != pin["sha256"]:
+            raise ValueError("plugin_artifact_digest_mismatch")
+        path.replace(archive_path)
+    return archive_path
 
 
 def _archive_matches(path: Path, pin: dict) -> bool:
@@ -321,8 +364,9 @@ def main(argv: list[str] | None = None) -> int:
     from mcd_agent.plugins import run_plugins_machine
 
     parser = argparse.ArgumentParser(description=__doc__)
-    for field in ("config", "root", "instance-uid", "operation-id", "request"):
+    for field in ("config", "root", "instance-uid", "operation-id"):
         parser.add_argument(f"--{field}", required=True)
+    parser.add_argument("--request", action="append", required=True)
     parser.add_argument("--generation", type=int, required=True)
     args = parser.parse_args(argv)
     stage = "preflight"
@@ -335,15 +379,15 @@ def main(argv: list[str] | None = None) -> int:
         install = _bound_install(cfg, args.instance_uid, args.root)
         if instance_maintenance_paused(cfg, install.root):
             raise ValueError("instance_maintenance_admission_blocked")
-        payload = json.loads(args.request)
+        payload = json.loads("".join(args.request))
         operation, inputs, pins = payload["operation"], payload["input"], payload["pins"]
-        _validate(operation, inputs, pins)
+        manifest_digest, selections = _validate(operation, inputs, pins)
         if operation not in registration["capabilities"]:
             raise ValueError("plugin_operation_scope_revoked")
         if type(install.mautic_major) is not int or install.mautic_major < 1:
             raise ValueError("plugin_mautic_major_unavailable")
         with tempfile.TemporaryDirectory(prefix="mcd-registered-plugin-") as directory:
-            publication = _read_publication(registration, cfg, install, inputs, pins, Path(directory))
+            publication = _read_publication(registration, cfg, install, manifest_digest, selections, Path(directory))
             active = registration_for_state(cfg.state_db_path, include_capabilities=True)
             if (not active or active["registration_id"] != registration["registration_id"]
                     or active["generation"] != args.generation or operation not in active["capabilities"]):
@@ -356,7 +400,9 @@ def main(argv: list[str] | None = None) -> int:
             cfg = replace(cfg, mcc_url=registration["mcc_origin"], mcc_token=None, plugins_repo_fallback_ip=None)
             return run_plugins_machine(
                 config=cfg, instance_uid=canonical_instance_uid(install.instance_uid), expected_root=install.root,
-                plugin_uids=[inputs["plugin_uid"]], package_uids=[inputs["package_uid"]], action=MUTATIONS[operation],
+                plugin_uids=[selection["plugin_uid"] for selection, _ in selections],
+                package_uids=[selection["package_uid"] for selection, _ in selections],
+                action=MUTATIONS[operation],
                 operation_id=args.operation_id, publication=publication,
             )
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:

@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -56,24 +57,161 @@ def test_registered_catalog_verifies_manifest_and_archive_on_one_origin(monkeypa
         build_opener=lambda policy: SimpleNamespace(open=open_request),
     ))
     install = SimpleNamespace(mautic_major=7)
-    publication = api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path)
-    assert publication.archive_path.read_bytes() == data
+    digest, selections = api_plugin_queue._validate("plugin-install", inputs, pins)
+    publication = api_plugin_queue._read_publication(registration, None, install, digest, selections, tmp_path)
+    archive, _ = publication.packages[inputs["package_uid"]]
+    assert archive.read_bytes() == data
     assert [req.get_method() for req in calls] == ["POST", "GET"]
 
     calls.clear()
-    assert api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path) == publication
+    assert api_plugin_queue._read_publication(registration, None, install, digest, selections, tmp_path) == publication
     assert calls == []
-    publication.archive_path.write_bytes(b"corrupt")
-    assert api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path) == publication
-    assert publication.archive_path.read_bytes() == data
+    archive.write_bytes(b"corrupt")
+    assert api_plugin_queue._read_publication(registration, None, install, digest, selections, tmp_path) == publication
+    assert archive.read_bytes() == data
     assert [req.get_method() for req in calls] == ["GET"]
 
     calls.clear()
-    (tmp_path / f"{inputs['manifest_sha256']}.json").unlink()
+    (tmp_path / f"{digest}.json").unlink()
     manifest["plugins"][0]["version"] = "2.0.1"
     with pytest.raises(ValueError, match="plugin_catalog_manifest_mismatch"):
-        api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path)
+        api_plugin_queue._read_publication(registration, None, install, digest, selections, tmp_path)
     assert [req.get_method() for req in calls] == ["POST"]
+
+
+def _batch_publication():
+    manifest, first, first_pin = _publication()
+    other, second, second_pin = _publication(b"another archive")
+    second_row = other["plugins"][0]
+    second_row.update(plugin_uid="other:7.2", package_uid="other-stable:7.2", package="other-2.0.0.zip")
+    second.update(plugin_uid=second_row["plugin_uid"], package_uid=second_row["package_uid"],
+                  plugin_package=second_row["package"])
+    second_pin[0]["id"] = second["package_uid"]
+    manifest["plugins"].append(second_row)
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    selections = [{key: value for key, value in item.items() if key != "manifest_sha256"}
+                  for item in (first, second)]
+    return manifest, {"manifest_sha256": digest, "selections": selections}, [*second_pin, *first_pin]
+
+
+def test_list_validates_distinct_packages_and_matches_pins_by_uid():
+    _, inputs, pins = _batch_publication()
+    _, selected = api_plugin_queue._validate("plugin-update", inputs, pins)
+    assert [pin["id"] for _, pin in selected] == [row["package_uid"] for row in inputs["selections"]]
+    for bad in ([], [inputs["selections"][0]] * 2):
+        with pytest.raises(ValueError):
+            api_plugin_queue._validate("plugin-update", {**inputs, "selections": bad}, pins)
+    with pytest.raises(ValueError, match="plugin_artifact_pin_invalid"):
+        api_plugin_queue._validate("plugin-update", inputs, [pins[0], pins[0]])
+
+    removals = [{key: row[key] for key in ("plugin_uid", "package_uid")} for row in inputs["selections"]]
+    removal_request = {**inputs, "selections": removals}
+    assert api_plugin_queue._validate("plugin-remove", removal_request, [])[1] == [(row, None) for row in removals]
+    with pytest.raises(ValueError, match="plugin_request_invalid"):
+        api_plugin_queue._validate("plugin-remove", removal_request, pins)
+
+
+def test_registered_list_worker_prepares_every_archive_before_one_native_call(monkeypatch, tmp_path, capsys):
+    from mcd_agent import plugins
+
+    @dataclass
+    class Config:
+        state_db_path: str
+        custom_cache_dir: str
+        mcc_url: str | None = None
+        mcc_token: str | None = None
+        plugins_repo_fallback_ip: str | None = None
+
+    config = Config(str(tmp_path / "state.db"), str(tmp_path / "cache"))
+    root = tmp_path / "mautic"
+    root.mkdir()
+    install = MauticInstall(
+        name="fixture", root=str(root), console_path=str(root / "bin/console"),
+        instance_uid="instance-0042", mautic_major=7, source="fixture",
+    )
+    registration = {
+        "host_uid": "host", "agent_id": "agent", "registration_id": "registered", "generation": 8,
+        "catalog_credential": "fixture-catalog", "mcc_origin": "https://mcc.example",
+        "capabilities": ["plugin-update"],
+    }
+    manifest, inputs, pins = _batch_publication()
+    data = {"fixture-stable%3A7.2": b"published bytes", "other-stable%3A7.2": b"another archive"}
+    downloads = []
+
+    def open_request(req, *, timeout):
+        assert req.get_header("Authorization") == "Bearer fixture-catalog"
+        downloads.append(req.get_method())
+        if req.get_method() == "POST":
+            assert json.loads(req.data)["manifest_sha256"] == inputs["manifest_sha256"]
+            return io.BytesIO(json.dumps(manifest).encode())
+        return io.BytesIO(data[req.full_url.rsplit("/", 1)[1]])
+
+    calls = []
+    monkeypatch.setattr(api_plugin_queue, "load_config", lambda *args, **kwargs: config)
+    monkeypatch.setattr(api_plugin_queue, "load_cached_install", lambda *args, **kwargs: install)
+    monkeypatch.setattr(api_plugin_queue, "instance_maintenance_paused", lambda *args: False)
+    monkeypatch.setattr("mcd_agent.api.registration_for_state", lambda *args, **kwargs: registration)
+    monkeypatch.setattr(api_plugin_queue.request, "build_opener",
+                        lambda policy: SimpleNamespace(open=open_request))
+
+    monkeypatch.setattr(plugins, "_select_install_with_db", lambda *_: install)
+    monkeypatch.setattr(plugins, "_plugin_config_for_install_root", lambda cfg, _: cfg)
+    monkeypatch.setattr(plugins, "plugin_filesystem_component_preflight", lambda *a, **kw: {"status": "ready"})
+    monkeypatch.setattr(plugins, "_resolve_plugins_dir", lambda *a, **kw: root / "plugins")
+    monkeypatch.setattr(plugins, "_plugin_interaction_context", lambda *a, **kw: None)
+    monkeypatch.setattr(plugins, "_registered_plugin_bundles", lambda *_: [])
+    monkeypatch.setattr(plugins, "_validate_selected_exclusive_conflicts", lambda *a, **kw: None)
+    monkeypatch.setattr(plugins, "_auto_remove_conflicting_installed_bundles", lambda *a, **kw: [])
+    rows = [
+        {**row, "idx": index, "item": row, "selectable": True, "status": status,
+         "installed_version": installed_version, "server_version": row["version"]}
+        for index, (row, status, installed_version) in enumerate(
+            zip(manifest["plugins"], ("MISSING", "UPDATE"), ("-", "1.0.0"), strict=True), 1,
+        )
+    ]
+
+    def native_catalog(*, config, install, publication):
+        assert publication.manifest == manifest
+        return publication.manifest_url, None, install.root, rows
+
+    def native_files(**kwargs):
+        calls.append(kwargs)
+        assert {row["package_uid"]: row["_prepared_archive"].read_bytes() for row in kwargs["selected"]} == {
+            "fixture-stable:7.2": b"published bytes", "other-stable:7.2": b"another archive",
+        }
+        print("MCD_PLUGIN_APPLY_RESULT=" + json.dumps({
+            "schema": "mcd-plugin-apply-result-v1", "operation": "plugin_apply", "event": "completed",
+            "terminal": True, "overall_status": "success", "rc": 0, "files_applied": True,
+            "post_step_status": "success", "cache_inventory_confirmed": True,
+        }))
+        return True
+
+    monkeypatch.setattr(plugins, "_build_plugin_rows", native_catalog)
+    monkeypatch.setattr(plugins, "_apply_plugin_file_changes", native_files)
+    payload = json.dumps({"operation": "plugin-update", "input": inputs, "pins": pins})
+    command = [
+        "--config", "fixture.toml", "--root", str(root), "--instance-uid", install.instance_uid,
+        "--operation-id", "fixture-batch", "--generation", "8",
+        "--request", payload[:100], "--request", payload[100:],
+    ]
+    data["other-stable%3A7.2"] = b"another archivE"
+    assert api_plugin_queue.main(command) == 2
+    assert "plugin_artifact_digest_mismatch" in capsys.readouterr().out
+    assert calls == []
+    assert downloads == ["POST", "GET", "GET"]
+    data["other-stable%3A7.2"] = b"another archive"
+    downloads.clear()
+    assert api_plugin_queue.main(command) == 0
+    assert downloads == ["GET"]
+    call, = calls
+    assert call["install"].instance_uid == install.instance_uid
+    assert call["operation_id"] == "fixture-batch"
+    assert call["action"] == "update"
+    assert {row["status"] for row in call["selected"]} == {"MISSING", "UPDATE"}
+    terminal = plugin_jobs.terminal_from_output(capsys.readouterr().out)
+    assert terminal["operation_id"] == "fixture-batch"
+    assert terminal["instance_uid"] == install.instance_uid
+    assert terminal["package_uids"] == ["fixture-stable:7.2", "other-stable:7.2"]
 
 
 def test_prepared_archive_reaches_native_applier_without_redownloading(monkeypatch, tmp_path):
@@ -110,7 +248,8 @@ def test_prepared_archive_reaches_native_applier_without_redownloading(monkeypat
     assert calls == ["plugin_filesystem_apply"]
 
 
-def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(monkeypatch, tmp_path):
+@pytest.mark.parametrize("wire", ["flat", "single-list", "multi-list"])
+def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(monkeypatch, tmp_path, wire):
     cfg = _config(tmp_path)
     Path(cfg.config_file_path).touch()
     cfg.command_timeout_sec = 60
@@ -129,7 +268,14 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
         ), "fixture-inbound",
     )
     headers = {"Authorization": "Bearer fixture-inbound"}
-    monkeypatch.setattr(api_plugin_queue, "load_cached_install", lambda *a, **kw: install)
+    other_root = tmp_path / "neighbor"
+    other_root.mkdir()
+    neighbor = MauticInstall(
+        name="neighbor", root=str(other_root), console_path=str(other_root / "bin/console"),
+        instance_uid="instance-0043", source="fixture",
+    )
+    installs = {target.instance_uid: target for target in (install, neighbor)}
+    monkeypatch.setattr(api_plugin_queue, "load_cached_install", lambda cfg, *, instance_uid, root=None: installs[instance_uid])
     monkeypatch.setattr(api_plugin_queue, "instance_maintenance_paused", lambda *a: False)
     monkeypatch.setattr("mcd_agent.plugins.plugin_filesystem_component_preflight",
                         lambda *a, **kw: {"status": "ready"})
@@ -140,26 +286,46 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
     assert capabilities["api_capabilities"]["plugin_operations"] == [
         "plugin-install", "plugin-reinstall", "plugin-remove", "plugin-status", "plugin-update",
     ]
-    _, inputs, pins = _publication()
+    _, inputs, pins = _batch_publication() if wire == "multi-list" else _publication()
+    if wire == "single-list":
+        digest = inputs.pop("manifest_sha256")
+        inputs = {"manifest_sha256": digest, "selections": [inputs]}
     body = {
-        "schema": "mcd-agent-operation-request-v1", "operation": "plugin-install",
+        "schema": "mcd-agent-operation-request-v1", "operation": "plugin-update" if wire == "multi-list" else "plugin-install",
         "operation_id": "plugin-op", "idempotency_key": "plugin-key",
         "scope": {"host_uid": "fixture-host", "instance_uid": install.instance_uid},
         "input": inputs, "artifact_pins": pins,
     }
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[0] == 202
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[1]["status"] == "queued"
+    other_body = {
+        **body, "operation_id": "plugin-neighbor", "idempotency_key": "neighbor-key",
+        "scope": {**body["scope"], "instance_uid": neighbor.instance_uid},
+    }
+    for _ in range(2):
+        status, receipt = service.request("POST", "/api/v1/agent/operations", body=other_body, headers=headers)
+        assert status == 202 and receipt["status"] == "queued"
+
     with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
         row, = store.pending_manual_requests(str(root))
         assert row["task_type"] == "plugins_apply"
         assert row["request_instance_uid"] == install.instance_uid
         assert row["request_key"] == "mcd-api:5:plugin-op"
         assert "fixture-catalog" not in row["command_str"]
+        from mcd_scheduler_core.model import COMMAND_SEPARATOR
+
+        tokens = row["command_str"].split(COMMAND_SEPARATOR)
+        queued = json.loads("".join(part.removeprefix("--request=") for part in tokens if part.startswith("--request=")))
+        assert queued == {"operation": body["operation"], "input": inputs, "pins": pins}
+        neighboring_row, = store.pending_manual_requests(str(other_root))
+        assert neighboring_row["request_key"] == "mcd-api:5:plugin-neighbor"
+        assert neighboring_row["request_instance_uid"] == neighbor.instance_uid
+        assert row["id"] != neighboring_row["id"]
         store.mark_manual_request_launched(row["id"], "fixture")
         store.finish_manual_request(row["id"], "done")
     native = plugin_jobs.with_receipt({
         "schema": "mcd-plugin-operation-result-v2", "operation_id": "plugin-op",
-        "instance_uid": install.instance_uid, "action": "install", "terminal": True,
+        "instance_uid": install.instance_uid, "action": api_plugin_queue.MUTATIONS[body["operation"]], "terminal": True,
         "status": "success", "rc": 0,
     })
     output = Path(plugin_jobs.output_paths(cfg.state_db_path, "plugin-op")[0])
@@ -168,6 +334,9 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
     _, receipt = service.request("GET", "/api/v1/agent/receipts/plugin-op", headers=headers)
     assert receipt["status"] == "succeeded"
     assert receipt["result"]["plugin_receipt"] == native
+    _, other_receipt = service.request("GET", "/api/v1/agent/receipts/plugin-neighbor", headers=headers)
+    assert other_receipt["status"] == "queued"
+    assert other_receipt["instance_uid"] == neighbor.instance_uid
 
     token, _ = service.credentials.issue_credential(host_uid="fixture-host", capabilities=["mautic-task"])
     with pytest.raises(APIError, match="unauthorized"):

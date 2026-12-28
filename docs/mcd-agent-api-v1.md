@@ -250,16 +250,25 @@ first credential and returns the same grant even if a different candidate was
 supplied. The registration, API bearer, state credential and sequence stay
 intact. A limited credential cannot grant these scopes.
 
-Install, update and reinstall accept `input.plugin_uid`, `package_uid`,
-`plugin_package`, `target_version` and `manifest_sha256`. The outer
-`artifact_pins` list contains exactly one `{id, sha256, size}` object.
-`id` equals `package_uid`, `size` is the published byte count, and
-`plugin_package` is the published filename. Remove accepts `plugin_uid`,
-`package_uid` and `manifest_sha256` with no artifact pins. Status reads
-the instance inventory. When the request includes `plugin_uid`, the result
-reports whether an inventory-to-catalog binding is required to resolve it.
-For local `operations run`, place `artifact_pins` alongside the input
-fields in stdin JSON.
+For install, update and reinstall, send `input.manifest_sha256` and a
+nonempty `input.selections` list. Each selection has `plugin_uid`,
+`package_uid`, `plugin_package` and `target_version`. The outer
+`artifact_pins` contains one `{id, sha256, size}` per selection, matched by
+`package_uid`. Remove selections contain only `plugin_uid` and `package_uid`
+and use no pins. Each plugin and each package can occur once per request.
+Earlier callers may keep sending the four selection fields directly in
+`input` alongside `manifest_sha256` for a single package. For a manual
+Install / Update selection, `plugin-update` installs missing plugins,
+updates stale plugins and repairs broken plugins using local inventory.
+
+The entire list targets one `scope.instance_uid` and creates one entry in
+the existing scheduler queue and one operation receipt. A caller applying
+the same list to other instances submits the same operation separately for
+each instance with distinct operation and idempotency IDs. For local
+`operations run`, include `artifact_pins` alongside the input fields in
+stdin JSON. Status reads the instance inventory. When the status request
+includes `plugin_uid`, the result reports whether an inventory-to-catalog
+binding is required to resolve it.
 
 MCD resolves the authoritative local UID and queues the native plugin
 transaction in the ordinary TaskStore. Before mutation the worker fetches
@@ -271,9 +280,9 @@ comma and colon separators, no non-finite values and no trailing newline. The se
 comes from the same registered HTTPS origin on
 `GET /api/v1/agent/catalog/plugins/artifacts/{sha256}/{package_uid}`.
 Redirects, publication mismatch and invalid local compatibility prevent
-mutation. The worker verifies and reuses a cached manifest and archive by
-hash. When downloading an archive, it checks byte count and hash before
-passing it to the native installer. A failed mutation cannot be automatically
+mutation. The worker verifies the whole selection and checks the byte count
+and hash of every required archive before invoking the native installer. It
+reuses matching cached bytes by hash. A failed mutation cannot be automatically
 replayed by the scheduler. The terminal API result nests the native receipt at
 `result.plugin_receipt`, using the operation ID and instance UID of the
 original request.
