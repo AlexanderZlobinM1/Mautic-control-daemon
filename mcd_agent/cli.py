@@ -2467,6 +2467,11 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     sh_ch.add_argument("--instance-uid")
     sh_ch.add_argument("--run-id", help="Join the exact active MCD-owned upgrade operation")
 
+    sh_twig = sub.add_parser("cache:twig", help="Queue a clear of the selected instance's Twig cache")
+    sh_twig.add_argument("--config", default=default_cfg)
+    sh_twig.add_argument("--instance-uid", required=True)
+    sh_twig.add_argument("--operation-id")
+
     pfix = sub.add_parser("permissions:fix", help="Repair instance filesystem permissions for Mautic runtime")
     pfix.add_argument("--config", default=default_cfg)
     pfix.add_argument("--root", help="Mautic root or instance uid (optional when one local instance exists)")
@@ -3483,7 +3488,7 @@ def main() -> int:
             print(json.dumps(result.safe_dict(), ensure_ascii=True, sort_keys=True))
             return 0
 
-    if args.cmd == "operations":
+    if args.cmd in {"operations", "cache:twig"}:
         from uuid import uuid4
 
         service = None
@@ -3492,23 +3497,32 @@ def main() -> int:
                 raise APIError("local_operation_requires_root", status=403)
             cfg = load_config(args.config, allow_recover_from_mcc=False)
             service = MCDAPIService(cfg)
-            if args.operations_op == "status":
+            if args.cmd == "operations" and args.operations_op == "status":
                 receipt = service.receipts.get(args.operation_id)
                 if receipt is None:
                     raise APIError("receipt_not_found", status=404)
                 status, result = 200, service.receipts.observe_queue(receipt)
             else:
-                data = sys.stdin.read(8193)
-                if len(data) > 8192:
-                    raise APIError("operation_input_too_large", status=413)
-                payload = json.loads(data)
                 pins = []
-                if isinstance(payload, dict) and "artifact_pins" in payload:
-                    pins = payload.pop("artifact_pins")
-                inst = _select_instance_for_ops(cfg, args.instance, cached_only=True)
+                if args.cmd == "cache:twig":
+                    from mcd_agent.mautic_local_context import load_cached_install
+                    from mcd_mautic_queue_provider.twig_cache import TASK as TWIG_CACHE_TASK
+
+                    payload = {"task": TWIG_CACHE_TASK, "arguments": {}}
+                    action = "mautic-task"
+                    inst = load_cached_install(cfg, instance_uid=args.instance_uid)
+                else:
+                    data = sys.stdin.read(8193)
+                    if len(data) > 8192:
+                        raise APIError("operation_input_too_large", status=413)
+                    payload = json.loads(data)
+                    if isinstance(payload, dict) and "artifact_pins" in payload:
+                        pins = payload.pop("artifact_pins")
+                    action = args.action
+                    inst = _select_instance_for_ops(cfg, args.instance, cached_only=True)
                 operation_id = args.operation_id or str(uuid4())
                 status, result = service.local_operation({
-                    "schema": "mcd-agent-operation-request-v1", "operation": args.action,
+                    "schema": "mcd-agent-operation-request-v1", "operation": action,
                     "operation_id": operation_id, "run_id": operation_id, "idempotency_key": operation_id,
                     "scope": {"host_uid": service.identity["host_uid"], "instance_uid": inst.instance_uid},
                     "input": payload, "artifact_pins": pins,

@@ -29,6 +29,7 @@ class NativeOperation:
     instance_bindings: Mapping[str, str] | None = None
     instance_profiles: tuple[str, ...] = ("active", "backup", "quarantine", "cluster")
     include_retired: bool = False
+    supports_instance: Callable[[Mapping[str, Any]], bool] | None = None
 
 
 def local_runtime_context(config_path: str) -> Any:
@@ -114,6 +115,8 @@ def _native_row(declaration: NativeOperation, instance: Mapping[str, Any] | None
                                         capabilities=instance["runtime_capabilities"])
         if not profile.allows(declaration.runtime_operation):
             return None
+    if declaration.supports_instance is not None and (instance is None or not declaration.supports_instance(instance)):
+        return None
     for name, field in (declaration.instance_bindings or {}).items():
         matches = [item for group in command["inputs"].values() for item in group if item["name"] == name]
         value = instance.get(field) if instance is not None else None

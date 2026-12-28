@@ -194,6 +194,7 @@ The queue adapter recognizes these inputs:
 | `cache-clear` | `{}` |
 | `cache-warm` | `{}` |
 | `cache-hard` | `{}` |
+| `cache-twig-clear` | `{}` |
 | `permissions-repair` | `{}` |
 
 Omitted IDs and empty arguments select the existing native all-entities mode.
@@ -204,7 +205,7 @@ MCD resolves the cached instance and constructs the existing local Mautic
 executor's arguments. The ordinary TaskStore manual queue persists the
 request using the registration generation and API operation ID. The
 scheduler checks that the instance still owns the addressed root before
-dispatch. The two filesystem tasks also resolve the bound instance and select
+dispatch. Filesystem tasks also resolve the bound instance and select
 its runtime user when the worker starts. A replay returns the same queue item. POST returns HTTP 202
 while the operation is accepted, queued or running. Status and terminal
 receipt are derived from the scheduler record. Pending receipts reconcile
@@ -217,6 +218,15 @@ repeatable local submission and `operations status --operation-id <id>`
 reads the same scheduler receipt. Initial qualification covers the SQLite
 scheduler, native host-installed Mautic and one local target. The API omits
 this capability on MySQL-hybrid and rejects non-host runtime bindings.
+
+`cache-twig-clear` clears the contents of the selected instance's dedicated
+Twig directory while preserving the directory and the Symfony application
+cache. It requires both `cache-twig-clear` in `api_capabilities.mautic_tasks`
+and `mautic-cache:twig` in the instance operation report for UI availability.
+The worker resolves `<tmp_path>/twig` from the verified Mautic host layout and
+its local settings. Unrecognized layouts, custom Twig overrides, and paths
+outside the instance are rejected. `mcd-cli cache:twig --instance-uid <uid>`
+submits the same typed task and returns the ordinary operation receipt.
 
 ### Registered Mautic plugin operations
 

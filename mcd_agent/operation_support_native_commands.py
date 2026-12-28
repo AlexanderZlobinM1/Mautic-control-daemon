@@ -9,6 +9,7 @@ def native_mautic_operations(*, console_selector: str = "instance_uid"):
     from mcd_agent.cli import _run_manual_command_with_scheduler, _run_cache_hard_clear_cluster_aware, _plugin_job_cli
     from mcd_agent.admin_user import reset_admin_password
     from mcd_agent.plugins import run_plugins_interactive
+    from mcd_mautic_queue_provider.twig_cache import OPERATION_ID, clear_twig_cache, supports_instance
 
     uid = {"name": "instance_uid", "flag": "--instance-uid", "type": "string"}
     root = {"name": "root", "flag": "--root", "type": "path"}
@@ -44,6 +45,10 @@ def native_mautic_operations(*, console_selector: str = "instance_uid"):
         "tokens": ["cache:hard"], "inputs": {"required": [root], "optional": []},
         "fixed_arguments": [], "metadata_arguments": []}, scope="instance", runtime_operation="cache",
         instance_bindings={"root": "application_root"}))
+    rows.append(NativeOperation(OPERATION_ID, clear_twig_cache, {
+        "tokens": ["cache:twig"], "inputs": {"required": [uid], "optional": []},
+        "fixed_arguments": [], "metadata_arguments": []}, scope="instance", runtime_operation="filesystem-operations",
+        instance_bindings={"instance_uid": "instance_uid"}, supports_instance=supports_instance))
     rows.append(NativeOperation("mautic-admin:reset_password", reset_admin_password, {
         "tokens": ["admin:reset-password"], "inputs": {"required": [root] + [
             {"name": name, "flag": "--" + name.replace("_", "-"), "type": "string"}

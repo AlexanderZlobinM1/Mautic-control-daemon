@@ -14,6 +14,7 @@ from mcd_agent.executor import build_mautic_exec_args
 from mcd_agent.maintenance_mode import instance_maintenance_paused
 from mcd_agent.mautic_local_context import load_cached_install
 from mcd_agent.state_backend import normalized_state_backend
+from mcd_mautic_queue_provider.twig_cache import TASK as TWIG_CACHE_TASK, cache_directory
 
 
 _TASKS = {
@@ -25,7 +26,7 @@ _TASKS = {
     "cache-clear": ("cache:clear", "cache_clear", None),
     "cache-warm": ("cache:warmup", "cache_warm", None),
 }
-_FILESYSTEM_TASKS = {"cache-hard": "cache_hard", "permissions-repair": "permissions_fix"}
+_FILESYSTEM_TASKS = {"cache-hard": "cache_hard", "permissions-repair": "permissions_fix", TWIG_CACHE_TASK: "cache_twig"}
 
 
 def available(cfg: Any) -> bool:
@@ -79,6 +80,8 @@ def enqueue(cfg: Any, instance_uid: str, payload: Mapping[str, Any], key: str) -
         raise ValueError("instance_maintenance_admission_blocked")
     if _passive(cfg):
         raise ValueError("passive_profile_user_dispatch_disabled")
+    if task == TWIG_CACHE_TASK:
+        cache_directory(install.root, str(install.runtime or "host"))
     if filesystem:
         cfg_path = Path(str(cfg.config_file_path or ""))
         if not cfg_path.is_file():

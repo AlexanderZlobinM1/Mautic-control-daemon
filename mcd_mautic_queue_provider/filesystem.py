@@ -9,11 +9,12 @@ from mcd_agent.config import load_config
 from mcd_agent.fs_permissions import normalize_guard_paths
 from mcd_agent.maintenance_mode import instance_maintenance_paused
 from mcd_agent.mautic_local_context import load_cached_install
+from mcd_mautic_queue_provider.twig_cache import TASK as TWIG_CACHE_TASK, clear_twig_cache
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=("cache-hard", "permissions-repair"))
+    parser.add_argument("task", choices=("cache-hard", "permissions-repair", TWIG_CACHE_TASK))
     parser.add_argument("config")
     parser.add_argument("root")
     parser.add_argument("instance_uid")
@@ -31,6 +32,11 @@ def main(argv: list[str] | None = None) -> int:
         user = install.runtime_user or cfg.mautic_run_as_user
         if not user:
             raise ValueError("mautic_task_runtime_unavailable")
+
+        if args.task == TWIG_CACHE_TASK:
+            removed = clear_twig_cache(install.root, str(install.runtime or "host"))
+            print(f"Twig cache entries removed: {removed}")
+            return 0
 
         if args.task == "cache-hard":
             from mcd_agent.cli import _run_cache_hard_clear
