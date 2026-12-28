@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import hashlib
 import io
 import json
+import tarfile
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -212,6 +214,49 @@ def test_registered_list_worker_prepares_every_archive_before_one_native_call(mo
     assert terminal["operation_id"] == "fixture-batch"
     assert terminal["instance_uid"] == install.instance_uid
     assert terminal["package_uids"] == ["fixture-stable:7.2", "other-stable:7.2"]
+
+
+@pytest.mark.parametrize("filename", ["plugin.zip", "plugin.tar.gz"])
+def test_prepared_archive_preserves_decoder_and_reuses_previous_digest_cache(tmp_path, filename):
+    encoded = io.BytesIO()
+    member = "FixtureBundle/Config/config.php"
+    content = b"<?php return [];"
+    if filename.endswith(".zip"):
+        with zipfile.ZipFile(encoded, "w") as archive:
+            archive.writestr(member, content)
+    else:
+        with tarfile.open(fileobj=encoded, mode="w:gz") as archive:
+            entry = tarfile.TarInfo(member)
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
+    data = encoded.getvalue()
+    pin = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    url = f"https://fixture.example/{filename}"
+    token = "Bearer fixture"
+    downloads = []
+
+    def download(req, timeout):
+        assert req.full_url == url and req.get_header("Authorization") == token
+        downloads.append(req)
+        return io.BytesIO(data)
+
+    opener = SimpleNamespace(open=download)
+    path = api_plugin_queue._prepare_archive(tmp_path, filename, pin, url, token, opener)
+    assert path.read_bytes() == data
+    assert path.name.startswith(pin["sha256"])
+    if filename.endswith(".zip"):
+        with zipfile.ZipFile(path) as archive:
+            assert archive.read(member) == content
+    else:
+        with tarfile.open(path) as archive:
+            assert archive.extractfile(member).read() == content
+    assert len(downloads) == 1
+
+    # In 1.8.5 the same verified tar bytes may already be under a .zip name.
+    path.rename(tmp_path / f"{pin['sha256']}.zip")
+    restored = api_plugin_queue._prepare_archive(tmp_path, filename, pin, url, token, opener)
+    assert restored == path and restored.read_bytes() == data
+    assert len(downloads) == 1
 
 
 def test_prepared_archive_reaches_native_applier_without_redownloading(monkeypatch, tmp_path):

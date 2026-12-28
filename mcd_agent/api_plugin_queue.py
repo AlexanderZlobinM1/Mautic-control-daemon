@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -321,11 +322,20 @@ def _read_publication(registration, cfg, install, manifest_digest, selections, d
 
 
 def _prepare_archive(cache: Path, package: str, pin: dict, url: str, authorization: str, opener) -> Path:
-    archive_path = cache / f"{pin['sha256']}.zip"
+    # The filesystem component uses the suffix to choose ZIP or tar.
+    # tarfile detects tar compression from the bytes, including .tar.gz.
+    legacy_path = cache / f"{pin['sha256']}.zip"
+    archive_path = legacy_path if package.lower().endswith(".zip") else cache / f"{pin['sha256']}.tar"
     if _archive_matches(archive_path, pin):
         return archive_path
     with tempfile.TemporaryDirectory(dir=cache) as staging:
         path = Path(staging) / package
+        if archive_path != legacy_path and _archive_matches(legacy_path, pin):
+            shutil.copyfile(legacy_path, path)
+            if _archive_matches(path, pin):
+                path.replace(archive_path)
+                return archive_path
+            path.unlink()
         remaining, digest = pin["size"], hashlib.sha256()
         with (opener.open(mcc_request(url, headers={"Authorization": authorization}),
                           timeout=90) as response, path.open("xb") as file):
