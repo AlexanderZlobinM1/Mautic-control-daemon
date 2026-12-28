@@ -204,6 +204,34 @@ def _check_compatibility(cfg, install, row):
                          else "plugin_php_compatibility_unavailable")
 
 
+def _canonical_manifest(data: bytes, *, major: int, digest: str) -> dict:
+    if len(data) > _MAX_MANIFEST:
+        raise ValueError("plugin_catalog_response_too_large")
+    try:
+        manifest = json.loads(data)
+        if (not isinstance(manifest, dict) or type(manifest.get("manifest_version")) is not int
+                or manifest["manifest_version"] != 1 or type(manifest.get("mautic_major")) is not int
+                or manifest["mautic_major"] != major or not isinstance(manifest.get("plugins"), list)):
+            raise ValueError
+        canonical = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("plugin_catalog_response_invalid") from exc
+    if hashlib.sha256(canonical.encode()).hexdigest() != digest:
+        raise ValueError("plugin_catalog_manifest_mismatch")
+    return manifest
+
+
+def _cache_directory(cfg, directory: Path) -> Path:
+    cache_root = getattr(cfg, "custom_cache_dir", None)
+    if not cache_root:
+        return directory
+    cache = Path(cache_root) / "mautic-plugin-publications"
+    if not cache.is_absolute() or cache.resolve() != cache:
+        raise ValueError("plugin_catalog_cache_invalid")
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return cache
+
+
 def _read_publication(registration, cfg, install, inputs, pins, directory):
     from mcd_agent.plugins import PreparedPluginPublication
 
@@ -213,27 +241,30 @@ def _read_publication(registration, cfg, install, inputs, pins, directory):
             or parsed.query or parsed.fragment):
         raise ValueError("plugin_catalog_origin_invalid")
     headers = {"Authorization": f"Bearer {registration['catalog_credential']}", "Accept": "application/json"}
-    body = {
-        "schema": "mcd-plugin-catalog-request-v1", "host_uid": registration["host_uid"],
-        "agent_id": registration["agent_id"], "generation": registration["generation"],
-        "mautic_major": install.mautic_major, "manifest_sha256": inputs["manifest_sha256"],
-    }
+    major = install.mautic_major
+    manifest_digest = inputs["manifest_sha256"]
+    cache = _cache_directory(cfg, directory)
+    manifest_path = cache / f"{manifest_digest}.json"
     opener = request.build_opener(_NoRedirect())
-    with opener.open(mcc_request(
-        origin + _CATALOG, data=json.dumps(body).encode(), method="POST",
-        headers={**headers, "Content-Type": "application/json"},
-    ), timeout=20) as response:
-        data = response.read(_MAX_MANIFEST + 1)
-    if len(data) > _MAX_MANIFEST:
-        raise ValueError("plugin_catalog_response_too_large")
-    manifest = json.loads(data)
-    if (not isinstance(manifest, dict) or type(manifest.get("manifest_version")) is not int
-            or manifest["manifest_version"] != 1 or type(manifest.get("mautic_major")) is not int
-            or manifest["mautic_major"] != install.mautic_major or not isinstance(manifest.get("plugins"), list)):
-        raise ValueError("plugin_catalog_response_invalid")
-    canonical = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if hashlib.sha256(canonical).hexdigest() != inputs["manifest_sha256"]:
-        raise ValueError("plugin_catalog_manifest_mismatch")
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise FileNotFoundError
+        with manifest_path.open("rb") as stream:
+            manifest = _canonical_manifest(stream.read(_MAX_MANIFEST + 1), major=major, digest=manifest_digest)
+    except (OSError, ValueError):
+        body = {"schema": "mcd-plugin-catalog-request-v1", "host_uid": registration["host_uid"],
+                "agent_id": registration["agent_id"], "generation": registration["generation"],
+                "mautic_major": major, "manifest_sha256": manifest_digest}
+        with opener.open(mcc_request(
+            origin + _CATALOG, data=json.dumps(body).encode(), method="POST",
+            headers={**headers, "Content-Type": "application/json"},
+        ), timeout=20) as response:
+            data = response.read(_MAX_MANIFEST + 1)
+        manifest = _canonical_manifest(data, major=major, digest=manifest_digest)
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            tmp = Path(staging) / "manifest.json"
+            tmp.write_bytes(data)
+            tmp.replace(manifest_path)
     matches = [item for item in manifest["plugins"] if isinstance(item, dict)
                and item.get("package_uid") == inputs["package_uid"]]
     if (len(matches) != 1 or matches[0].get("plugin_uid") != inputs["plugin_uid"]
@@ -248,23 +279,41 @@ def _read_publication(registration, cfg, install, inputs, pins, directory):
         raise ValueError("plugin_catalog_package_mismatch")
     _check_compatibility(cfg, install, row)
     url = f"{origin}{_CATALOG}/artifacts/{pin['sha256']}/{parse.quote(inputs['package_uid'], safe='')}"
-    archive_path = directory / inputs["plugin_package"]
-    remaining = pin["size"]
-    digest = hashlib.sha256()
-    with opener.open(mcc_request(url, headers={"Authorization": headers["Authorization"]}), timeout=90) as response:
-        with archive_path.open("xb") as file:
-            while remaining:
-                chunk = response.read(min(remaining, 1024 * 1024))
-                if not chunk:
+    archive_path = cache / f"{pin['sha256']}.zip"
+    if not _archive_matches(archive_path, pin):
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            path = Path(staging) / inputs["plugin_package"]
+            remaining, digest = pin["size"], hashlib.sha256()
+            with (opener.open(mcc_request(url, headers={"Authorization": headers["Authorization"]}),
+                              timeout=90) as response, path.open("xb") as file):
+                while remaining:
+                    chunk = response.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError("plugin_artifact_size_mismatch")
+                    file.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if response.read(1):
                     raise ValueError("plugin_artifact_size_mismatch")
-                file.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
-            if response.read(1):
-                raise ValueError("plugin_artifact_size_mismatch")
-    if digest.hexdigest() != pin["sha256"]:
-        raise ValueError("plugin_artifact_digest_mismatch")
+            if digest.hexdigest() != pin["sha256"]:
+                raise ValueError("plugin_artifact_digest_mismatch")
+            path.replace(archive_path)
     return PreparedPluginPublication(manifest, origin + _CATALOG, inputs["package_uid"], archive_path, url)
+
+
+def _archive_matches(path: Path, pin: dict) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size != pin["size"]:
+                return False
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+            return digest.hexdigest() == pin["sha256"]
+    except OSError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -295,6 +344,12 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("plugin_mautic_major_unavailable")
         with tempfile.TemporaryDirectory(prefix="mcd-registered-plugin-") as directory:
             publication = _read_publication(registration, cfg, install, inputs, pins, Path(directory))
+            active = registration_for_state(cfg.state_db_path, include_capabilities=True)
+            if (not active or active["registration_id"] != registration["registration_id"]
+                    or active["generation"] != args.generation or operation not in active["capabilities"]):
+                raise ValueError("plugin_operation_scope_revoked")
+            if instance_maintenance_paused(cfg, install.root):
+                raise ValueError("instance_maintenance_admission_blocked")
             stage = "execution"
             # Native post-steps use the public patch catalogue on the
             # registration origin. Private downloads above never use this config.

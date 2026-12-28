@@ -224,8 +224,14 @@ The instance-scoped operations are `plugin-install`, `plugin-update`,
 `plugin-reinstall`, `plugin-remove` and `plugin-status`. Each requires its
 own credential scope. The listener and registered state list applicable
 scopes in `api_capabilities.plugin_operations`, based on the active
-registration and locally ready filesystem component. Existing scoped API
-credentials keep their grants until they are explicitly re-enrolled.
+registration and locally ready filesystem component. To enable these scopes
+on an existing full controller credential, the registered MCC controller
+explicitly calls `POST /api/v1/agent/plugin-access` with
+`{schema:"mcd-agent-plugin-access-request-v1",host_uid,agent_id,generation}`.
+The agent requires the active binding and an existing catalog credential. It
+returns `200` with `{schema:"mcd-agent-plugin-access-v1",status:"enabled",host_uid,agent_id,generation,operations}`.
+Repeating the same request returns the same grant. The registration, token
+and sequence stay intact. A limited credential cannot grant these scopes.
 
 Install, update and reinstall accept `input.plugin_uid`, `package_uid`,
 `plugin_package`, `target_version` and `manifest_sha256`. The outer
@@ -244,12 +250,14 @@ the exact manifest using the registration catalog bearer on
 `POST /api/v1/agent/catalog/plugins` with
 `{schema:"mcd-plugin-catalog-request-v1",host_uid,agent_id,generation,mautic_major,manifest_sha256}`.
 The manifest SHA-256 covers canonical JSON with sorted keys, ASCII escaping,
-comma and colon separators, and no trailing newline. The selected archive
+comma and colon separators, no non-finite values and no trailing newline. The selected archive
 comes from the same registered HTTPS origin on
 `GET /api/v1/agent/catalog/plugins/artifacts/{sha256}/{package_uid}`.
 Redirects, publication mismatch and invalid local compatibility prevent
-mutation. The worker checks the byte count and hash before passing the archive
-to the native installer. The terminal API result nests the native receipt at
+mutation. The worker verifies and reuses a cached manifest and archive by
+hash. When downloading an archive, it checks byte count and hash before
+passing it to the native installer. A failed mutation cannot be automatically
+replayed by the scheduler. The terminal API result nests the native receipt at
 `result.plugin_receipt`, using the operation ID and instance UID of the
 original request.
 

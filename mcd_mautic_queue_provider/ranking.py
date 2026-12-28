@@ -283,6 +283,9 @@ def _effective_task_retry_max(config: RetryConfig, task: RunningTask) -> int:
     segment configured for retries is not filtered out by the generic
     ``task_retry_max`` setting before ``_respawn_task`` can apply its policy.
     """
+    if task.task_type == "plugins_apply" and task.manual_request_id is not None:
+        # The native transaction may already have changed files or the database.
+        return 1
     retry_max = int(config.task_retry_max)
     if task.manual_request_id is None and task.task_type == "campaign_trigger" and retry_max == 1:
         retry_max = _CAMPAIGN_TRIGGER_AUTOMATIC_RETRY_CAP

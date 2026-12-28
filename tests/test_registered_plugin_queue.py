@@ -61,6 +61,15 @@ def test_registered_catalog_verifies_manifest_and_archive_on_one_origin(monkeypa
     assert [req.get_method() for req in calls] == ["POST", "GET"]
 
     calls.clear()
+    assert api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path) == publication
+    assert calls == []
+    publication.archive_path.write_bytes(b"corrupt")
+    assert api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path) == publication
+    assert publication.archive_path.read_bytes() == data
+    assert [req.get_method() for req in calls] == ["GET"]
+
+    calls.clear()
+    (tmp_path / f"{inputs['manifest_sha256']}.json").unlink()
     manifest["plugins"][0]["version"] = "2.0.1"
     with pytest.raises(ValueError, match="plugin_catalog_manifest_mismatch"):
         api_plugin_queue._read_publication(registration, None, install, inputs, pins, tmp_path)
@@ -164,3 +173,49 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
     with pytest.raises(APIError, match="unauthorized"):
         service.request("POST", "/api/v1/agent/operations", body=body,
                         headers={"Authorization": f"Bearer {token}"})
+
+
+def test_explicit_plugin_grant_preserves_existing_registration_and_rejects_limited_credentials(monkeypatch, tmp_path):
+    from mcd_agent import api
+
+    service = MCDAPIService(_config(tmp_path))
+    result = EnrollmentResult(
+        "registration", "fixture-host", "fixture-agent", 5,
+        "https://fixture-agent.example/api/v1/agent", "enrolled",
+        "https://mcc.example", "fixture-state", "fixture-catalog",
+    )
+    with monkeypatch.context() as fixture:
+        fixture.setattr(api, "_SUPPORTED_OPERATIONS", api._BASE_OPERATIONS)
+        service.credentials.install_registration(result, "fixture-inbound")
+    binding = service.credentials.registration(next_sequence=True)
+    body = {"schema": "mcd-agent-plugin-access-request-v1", "host_uid": result.host_uid,
+            "agent_id": result.agent_id, "generation": result.generation}
+    path = "/api/v1/agent/plugin-access"
+    headers = {"Authorization": "Bearer fixture-inbound"}
+
+    with pytest.raises(APIError, match="registration_generation_mismatch"):
+        service.request("POST", path, headers=headers, body={**body, "agent_id": "wrong-agent"})
+    before = service.credentials.authenticate(token="fixture-inbound", host_uid=result.host_uid)
+    assert set(before["capabilities"]) == api._BASE_OPERATIONS
+    status, receipt = service.request("POST", path, headers=headers, body=body)
+    assert status == 200
+    assert receipt == {**body, "schema": "mcd-agent-plugin-access-v1", "status": "enabled",
+                       "operations": sorted(api_plugin_queue.OPERATIONS)}
+    assert service.request("POST", path, headers=headers, body=body) == (200, receipt)
+    assert service.credentials.registration() == binding
+    after = service.credentials.authenticate(token="fixture-inbound", host_uid=result.host_uid)
+    assert set(after["capabilities"]) == api._BASE_OPERATIONS | api_plugin_queue.OPERATIONS
+    limited, new_generation = service.credentials.issue_credential(
+        host_uid=result.host_uid, capabilities=["capabilities"],
+    )
+    with pytest.raises(APIError, match="plugin_access_requires_registered_controller"):
+        service.request("POST", path, headers={"Authorization": f"Bearer {limited}"},
+                        body={**body, "generation": new_generation})
+
+
+def test_durable_plugin_mutations_do_not_replay_even_with_unlimited_scheduler_retries():
+    from mcd_mautic_queue_provider.ranking import _effective_task_retry_max
+
+    config = SimpleNamespace(task_retry_max=0)
+    task = SimpleNamespace(task_type="plugins_apply", manual_request_id=25)
+    assert _effective_task_retry_max(config, task) == 1

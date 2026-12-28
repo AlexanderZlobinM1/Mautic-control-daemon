@@ -30,11 +30,10 @@ from urllib.parse import urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import api_mautic_queue
+from mcd_agent import api_mautic_queue, api_plugin_queue
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
-from mcd_agent import api_plugin_queue
 from mcd_agent.mcc_transport import mcc_request
 from mcd_agent.operation_support import collect_operation_support
 from mcd_agent.runtime_integrity import check_runtime_integrity
@@ -49,7 +48,7 @@ DEFAULT_PORT = 18780
 DEFAULT_MAX_BODY_BYTES = 1_048_576
 TOKEN_HASH_BYTES = 64
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_SUPPORTED_OPERATIONS = {
+_BASE_OPERATIONS = {
     "backup-status",
     "health",
     "identity",
@@ -61,7 +60,8 @@ _SUPPORTED_OPERATIONS = {
     "instances-rescan",
     "mautic-task",
     "operation-support",
-} | api_plugin_queue.OPERATIONS
+}
+_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS
 _QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"}
 
 
@@ -295,6 +295,31 @@ class APICredentialStore:
                 (result.registration_id, result.host_uid, result.agent_id, result.generation,
                  result.api_url, result.mcc_origin, result.state_credential, result.catalog_credential),
             )
+
+    def enable_registered_plugin_operations(self, *, host_uid: str, agent_id: str, generation: int) -> None:
+        with self._connection(write=True) as conn:
+            registration = _read_registration_row(conn)
+            if not registration or (host_uid, agent_id, generation) != (
+                registration["host_uid"], registration["agent_id"], registration["generation"],
+            ):
+                raise APIError("registration_generation_mismatch", status=409)
+            if not registration.get("catalog_credential"):
+                raise APIError("plugin_catalog_registration_unavailable", status=409)
+            rows = conn.execute(
+                """SELECT token_hash,capabilities_json FROM api_credentials
+                   WHERE host_uid=? AND generation=? AND revoked_at IS NULL""", (host_uid, generation),
+            ).fetchall()
+            if len(rows) != 1:
+                raise APIError("plugin_access_requires_registered_controller", status=403)
+            token_hash, value = rows[0]
+            scopes = set(json.loads(value))
+            if not _BASE_OPERATIONS.issubset(scopes):
+                raise APIError("plugin_access_requires_registered_controller", status=403)
+            if not api_plugin_queue.OPERATIONS.issubset(scopes):
+                conn.execute(
+                    "UPDATE api_credentials SET capabilities_json=? WHERE token_hash=?",
+                    (_canonical_json(sorted(scopes | api_plugin_queue.OPERATIONS)), token_hash),
+                )
 
     def registration(self, *, next_sequence: bool = False) -> dict[str, Any] | None:
         with self._connection(write=next_sequence) as conn:
@@ -956,6 +981,25 @@ class MCDAPIService:
             return 202, self.receipts.observe_queue(receipt)
         return 202, self.receipts.observe_queue(receipt)
 
+    def _enable_plugin_access(self, body: dict[str, Any], headers: Mapping[str, str]) -> dict[str, Any]:
+        auth = self._auth(headers)
+        if not _BASE_OPERATIONS.issubset(auth["capabilities"]):
+            raise APIError("plugin_access_requires_registered_controller", status=403)
+        if (set(body) != {"schema", "host_uid", "agent_id", "generation"}
+                or body["schema"] != "mcd-agent-plugin-access-request-v1"
+                or type(body["generation"]) is not int or body["generation"] < 1):
+            raise APIError("plugin_access_request_invalid")
+        host_uid = _as_text(body["host_uid"], field="host_uid")
+        agent_id = _as_text(body["agent_id"], field="agent_id")
+        if host_uid != auth["host_uid"] or body["generation"] != auth["generation"]:
+            raise APIError("registration_generation_mismatch", status=409)
+        self.credentials.enable_registered_plugin_operations(
+            host_uid=host_uid, agent_id=agent_id, generation=auth["generation"],
+        )
+        return {"schema": "mcd-agent-plugin-access-v1", "status": "enabled", "host_uid": host_uid,
+                "agent_id": agent_id, "generation": auth["generation"],
+                "operations": sorted(api_plugin_queue.OPERATIONS)}
+
     def request(self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: Any = None) -> tuple[int, dict[str, Any]]:
         headers = headers or {}
         parsed = urlsplit(path)
@@ -973,6 +1017,8 @@ class MCDAPIService:
             if route.endswith("/identity"):
                 return 200, {"schema": "mcd-agent-identity-v1", "status": "ok", **self.identity}
             return 200, self._capabilities()
+        if method.upper() == "POST" and route == API_PREFIX + "/plugin-access":
+            return 200, self._enable_plugin_access(_object(body, field="body"), headers)
         if method.upper() == "POST" and route == API_PREFIX + "/operations":
             return self.operation(_object(body, field="body"), headers)
         match = re.fullmatch(re.escape(API_PREFIX) + r"/(?:operations|receipts)/([^/]+)", route)
