@@ -33,12 +33,24 @@ loads inventory and runs typed work for existing instances. The DEBs contain
 MCD and its local providers, with no Mautic installation step.
 
 APT records itself as the runtime update owner in the local
-`/opt/mcd/etc/runtime-update-owner` file. The HTTPS runtime updater stays
-idle under APT ownership. The DEB upgrades the runtime through the same
-journaled bridge. The dynamic MCC catalog continues to distribute scenarios,
-patches and other operational artifacts independently of APT. A future
-explicit ownership transfer can select HTTPS without two writers for the
-same runtime.
+`/opt/mcd/etc/runtime-update-owner` file. With updater 0.2.0 and enabled
+automatic updates, the timer sends the registered catalog request with
+`transport: "apt"`. MCC returns the exact version allowed by the host
+policy. The updater downloads the current rollback package and that version
+from the existing signed MCD source for the installed Ubuntu suite. It
+requires each package's signed SHA-256 and exact package identity, rejects
+a plan touching other packages, and rechecks the MCC admission before
+installing that local DEB with APT. The DEB activates the runtime through
+the same leased and journaled bridge. After an interrupted activation, the
+updater reconciles dpkg with the runtime version recovered by the bridge and
+keeps the staged packages until it confirms the result.
+
+Standalone HTTPS-owned runtimes still use the registered archive and
+manifest pins with the existing bridge. The initial template in future
+core builds enables the updater with Approved policy. Explicit local
+false/off remains disabled in either lane. The dynamic MCC catalog continues
+to distribute scenarios, patches and operational artifacts independently
+of APT.
 
 ## Historical compatibility QA kit
 

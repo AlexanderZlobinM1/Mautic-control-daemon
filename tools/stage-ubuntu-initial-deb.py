@@ -130,7 +130,7 @@ def stage_updater(output: Path, version: str) -> None:
     postinst.chmod(0o755)
     scripts = output / "usr" / "lib" / "mcd-runtime-updater"
     scripts.mkdir(parents=True)
-    for filename in ("mcd_runtime_bootstrap.py", "mcd_runtime_updater.py"):
+    for filename in ("mcd_runtime_bootstrap.py", "mcd_runtime_updater.py", "mcd_runtime_apt.py"):
         target = scripts / filename
         shutil.copyfile(ROOT / "tools" / filename, target)
         target.chmod(0o755)

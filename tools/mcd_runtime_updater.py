@@ -60,11 +60,13 @@ def _origin(value: str) -> str:
     return value
 
 
-def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], current: str) -> dict[str, Any] | None:
+def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], current: str, transport: str = "https") -> dict[str, Any] | None:
     if (not isinstance(response, dict) or response.get("schema") != "mcc-mcd-runtime-catalog-v1"
             or any(response.get(key) != value for key, value in binding.items())
             or type(response.get("generation")) is not int or response.get("current_version") != current):
         raise CatalogError("runtime_catalog_binding_invalid")
+    if transport == "apt" and response.get("transport") != "apt":
+        raise CatalogError("runtime_catalog_transport_mismatch")
     status = response.get("status")
     target = response.get("target_version")
     artifact = response.get("artifact")
@@ -72,9 +74,14 @@ def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], cu
         return None
     if (status != "update_available" or response.get("policy") not in {"dev", "test", "approved", "lts"}
             or not isinstance(target, str) or not _VERSION.fullmatch(target)
-            or tuple(map(int, target.split("."))) <= tuple(map(int, current.split(".")))
-            or not isinstance(artifact, dict)):
+            or tuple(map(int, target.split("."))) <= tuple(map(int, current.split(".")))):
         raise CatalogError("runtime_catalog_target_invalid")
+    if transport == "apt":
+        if artifact is not None:
+            raise CatalogError("runtime_catalog_transport_mismatch")
+        return {"target": target}
+    if not isinstance(artifact, dict):
+        raise CatalogError("runtime_catalog_artifact_invalid")
     archive_digest = artifact.get("sha256")
     manifest_digest = artifact.get("manifest_sha256")
     size = artifact.get("size_bytes")
@@ -127,29 +134,58 @@ def _download(opener, artifact: dict[str, Any], headers: dict[str, str], cache: 
     return path
 
 
-def _load_bridge():
-    path = Path(__file__).resolve().with_name("mcd_runtime_bootstrap.py")
-    spec = importlib.util.spec_from_file_location("mcd_installed_runtime_bridge", path)
+def _load_tool(filename: str):
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
         raise CatalogError("runtime_bootstrap_unavailable")
-    bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
-    return bridge
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def _load_bridge():
+    return _load_tool("mcd_runtime_bootstrap.py")
+
+
+def _catalog_request(opener, registration, current: str, transport: str, headers: dict[str, str]) -> dict | None:
+    origin = _origin(registration["mcc_origin"])
+    binding = {key: registration[key] for key in ("host_uid", "agent_id", "generation")}
+    payload = {"schema": "mcd-runtime-catalog-request-v1", **binding, "current_version": current}
+    if transport == "apt":
+        payload["transport"] = transport
+    req = request.Request(origin + _PREFIX, json.dumps(payload).encode(),
+                          headers={**headers, "Content-Type": "application/json"}, method="POST")
+    with opener.open(req, timeout=12) as response:
+        raw = response.read(32769)
+        if len(raw) > 32768:
+            raise CatalogError("runtime_catalog_response_too_large")
+        return _catalog_artifact(json.loads(raw), origin=origin, binding=binding,
+                                 current=current, transport=transport)
 
 
 def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
     owner_path = install_dir / "etc" / "runtime-update-owner"
-    if owner_path.is_file():
-        owner = owner_path.read_text(encoding="utf-8").strip()
-        if owner == "apt":
-            return {"status": "disabled", "reason": "runtime_update_owned_by_apt"}
-        if owner != "https":
-            raise CatalogError("runtime_update_owner_invalid")
+    transport = owner_path.read_text(encoding="utf-8").strip() if owner_path.is_file() else "https"
+    if transport not in {"https", "apt"}:
+        raise CatalogError("runtime_update_owner_invalid")
     config = install_dir / "etc" / "mcd.toml"
+    apt = _load_tool("mcd_runtime_apt.py") if transport == "apt" else None
+    if apt is not None:
+        try:
+            recovered = apt.recover(install_dir, bridge, config)
+        except bridge.BackupInProgress:
+            return {"status": "deferred", "reason": "backup_in_progress"}
+        except bridge.ActivationBusy:
+            return {"status": "deferred", "reason": "activation_lease_busy"}
+        except apt.AptUpdateError as exc:
+            raise CatalogError(str(exc)) from exc
+        if recovered is not None:
+            return recovered
     runtime = bridge._runtime_config_snapshot(config).get("runtime", {})
     if not isinstance(runtime, dict):
         raise CatalogError("runtime_catalog_update_config_invalid")
-    if runtime.get("mcd_auto_update_enabled") is not True or runtime.get("mcd_update_policy") == "off":
+    if runtime.get("mcd_auto_update_enabled", True) is not True or runtime.get("mcd_update_policy") == "off":
         return {"status": "disabled"}
     current = json.loads((install_dir / "runtime" / bridge.MANIFEST_NAME).read_text())["version"]
     if not isinstance(current, str) or not _VERSION.fullmatch(current):
@@ -158,22 +194,28 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
     registration = _read_registration(state_path)
     if registration is None:
         return {"status": "disabled", "reason": "runtime_catalog_registration_required"}
-    origin = _origin(registration["mcc_origin"])
-    binding = {key: registration[key] for key in ("host_uid", "agent_id", "generation")}
-    payload = {"schema": "mcd-runtime-catalog-request-v1", **binding, "current_version": current}
     headers = {
         "Authorization": f"Bearer {registration['catalog_credential']}",
         "User-Agent": f"mcd-agent/{current} corporate-managed/1.0",
     }
-    req = request.Request(origin + _PREFIX, json.dumps(payload).encode(),
-                          headers={**headers, "Content-Type": "application/json"}, method="POST")
-    with opener.open(req, timeout=12) as response:
-        raw = response.read(32769)
-        if len(raw) > 32768:
-            raise CatalogError("runtime_catalog_response_too_large")
-        artifact = _catalog_artifact(json.loads(raw), origin=origin, binding=binding, current=current)
+    artifact = _catalog_request(opener, registration, current, transport, headers)
     if artifact is None:
         return {"status": "up_to_date", "version": current}
+    if apt is not None:
+        def admitted():
+            return (_read_registration(state_path) == registration
+                    and owner_path.read_text(encoding="utf-8").strip() == "apt"
+                    and bridge._runtime_config_snapshot(config).get("runtime", {}) == runtime
+                    and _catalog_request(opener, registration, current, transport, headers) == artifact)
+
+        try:
+            return apt.apply(install_dir, bridge, config, current, artifact["target"], admitted)
+        except bridge.BackupInProgress:
+            return {"status": "deferred", "reason": "backup_in_progress", "version": current}
+        except bridge.ActivationBusy:
+            return {"status": "deferred", "reason": "activation_lease_busy", "version": current}
+        except apt.AptUpdateError as exc:
+            raise CatalogError(str(exc)) from exc
     archive = _download(opener, artifact, headers, install_dir / "var" / "updates" / "catalog")
     if _read_registration(state_path) != registration:
         raise CatalogError("runtime_catalog_registration_changed")
@@ -211,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         result = {"status": "failed", "reason": type(exc).__name__}
     print(json.dumps(result, sort_keys=True))
-    return 1 if result["status"] == "failed" else 0
+    return 1 if result["status"] in {"failed", "rolled_back"} else 0
 
 
 if __name__ == "__main__":
