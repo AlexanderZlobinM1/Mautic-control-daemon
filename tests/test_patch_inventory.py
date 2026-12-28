@@ -432,7 +432,7 @@ def test_container_reader_matches_native_evidence(tmp_path):
 def test_ordinary_push_repopulates_receiver_from_durable_observation(tmp_path, monkeypatch):
     from dataclasses import replace
     from io import BytesIO
-    from mcd_agent import state_push
+    from mcd_agent import api, state_push
     from mcd_agent.config import load_config
     from mcd_agent.models import MauticInstall
 
@@ -462,7 +462,7 @@ def test_ordinary_push_repopulates_receiver_from_durable_observation(tmp_path, m
     monkeypatch.setattr(state_push, "state_identity_payload", lambda cfg: {"agent_id": "test", "host_fingerprint": "test"})
     monkeypatch.setattr(state_push, "collect_mautic_version", lambda *a, **kw: "7.2.3")
     cls = state_push.MCCStatePusher
-    for name in ("_execute_pending_control_jobs", "_apt_state", "_cluster_db_state", "_state_backend_payload",
+    for name in ("_apt_state", "_cluster_db_state", "_state_backend_payload",
                  "_cluster_assets_payload", "_store_state_snapshot"):
         monkeypatch.setattr(cls, name, lambda *a, **kw: {})
     monkeypatch.setattr(state_push.InstanceSizeCache, "collect", lambda *a, **kw: {})
@@ -473,8 +473,14 @@ def test_ordinary_push_repopulates_receiver_from_durable_observation(tmp_path, m
         fact = envelope["instances"][0]["patch_inventory"]
         assert fact == envelope["patch_inventory_observations"][0]
         received[fact["instance_uid"]] = fact
-        return BytesIO(b"{}")
-    monkeypatch.setattr(state_push.request, "urlopen", receive)
+        response = BytesIO(b"{}")
+        response.status = 200
+        return response
+    monkeypatch.setattr(api, "registration_for_state", lambda *args, **kw: {
+        "mcc_origin": "https://mcc.example", "state_credential": "fixture",
+        "host_uid": "host", "agent_id": "agent", "generation": 1, "sequence": 1,
+    })
+    monkeypatch.setattr(api.http_request, "build_opener", lambda *args: SimpleNamespace(open=receive))
     with patch("mcd_agent.patch_inventory.scan_patch", wraps=scan_patch) as scan:
         for iteration in range(2):
             # Simulate both a restarted agent and a receiver that lost its row.

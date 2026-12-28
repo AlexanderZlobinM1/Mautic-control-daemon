@@ -20,4 +20,4 @@ def test_registered_communications_reuses_outbound_state_and_stops(monkeypatch):
 
     monkeypatch.setattr(communications, "push_state_now", push)
     communications.publish_registered_state("mcd.toml", stop)
-    assert calls == [(cfg, {"include_signals": True, "registered_only": True})]
+    assert calls == [(cfg, {"include_signals": True})]

@@ -42,19 +42,42 @@ def test_native_corporate_json_preserves_bearer_payload_and_identifies_mcd(monke
     assert __version__ in MCC_USER_AGENT and 'existing-test-token' not in MCC_USER_AGENT
 
 
-def test_native_state_push_uses_same_product_identity(monkeypatch):
-    from mcd_agent import state_push
+def test_native_state_push_uses_same_product_identity(monkeypatch, tmp_path):
+    from mcd_agent import api, state_push
 
     requests = []
-    monkeypatch.setattr(state_push.request, 'urlopen', lambda req, **kwargs: requests.append(req) or Response())
-    pusher = state_push.MCCStatePusher(SimpleNamespace(mcc_url='https://mcc.example', mcc_token='existing-test-token', mcc_push_enabled=True))
+    binding = {'host_uid': 'host', 'agent_id': 'agent', 'generation': 1, 'sequence': 3}
+    monkeypatch.setattr(api, 'registration_for_state', lambda *args, **kw: {
+        **binding, 'mcc_origin': 'https://mcc.example', 'state_credential': 'existing-test-token',
+    })
+    monkeypatch.setattr(api.http_request, 'build_opener', lambda *args: SimpleNamespace(
+        open=lambda req, **kwargs: requests.append(req) or Response(),
+    ))
+    monkeypatch.setattr(state_push, 'mark_state_snapshot_push_result_mysql', lambda *a, **kw: None)
+    pusher = state_push.MCCStatePusher(SimpleNamespace(state_db_path=str(tmp_path / 'state.db')))
     payload = {'hostname': 'test.example'}
     ok, _ = pusher.send(payload)
     assert ok
     assert requests[0].get_header('User-agent') == MCC_USER_AGENT
     assert requests[0].get_header('Authorization') == 'Bearer existing-test-token'
     assert requests[0].full_url == 'https://mcc.example/api/v1/agent/state'
-    assert json.loads(requests[0].data) == payload
+    assert json.loads(requests[0].data) == {**payload, **binding}
+
+
+def test_legacy_config_cannot_send_unregistered_state(monkeypatch, tmp_path):
+    from mcd_agent import api, state_push
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail('unregistered state attempted an outbound request')
+
+    monkeypatch.setattr(api.http_request, 'build_opener', unexpected_network)
+    monkeypatch.setattr(api.http_request, 'urlopen', unexpected_network)
+    pusher = state_push.MCCStatePusher(SimpleNamespace(
+        state_db_path=str(tmp_path / 'state.db'),
+        mcc_url='https://mcc.example', mcc_token='old-token', mcc_push_enabled=True,
+    ))
+    assert pusher.enabled() is False
+    assert pusher.send({'schema': 'mcd-state-v1'}) == (False, 'registration unavailable')
 
 
 def test_explicit_agent_identity_and_caller_headers_are_preserved():

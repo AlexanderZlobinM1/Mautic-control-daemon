@@ -19,7 +19,7 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
             cfg = load_config(config_path, allow_recover_from_mcc=False)
             interval = max(15, int(cfg.mcc_push_interval_sec or 60))
             if registration_for_state(cfg.state_db_path) and not stop.is_set():
-                delivered, _ = push_state_now(cfg, include_signals=True, registered_only=True)
+                delivered, _ = push_state_now(cfg, include_signals=True)
                 if not delivered:
                     logging.warning("MCD registered state was not acknowledged")
         except (OSError, ValueError, RuntimeError, SQLiteError) as exc:

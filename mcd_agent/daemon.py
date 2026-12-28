@@ -311,7 +311,7 @@ from mcd_agent.segment_dependencies import (
     segment_related_ids,
     stale_dependent_segment_closure,
 )
-from mcd_agent.signals import collect_monitor_signals, collect_signals
+from mcd_agent.signals import collect_signals
 from mcd_agent.web_availability import collect_web_availability
 from mcd_agent.state_push import (
     MCCStatePusher,
@@ -18328,7 +18328,6 @@ def scheduler_ticks(
     next_profile_guard_at = 0.0
     last_runtime_overrides_fp = ""
     last_runtime_overrides_error = ""
-    last_monitor_signals_push_error = ""
     last_local_runtime_fp = startup_local_runtime_fp
     dispatch_instance_cursor = 0
     scheduler_pending_since_by_root: dict[str, float] = {}
@@ -26942,27 +26941,6 @@ def scheduler_ticks(
                     popens=popens,
                 ):
                     jobs_last_run[(root, job.name)] = time.time()
-
-        if not scheduler_only and pusher.enabled():
-            try:
-                monitor_signals = collect_monitor_signals(
-                    config,
-                    mail_queue_metrics=mail_queue_metrics,
-                )
-                if pusher.should_push_monitor_signals(time.time(), monitor_signals):
-                    ok, msg = pusher.send_signals(monitor_signals)
-                    if ok:
-                        last_monitor_signals_push_error = ""
-                    else:
-                        reason = str(msg or "unknown")
-                        if reason != last_monitor_signals_push_error:
-                            logging.warning("monitor signals push failed: %s", reason)
-                            last_monitor_signals_push_error = reason
-            except Exception as e:
-                reason = str(e)
-                if reason != last_monitor_signals_push_error:
-                    logging.warning("monitor signals push failed: %s", reason)
-                    last_monitor_signals_push_error = reason
 
         if single_cycle:
             maintenance_cleanup_stop.set()

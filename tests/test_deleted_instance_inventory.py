@@ -191,18 +191,17 @@ def test_successful_already_absent_without_mutation_still_reconciles(setup,monke
     assert runtime.execute(job,config=cfg)['reconciliation']['removed']==1
 
 
-def test_outer_state_push_refreshes_snapshot_after_control_job_deleted_root(setup,monkeypatch):
+def test_outer_state_push_refreshes_snapshot_after_scenario_deleted_root(setup,monkeypatch):
     from mcd_agent import state_push
     cfg,selected,neighbor,pushes=setup
     with InstanceInventory(cfg.state_db_path) as inventory:old=inventory.list_all_instances()
     old.sort(key=lambda item:item.root != str(selected))
     monkeypatch.setattr(state_push,'resolve_agent_identity',lambda cfg:{})
     monkeypatch.setattr(state_push,'state_identity_payload',lambda cfg:{'agent_id':'fixture','host_fingerprint':'fixture'})
-    monkeypatch.setattr(state_push,'ControlStore',lambda *a:object())
     monkeypatch.setattr(state_push,'collect_inventory',lambda **kw:{})
     pusher=state_push.MCCStatePusher.__new__(state_push.MCCStatePusher);pusher.cfg=cfg
-    def completed_control(_store):selected.rmdir();journal(cfg,receipt(selected))
-    pusher._execute_pending_control_jobs=completed_control
+    selected.rmdir()
+    journal(cfg,receipt(selected))
     visited=[]
     class ReachedInventory(Exception):pass
     def observe(root):visited.append(root);raise ReachedInventory

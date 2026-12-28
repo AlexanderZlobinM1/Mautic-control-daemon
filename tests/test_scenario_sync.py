@@ -249,26 +249,6 @@ def test_state_sync_does_not_replace_active_runtime_after_digest_failure(tmp_pat
     assert scenario_sync.read_runtime(config)["manifest_sha256"] == original["manifest_sha256"]
 
 
-def test_state_push_control_consumes_scenario_sync(monkeypatch, tmp_path):
-    from mcd_agent import state_push
-
-    config = _config(tmp_path)
-    received = []
-    monkeypatch.setattr(state_push, "apply_scenario_sync", lambda cfg, value: received.append((cfg, value)) or {"status": "activated"})
-    state_push._ingest_control_response(
-        config.state_db_path,
-        {"agent_id": "agent-1", "host_fingerprint": "sha256:" + "a" * 64},
-        {
-            "schema": "mcd-control-v1",
-            "contract_version": "1.0",
-            "commands": [],
-            "scenario_sync": {"schema": scenario_sync.SYNC_SCHEMA, "contract_version": "1.0"},
-        },
-        config,
-    )
-    assert received == [(config, {"schema": scenario_sync.SYNC_SCHEMA, "contract_version": "1.0"})]
-
-
 def test_inflight_sync_and_retired_catalog_do_not_poison_ready_runtime(tmp_path, monkeypatch):
     """A config read during download must see a ready package, not checkout drift."""
     from mcd_agent import config as config_module, self_update

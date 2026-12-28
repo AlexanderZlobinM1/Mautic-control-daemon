@@ -12,7 +12,6 @@ from mcd_agent.state_push import (
     MCCStatePusher,
     _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
     _hash_payload,
-    monitor_signals_change_payload,
     stable_change_payload,
 )
 
@@ -81,57 +80,6 @@ class ClusterFileIdentityTests(unittest.TestCase):
 
         self.assertEqual(_hash_payload(stable_change_payload(a)), _hash_payload(stable_change_payload(b)))
 
-    def test_monitor_signal_hash_ignores_collection_timestamp(self) -> None:
-        a = {
-            "monitor_only": True,
-            "collected_at_utc": "2026-06-05T20:00:00Z",
-            "details": {
-                "scheduler": {"planned": [{"root": "/var/www/mautic", "queued": [14]}]},
-                "php_console_recent": [],
-            },
-        }
-        b = {
-            "monitor_only": True,
-            "collected_at_utc": "2026-06-05T20:00:30Z",
-            "details": {
-                "scheduler": {"planned": [{"root": "/var/www/mautic", "queued": [14]}]},
-                "php_console_recent": [],
-            },
-        }
-
-        self.assertEqual(
-            _hash_payload(monitor_signals_change_payload(a)),
-            _hash_payload(monitor_signals_change_payload(b)),
-        )
-
-    def test_monitor_signal_push_gate_tracks_changes_with_short_throttle(self) -> None:
-        pusher = MCCStatePusher(
-            SimpleNamespace(
-                mcc_push_enabled=True,
-                mcc_url="https://mcc.example.test",
-                mcc_token="token",
-            )
-        )
-        payload = {
-            "details": {
-                "scheduler": {"planned": [{"root": "/var/www/mautic", "queued": [14]}]},
-                "php_console_recent": [],
-            }
-        }
-        changed_payload = {
-            "details": {
-                "scheduler": {"planned": [{"root": "/var/www/mautic", "running": [14]}]},
-                "php_console_recent": [],
-            }
-        }
-
-        self.assertTrue(pusher.should_push_monitor_signals(10.0, payload))
-        pusher._last_monitor_signals_hash = _hash_payload(monitor_signals_change_payload(payload))
-        pusher._last_monitor_signals_push_ts = 10.0
-        self.assertFalse(pusher.should_push_monitor_signals(10.1, payload))
-        self.assertFalse(pusher.should_push_monitor_signals(10.1, changed_payload))
-        self.assertTrue(pusher.should_push_monitor_signals(10.6, changed_payload))
-
     def test_full_state_push_uses_longer_default_timeout(self) -> None:
         pusher = MCCStatePusher(
             SimpleNamespace(
@@ -158,9 +106,17 @@ class ClusterFileIdentityTests(unittest.TestCase):
             calls["timeout"] = timeout
             return FakeResponse()
 
-        with patch("mcd_agent.state_push.request.urlopen", side_effect=fake_urlopen):
-            with patch("mcd_agent.state_push.mark_state_snapshot_push_result_mysql"):
-                ok, _msg = pusher.send({"schema": "mcd-state-v1"})
+        registration = {
+            "mcc_origin": "https://mcc.example.test", "state_credential": "registered-token",
+            "host_uid": "host", "agent_id": "agent", "generation": 1, "sequence": 1,
+        }
+        pusher.cfg.state_db_path = "/nonexistent/fixture.db"
+        with (
+            patch("mcd_agent.api.registration_for_state", return_value=registration),
+            patch("mcd_agent.api.http_request.build_opener", return_value=SimpleNamespace(open=fake_urlopen)),
+            patch("mcd_agent.state_push.mark_state_snapshot_push_result_mysql"),
+        ):
+            ok, _msg = pusher.send({"schema": "mcd-state-v1"})
 
         self.assertTrue(ok)
         self.assertEqual(calls["timeout"], _DEFAULT_STATE_PUSH_TIMEOUT_SEC)

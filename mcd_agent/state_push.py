@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from mcd_agent.mcc_transport import mcc_request
-
 from dataclasses import asdict
 from datetime import timezone, datetime
 import csv
@@ -20,8 +18,6 @@ import time
 from typing import Any, Mapping
 import uuid
 from urllib.parse import parse_qsl, urlsplit
-from urllib import request
-from urllib.error import URLError, HTTPError
 import xml.etree.ElementTree as ET
 
 import pymysql
@@ -35,9 +31,7 @@ from mcd_agent.cluster_assets import collect_cluster_assets_status
 from mcd_agent.config import AgentConfig
 from mcd_agent.form_embed import load_form_embed_state
 from mcd_agent.host_identity import resolve_agent_identity
-from mcd_agent.mcd_control import ControlStore, SCHEMA
 from mcd_agent.state_db import connect_state_db, passive_checkpoint
-from mcd_agent.docker_preflight_runner import DockerRuntimePreflightRunner
 from mcd_agent.docker_image_inventory import capability as docker_image_inventory_capability
 from mcd_agent.docker_image_inventory import collect_inventory
 from mcd_agent.commercial_portal import _host_fingerprint
@@ -74,12 +68,9 @@ from mcd_agent.maintenance_mode import collect_maintenance_state, collect_instan
 from mcd_agent.mautic_version_cache import collect_mautic_version
 from mcd_agent.message_queue import collect_message_queue_snapshot
 from mcd_agent.runtime_overrides import local_runtime_overrides
-from mcd_agent.scenario_sync import apply_sync as apply_scenario_sync
 from mcd_agent.scenario_sync import read_runtime as read_scenario_runtime
 from mcd_agent.operation_support import collect_operation_support
-from mcd_agent.mcc_instance_operations import (
-    open_enrolled_request, registered_or_none, reported_support,
-)
+from mcd_agent.mcc_instance_operations import reported_support
 from mcd_agent.state_backend import (
     mark_outbound_event_mysql,
     mark_state_snapshot_push_result_mysql,
@@ -414,73 +405,6 @@ def state_identity_payload(cfg: AgentConfig) -> dict[str, str]:
     return {
         "agent_id": str(getattr(cfg, "agent_id", "") or "").strip(),
         "host_fingerprint": _host_fingerprint(),
-    }
-
-
-def _ingest_control_response(
-    state_db_path: str,
-    payload: dict[str, Any],
-    control: dict[str, Any],
-    config: AgentConfig | None = None,
-) -> None:
-    """Persist control data and consume the MCD 1.7 scenario catalog sync."""
-    nested = control.get("control")
-    if control.get("schema") != SCHEMA and isinstance(nested, dict):
-        control = nested
-    if control.get("schema") != SCHEMA:
-        return
-    scenario_sync = control.get("scenario_sync")
-    if config is not None and isinstance(scenario_sync, dict):
-        try:
-            result = apply_scenario_sync(config, scenario_sync)
-            if result.get("status") == "failed":
-                logging.error("MCC scenario catalog sync failed: %s", result.get("reason"))
-        except Exception:
-            # Scenario delivery must not prevent ordinary command processing
-            # from reaching the next state push.
-            logging.exception("MCC scenario catalog sync crashed")
-    store = ControlStore(state_db_path)
-    commands = control.get("commands")
-    if isinstance(commands, list) and control.get("contract_version") == "1.0":
-        try:
-            store.ingest(
-                control,
-                agent_id=str(payload.get("agent_id") or ""),
-                host_fingerprint=str(payload.get("host_fingerprint") or ""),
-            )
-        except ValueError:
-            pass
-
-
-def _reconcile_control_receipt_conflict(state_db_path: str, response_text: str) -> int:
-    """Retire only terminal receipts rejected by MCC's immutable-row 409."""
-    text = str(response_text or "")
-    try:
-        envelope = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
-        return 0
-    if not isinstance(envelope, dict):
-        return 0
-    detail = envelope.get("detail") if isinstance(envelope.get("detail"), dict) else envelope
-    if detail.get("code") != "immutable_terminal_conflict":
-        return 0
-    job_id = detail.get("job_id")
-    if not isinstance(job_id, str) or not re.fullmatch(r"docker-preflight-[A-Za-z0-9._-]+", job_id):
-        return 0
-    store = ControlStore(state_db_path)
-    return int(store.acknowledge_terminal_conflict(
-        job_id,
-        reason="control receipt conflicts with immutable terminal command",
-        remote_response=text,
-    ))
-
-
-def monitor_signals_change_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
-    scheduler = details.get("scheduler") if isinstance(details.get("scheduler"), dict) else {}
-    return {
-        "scheduler": scheduler,
-        "php_console_recent": details.get("php_console_recent") if isinstance(details.get("php_console_recent"), list) else [],
     }
 
 
@@ -2290,11 +2214,8 @@ class MCCStatePusher:
         self.latest_cluster_assets_state_ts = 0.0
         self._last_snapshot_hash = ""
         self._last_snapshot_ts = 0.0
-        self._last_monitor_signals_hash = ""
-        self._last_monitor_signals_push_ts = 0.0
         # A command ingested from the last MCC response has been executed and
         # its terminal receipt must be delivered on the next state push.
-        self._control_push_pending = False
         # Filesystem-permissions repair deltas.
         # We push deltas (not cumulative totals) so MCC 3-day aggregation
         # remains correct and stable across daemon restarts.
@@ -2324,11 +2245,7 @@ class MCCStatePusher:
     def enabled(self) -> bool:
         from mcd_agent.api import registration_for_state
 
-        return bool(
-            registration_for_state(getattr(self.cfg, "state_db_path", None))
-            or (self.cfg.mcc_push_enabled and self.cfg.mcc_url
-                and (self.cfg.mcc_token or registered_or_none(self.cfg)))
-        )
+        return registration_for_state(getattr(self.cfg, "state_db_path", None)) is not None
 
     def _plugin_inventory_sync_pending(self) -> bool:
         pending = _plugin_inventory_sync_pending(self.runtime_store)
@@ -2717,30 +2634,15 @@ class MCCStatePusher:
                 force_alert = True
             self.last_alert_level = lvl
 
-        from mcd_agent.api import registration_for_state
-
-        registered = registration_for_state(getattr(self.cfg, "state_db_path", None))
-        interval = 60 if registered else max(1, int(self.cfg.mcc_push_interval_sec))
+        interval = max(15, int(self.cfg.mcc_push_interval_sec or 60))
         interval_due = (now_ts - self.last_push_ts) >= interval
         change_due = bool(self.cfg.mcc_push_on_change and changed)
         return (
-            self._control_push_pending
-            or self._plugin_inventory_sync_pending()
+            self._plugin_inventory_sync_pending()
             or interval_due
             or change_due
             or force_alert
         ), changed
-
-    def _execute_pending_control_jobs(
-        self,
-        control_store: ControlStore,
-    ) -> list[dict[str, Any]]:
-        try:
-            return control_store.execute_pending(
-                runner=DockerRuntimePreflightRunner(),
-            )
-        except Exception:
-            return []
 
     def mark_pushed(self, now_ts: float, payload_no_ts: dict[str, Any]) -> None:
         self.last_push_ts = now_ts
@@ -2756,63 +2658,6 @@ class MCCStatePusher:
             "rule_hits": 0,
         }
         self._db_watchdog_events_pending = []
-
-    def should_push_monitor_signals(self, now_ts: float, payload: dict[str, Any]) -> bool:
-        new_hash = _hash_payload(monitor_signals_change_payload(payload))
-        if not new_hash or new_hash == self._last_monitor_signals_hash:
-            return False
-        if now_ts - self._last_monitor_signals_push_ts < 0.5:
-            return False
-        return True
-
-    def send_signals(self, payload: dict[str, Any], timeout_sec: int = 3) -> tuple[bool, str]:
-        if not self.enabled():
-            return False, "push disabled"
-        ident = resolve_agent_identity(self.cfg)
-        enrolled = registered_or_none(self.cfg)
-        body = {
-            "hostname": str(ident.get("effective_hostname") or ""),
-            "mcc_host_name": enrolled["host_name"] if enrolled else str(ident.get("effective_mcc_host_name") or ""),
-            **state_identity_payload(self.cfg),
-            "agent_hostname": str(ident.get("local_hostname") or ""),
-            "configured_host_name": str(ident.get("configured_host_name") or ""),
-            "agent_version": __version__,
-            "signals": payload if isinstance(payload, dict) else {},
-        }
-        base = str(self.cfg.mcc_url).rstrip("/")
-        url = base + "/api/v1/agent/signals"
-        data = json.dumps(body, ensure_ascii=True).encode("utf-8")
-        req = mcc_request(
-            url=url,
-            data=data,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                **({"Authorization": f"Bearer {self.cfg.mcc_token}"} if not enrolled else {}),
-                **({"X-MCD-Enrollment-Token": enrolled["token"]} if enrolled else {}),
-                "X-MCD-Agent-Version": __version__,
-            },
-        )
-        opener = open_enrolled_request if enrolled else request.urlopen
-        try:
-            with opener(req, timeout=timeout_sec) as resp:
-                code = int(getattr(resp, "status", 200))
-                text = (resp.read() or b"").decode("utf-8", errors="replace").strip()
-                if 200 <= code < 300:
-                    self._last_monitor_signals_hash = _hash_payload(monitor_signals_change_payload(payload))
-                    self._last_monitor_signals_push_ts = time.time()
-                    return True, text or "ok"
-                return False, f"http {code}: {text}"
-        except HTTPError as e:
-            try:
-                msg = (e.read() or b"").decode("utf-8", errors="replace").strip()
-            except Exception:
-                msg = ""
-            return False, f"http {e.code}: {msg or e.reason}"
-        except URLError as e:
-            return False, f"urlerror: {e.reason}"
-        except Exception as e:
-            return False, str(e)
 
     def _store_state_snapshot(self, payload: dict[str, Any], now_ts: float) -> None:
         payload_hash = _hash_payload(payload)
@@ -2849,15 +2694,13 @@ class MCCStatePusher:
 
         identity = resolve_agent_identity(self.cfg)
         registered = registration_for_state(self.cfg.state_db_path)
-        control_store = None if registered else ControlStore(self.cfg.state_db_path)
         state_identity = state_identity_payload(self.cfg)
-        executed_control = self._execute_pending_control_jobs(control_store) if control_store else []
         # Completed resource deletion must also be reflected by the durable
         # local inventory, including old domain-UID aliases. Re-read after
-        # control jobs so an outer push cannot publish its pre-delete list.
+        # reconciliation so a push cannot publish its pre-delete list.
         from mcd_agent.instance_inventory_reconcile import reconcile_recorded_deletions
         projection = reconcile_recorded_deletions(self.cfg)
-        if projection.get("observed") or (isinstance(executed_control, list) and executed_control):
+        if projection.get("observed"):
             with InstanceInventory(self.cfg.state_db_path) as current_inventory:
                 installs = current_inventory.list_all_instances()
         docker_image_inventory = collect_inventory(
@@ -2868,8 +2711,7 @@ class MCCStatePusher:
         from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_facts, transition_sources
         from mcd_agent.operation_support_providers import scenario_operations
         scenarios = scenario_operations(self.cfg)
-        enrolled = None if registered else registered_or_none(self.cfg)
-        mcc_host_name = enrolled["host_name"] if enrolled else str(identity.get("effective_mcc_host_name") or "")
+        mcc_host_name = str(identity.get("effective_mcc_host_name") or "")
         db_observation_sources = transition_sources(scenarios) if getattr(self, "runtime_store", None) is not None else set()
         transition_placements = []
         instances = []
@@ -2956,8 +2798,7 @@ class MCCStatePusher:
                     "message_queue": collect_message_queue_snapshot(i),
                     "plugin_operations_runtime": self._plugin_operations_runtime(i.root),
                 }
-            if enrolled:
-                instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
+            instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
             if isinstance(patch_observation, dict):
                 instance_payload["patch_inventory"] = patch_observation
             if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
@@ -2989,16 +2830,12 @@ class MCCStatePusher:
             "apt_capabilities": apt_job_capability(),
             "apt_jobs": recent_apt_job_statuses(
                 self.runtime_store,
-                mcc_enabled=bool(getattr(self.cfg, "mcc_url", None)),
+                mcc_enabled=registered is not None,
             ),
             "plugin_jobs": recent_plugin_job_statuses(
                 self.runtime_store,
-                mcc_enabled=bool(getattr(self.cfg, "mcc_url", None)),
+                mcc_enabled=registered is not None,
             ),
-            **({
-                "control_receipts": control_store.receipts(),
-                "control_capabilities": {"schema": "mcd-control-capabilities-v1", "version": "1.0", "commands": ["docker_runtime_preflight_v1"]},
-            } if control_store else {}),
             "inventory_sync_status": _plugin_inventory_sync_payload(self.runtime_store).get("status", "ok"),
             "plugin_inventory_sync": _plugin_inventory_sync_payload(self.runtime_store),
             "plugin_inventory_observations": plugin_inventory_observations,
@@ -3074,129 +2911,30 @@ class MCCStatePusher:
         self,
         payload: dict[str, Any],
         timeout_sec: int = _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
-        *,
-        registered_only: bool = False,
     ) -> tuple[bool, str]:
         from mcd_agent.api import APIReceiptStore, post_registration_message, registration_for_state
 
         registered = registration_for_state(getattr(self.cfg, "state_db_path", None), next_sequence=True)
-        if registered:
-            # Registration v1 binds these fields to the dedicated outbound bearer.
-            # The response cannot dispatch work on this transport.
-            bound_payload = {
-                **payload,
-                **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "sequence")},
-            }
-            delivered, message = post_registration_message(
-                registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
-            )
-            if delivered:
-                _ack_plugin_inventory_sync(self.runtime_store, payload)
-                receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
-                if receipt_dir.is_dir():
-                    APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path).retry_pending(registered)
-            return delivered, message
-        if registered_only:
+        if registered is None:
             return False, "registration unavailable"
-        if not self.enabled():
-            return False, "push disabled"
-        payload_hash = _hash_payload(payload)
-        base = str(self.cfg.mcc_url).rstrip("/")
-        url = base + "/api/v1/agent/state"
-        enrolled = registered_or_none(self.cfg)
-        wire_payload = dict(payload)
-        if enrolled:
-            wire_payload["mcc_host_name"] = enrolled["host_name"]
-        data = json.dumps(wire_payload, ensure_ascii=True).encode("utf-8")
-        req = mcc_request(
-            url=url,
-            data=data,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                **({"Authorization": f"Bearer {self.cfg.mcc_token}"} if not enrolled else {}),
-                "X-MCD-Agent-Version": __version__,
-                **({"X-MCD-Enrollment-Token": enrolled["token"]} if enrolled else {}),
-            },
+        bound_payload = {
+            **payload,
+            **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "sequence")},
+        }
+        delivered, message = post_registration_message(
+            registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
         )
-        opener = open_enrolled_request if enrolled else request.urlopen
-        try:
-            with opener(req, timeout=timeout_sec) as resp:
-                code = int(getattr(resp, "status", 200))
-                body = (resp.read() or b"").decode("utf-8", errors="replace")
-                if 200 <= code < 300:
-                    executed_receipts: list[dict[str, Any]] = []
-                    if body.strip():
-                        try:
-                            control = json.loads(body)
-                            if isinstance(control, dict) and (
-                                control.get("schema") == SCHEMA or isinstance(control.get("control"), dict)
-                            ):
-                                if enrolled:
-                                    scoped_control = control if control.get("schema") == SCHEMA else control["control"]
-                                    offer = scoped_control.get("scenario_sync") if scoped_control.get("schema") == SCHEMA else None
-                                    if isinstance(offer, dict):
-                                        sync = apply_scenario_sync(self.cfg, offer)
-                                        if sync.get("status") == "failed":
-                                            logging.warning("Scoped scenario sync refused: %s", sync.get("reason"))
-                                else:
-                                    _ingest_control_response(self.cfg.state_db_path, payload, control, self.cfg)
-                                    executed_receipts = self._execute_pending_control_jobs(
-                                        ControlStore(self.cfg.state_db_path),
-                                    )
-                        except (ValueError, json.JSONDecodeError):
-                            pass
-                    self._control_push_pending = bool(executed_receipts)
-                    _ack_plugin_inventory_sync(self.runtime_store, payload)
-                    mark_state_snapshot_push_result_mysql(
-                        self.cfg,
-                        payload_hash=payload_hash,
-                        delivered=True,
-                        message=body.strip() or "ok",
-                    )
-                    return True, body.strip() or "ok"
-                mark_state_snapshot_push_result_mysql(
-                    self.cfg,
-                    payload_hash=payload_hash,
-                    delivered=False,
-                    message=f"http {code}: {body.strip()}",
-                )
-                _mark_plugin_inventory_sync_failure(self.runtime_store, f"http {code}: {body.strip()}")
-                return False, f"http {code}: {body.strip()}"
-        except HTTPError as e:
-            try:
-                msg = (e.read() or b"").decode("utf-8", errors="replace").strip()
-            except Exception:
-                msg = ""
-            reconciled = _reconcile_control_receipt_conflict(self.cfg.state_db_path, msg) if e.code == 409 else 0
-            if reconciled:
-                self._control_push_pending = False
-            mark_state_snapshot_push_result_mysql(
-                self.cfg,
-                payload_hash=payload_hash,
-                delivered=False,
-                message=f"http {e.code}: {msg or e.reason}",
-            )
-            _mark_plugin_inventory_sync_failure(self.runtime_store, f"http {e.code}: {msg or e.reason}")
-            return False, f"http {e.code}: {msg or e.reason}"
-        except URLError as e:
-            mark_state_snapshot_push_result_mysql(
-                self.cfg,
-                payload_hash=payload_hash,
-                delivered=False,
-                message=f"urlerror: {e.reason}",
-            )
-            _mark_plugin_inventory_sync_failure(self.runtime_store, f"urlerror: {e.reason}")
-            return False, f"urlerror: {e.reason}"
-        except Exception as e:
-            mark_state_snapshot_push_result_mysql(
-                self.cfg,
-                payload_hash=payload_hash,
-                delivered=False,
-                message=str(e),
-            )
-            _mark_plugin_inventory_sync_failure(self.runtime_store, str(e))
-            return False, str(e)
+        mark_state_snapshot_push_result_mysql(
+            self.cfg, payload_hash=_hash_payload(payload), delivered=delivered, message=message,
+        )
+        if not delivered:
+            _mark_plugin_inventory_sync_failure(self.runtime_store, message)
+            return False, message
+        _ack_plugin_inventory_sync(self.runtime_store, payload)
+        receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
+        if receipt_dir.is_dir():
+            APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path).retry_pending(registered)
+        return True, message
 
 
 def safe_signals_level(payload: dict[str, Any] | None) -> int:
@@ -3228,7 +2966,6 @@ def push_state_now(
     profile_name: str | None = None,
     include_signals: bool = False,
     runtime_store: Any | None = None,
-    registered_only: bool = False,
 ) -> tuple[bool, str]:
     owned_runtime_store = None
     if runtime_store is None:
@@ -3242,7 +2979,7 @@ def push_state_now(
     try:
         pusher = MCCStatePusher(cfg, runtime_store=runtime_store)
         if not pusher.enabled():
-            return False, "push disabled"
+            return False, "registration unavailable"
 
         from mcd_agent.instance_inventory_reconcile import reconcile_recorded_deletions
         reconcile_recorded_deletions(cfg)
@@ -3253,7 +2990,7 @@ def push_state_now(
         finally:
             inv.close()
         now_ts = datetime.now(timezone.utc).timestamp()
-        if registered_only and include_signals:
+        if include_signals:
             from mcd_agent.signals import collect_signals
             from mcd_agent.web_availability import collect_web_availability
 
@@ -3273,7 +3010,7 @@ def push_state_now(
             include_signals=include_signals,
             profile_event=profile_event,
         )
-        ok, msg = pusher.send(payload, registered_only=True) if registered_only else pusher.send(payload)
+        ok, msg = pusher.send(payload)
         if profile_event:
             clear_pending_profile_event(
                 cfg,

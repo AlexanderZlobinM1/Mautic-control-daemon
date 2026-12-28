@@ -33,6 +33,7 @@ from mcd_agent import api_mautic_queue
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
+from mcd_agent.mcc_transport import mcc_request
 from mcd_agent.operation_support import collect_operation_support
 from mcd_agent.runtime_integrity import check_runtime_integrity
 
@@ -349,7 +350,7 @@ def _post_registration(
     registration: Mapping[str, Any], path: str, payload: Mapping[str, Any],
     *, timeout: float, read_result: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
-    req = http_request.Request(
+    req = mcc_request(
         registration["mcc_origin"] + path, data=_canonical_json(payload).encode(),
         headers={"Authorization": f"Bearer {registration['state_credential']}",
                  "Content-Type": "application/json", "X-MCD-Agent-Version": __version__},

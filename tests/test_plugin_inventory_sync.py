@@ -181,8 +181,15 @@ def test_failed_push_survives_restart_and_retries_until_ack():
             "items": [observed],
         },
     }
-    with patch("mcd_agent.state_push.request.urlopen", return_value=Response()), patch(
-        "mcd_agent.state_push.mark_state_snapshot_push_result_mysql"
+    registration = {
+        "mcc_origin": "https://mcc.example", "state_credential": "registered-token",
+        "host_uid": "host", "agent_id": "agent", "generation": 1, "sequence": 1,
+    }
+    with (
+        patch("mcd_agent.api.registration_for_state", return_value=registration),
+        patch("mcd_agent.api.http_request.build_opener",
+              return_value=SimpleNamespace(open=lambda *args, **kw: Response())),
+        patch("mcd_agent.state_push.mark_state_snapshot_push_result_mysql"),
     ):
         assert restarted.send(payload)[0] is True
     assert store.get_runtime_sync(PLUGIN_INVENTORY_PENDING_KEY) is None

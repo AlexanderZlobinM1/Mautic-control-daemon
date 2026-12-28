@@ -176,7 +176,7 @@ class CampaignRuntimeConfigTests(unittest.TestCase):
         )
         managed_cfg = load_config(str(path), allow_recover_from_mcc=False)
         pusher = MCCStatePusher(managed_cfg)
-        self.assertTrue(pusher.enabled())
+        self.assertFalse(pusher.enabled())
         payload = {
             "profile": managed_cfg.profile_name,
             "runtime_overrides": local_runtime_overrides(managed_cfg),
@@ -197,12 +197,22 @@ class CampaignRuntimeConfigTests(unittest.TestCase):
             def read(self) -> bytes:
                 return b'{"status":"ok"}'
 
-        with patch("mcd_agent.state_push.request.urlopen", return_value=Response()) as urlopen:
+        registration = {
+            "mcc_origin": "https://mcc.example", "state_credential": "registered-token",
+            "host_uid": "host", "agent_id": "agent", "generation": 1, "sequence": 1,
+        }
+        with (
+            patch("mcd_agent.api.registration_for_state", return_value=registration),
+            patch("mcd_agent.api.http_request.build_opener") as build_opener,
+        ):
+            opener = build_opener.return_value
+            opener.open.return_value = Response()
+            self.assertTrue(pusher.enabled())
             ok, message = pusher.send(payload)
 
         self.assertTrue(ok)
-        self.assertEqual(message, '{"status":"ok"}')
-        request = urlopen.call_args.args[0]
+        self.assertEqual(message, "http_200")
+        request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "https://mcc.example/api/v1/agent/state")
 
     def test_segment_retry_count_is_host_profile_configurable(self) -> None:
