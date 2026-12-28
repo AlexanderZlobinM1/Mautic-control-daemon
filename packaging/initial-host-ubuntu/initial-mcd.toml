@@ -4,9 +4,9 @@ name = "custom"
 [runtime]
 state_db_path = "/opt/mcd/var/mcd-state.db"
 service_profiles_enabled = false
-mcd_auto_update_enabled = false
+mcd_auto_update_enabled = true
 mcd_update_notify = false
-mcd_update_policy = "off"
+mcd_update_policy = "approved"
 
 [mcc]
 push_enabled = true
