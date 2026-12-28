@@ -176,21 +176,31 @@ They cannot certify the scheduler-only 1.8 package boundary documented in
 
 `mautic-task` accepts instance scope and typed `input`. The request uses
 the existing operation envelope and exact registered `scope.instance_uid`.
-The phase-one adapter recognizes these inputs:
+The `mautic-task` capability includes the supported task names in its
+`tasks` array. The queue adapter recognizes these inputs:
 
 | `task` | `arguments` |
 |---|---|
-| `segments-update` | `{"segment_id":17}` |
-| `campaigns-rebuild` | `{"campaign_id":17}` |
-| `campaign-trigger` | `{"campaign_id":17}` |
+| `segments-update` | `{}` or `{"segment_id":17}` |
+| `campaigns-update` | `{}` or `{"campaign_id":17}` |
+| `campaigns-rebuild` | `{}` or `{"campaign_id":17}` |
+| `campaign-trigger` | `{}` or `{"campaign_id":17}` |
+| `import` | `{}` or `{"import_id":17}` |
 | `cache-clear` | `{}` |
 | `cache-warm` | `{}` |
+| `cache-hard` | `{}` |
+| `permissions-repair` | `{}` |
+
+Omitted IDs and empty arguments select the existing native all-entities mode.
+An explicit ID must be a positive JSON integer. Each operation rejects unknown
+arguments, including executable names, filesystem paths and console options.
 
 MCD resolves the cached instance and constructs the existing local Mautic
 executor's arguments. The ordinary TaskStore manual queue persists the
 request using the registration generation and API operation ID. The
 scheduler checks that the instance still owns the addressed root before
-dispatch. A replay returns the same queue item. POST returns HTTP 202
+dispatch. The two filesystem tasks also resolve the bound instance and select
+its runtime user when the worker starts. A replay returns the same queue item. POST returns HTTP 202
 while the operation is accepted, queued or running. Status and terminal
 receipt are derived from the scheduler record. Pending receipts reconcile
 and send through the ordinary agent report cycle.

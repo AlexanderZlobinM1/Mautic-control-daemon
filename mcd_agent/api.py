@@ -613,7 +613,8 @@ class MCDAPIService:
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
             {"operation": name, "scope": {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host"),
-             "mutates_state": name in mutating}
+             "mutates_state": name in mutating,
+             **({"tasks": api_mautic_queue.supported_tasks()} if name == "mautic-task" else {})}
             for name in sorted(operations_enabled)
         ]
         return {

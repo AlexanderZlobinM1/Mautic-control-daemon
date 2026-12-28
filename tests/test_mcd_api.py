@@ -591,6 +591,123 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
     assert reopened.request("POST", "/api/v1/agent/operations", **kwargs) == (200, receipt)
 
 
+@pytest.mark.parametrize(
+    ("task", "command", "arguments", "entity"),
+    [
+        ("segments-update", "mautic:segments:update", {}, None),
+        ("campaigns-update", "mautic:campaigns:rebuild", {}, None),
+        ("campaigns-rebuild", "mautic:campaigns:rebuild", {}, None),
+        ("campaign-trigger", "mautic:campaigns:trigger", {}, None),
+        ("import", "mautic:import", {}, None),
+        ("import", "mautic:import", {"import_id": 41}, 41),
+        ("cache-hard", "cache-hard", {}, None),
+        ("permissions-repair", "permissions-repair", {}, None),
+    ],
+)
+def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path, task, command, arguments, entity):
+    from contextlib import closing
+    import sys
+
+    from mcd_agent import api_mautic_queue
+    from mcd_scheduler_core.store import SQLiteTaskStore
+
+    service = _service(tmp_path)
+    service.cfg.command_timeout_sec = 60
+    config = tmp_path / "mcd.toml"
+    config.touch()
+    service.cfg.config_file_path = str(config)
+    console = tmp_path / "mautic/bin/console"
+    console.parent.mkdir(parents=True)
+    console.touch()
+    install = MauticInstall(
+        name="fixture", root=str(console.parent.parent), console_path=str(console),
+        instance_uid="instance-0042", runtime_php_bin="/usr/bin/php", runtime_user="www-data",
+        source="fixture",
+    )
+    monkeypatch.setattr(api_mautic_queue, "load_cached_install", lambda *a, **kw: install)
+    monkeypatch.setattr(api_mautic_queue, "instance_maintenance_paused", lambda *a: False)
+    token, generation = service.credentials.issue_credential(
+        host_uid=service.identity["host_uid"], capabilities=["mautic-task", "capabilities"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    _, capabilities = service.request("GET", "/api/v1/agent/capabilities", headers=headers)
+    advertised = next(item for item in capabilities["operations"] if item["operation"] == "mautic-task")
+    assert task in advertised["tasks"]
+    body = {
+        "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
+        "operation_id": "variant-op", "idempotency_key": "variant-key",
+        "scope": {"host_uid": service.identity["host_uid"], "instance_uid": install.instance_uid},
+        "input": {"task": task, "arguments": arguments},
+    }
+    assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[0] == 202
+    assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[1]["status"] == "queued"
+    with closing(SQLiteTaskStore(service.cfg.state_db_path)) as store:
+        row, = store.pending_manual_requests(install.root)
+        assert row["entity_id"] == entity
+        assert row["request_key"] == f"mcd-api:{generation}:variant-op"
+        assert row["request_instance_uid"] == install.instance_uid
+        argv = row["command_str"].split("\x1f")
+        if task in {"cache-hard", "permissions-repair"}:
+            assert argv == [
+                sys.executable, "-I", "-m", "mcd_mautic_queue_provider.filesystem",
+                command, str(config), install.root, install.instance_uid,
+            ]
+        elif entity is None:
+            assert argv[-2:] == [command, "--no-interaction"]
+        else:
+            assert argv[-4:] == [command, "-i", str(entity), "--no-interaction"]
+        store.mark_manual_request_launched(row["id"], "fixture")
+        store.finish_manual_request(row["id"], "done")
+    _, receipt = service.request("GET", "/api/v1/agent/receipts/variant-op", headers=headers)
+    assert receipt["status"] == "succeeded"
+
+    invalid = {**body, "operation_id": "invalid-op", "idempotency_key": "invalid-key",
+               "input": {"task": task, "arguments": {"argv": ["sh"]}}}
+    assert service.request("POST", "/api/v1/agent/operations", body=invalid, headers=headers)[0] == 422
+
+
+@pytest.mark.parametrize(
+    ("operation", "handler", "relative"),
+    [
+        ("cache-hard", "_run_cache_hard_clear", "var/cache"),
+        ("permissions-repair", "_run_permissions_fix", "var/cache"),
+    ],
+)
+def test_queued_filesystem_operation_rebinds_before_mutation(monkeypatch, tmp_path, operation, handler, relative):
+    from types import SimpleNamespace
+
+    from mcd_mautic_queue_provider import filesystem
+
+    root = tmp_path / "mautic"
+    target = root / relative
+    target.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cfg = SimpleNamespace(
+        fs_permissions_guard_paths=[relative], fs_permissions_guard_fix_console_exec=False,
+        mautic_run_as_user="default-user",
+    )
+    install = SimpleNamespace(root=str(root), runtime="host", runtime_user="instance-user")
+    monkeypatch.setattr(filesystem, "load_config", lambda *a, **kw: cfg)
+    monkeypatch.setattr(filesystem, "load_cached_install", lambda *a, **kw: install)
+    monkeypatch.setattr(filesystem, "instance_maintenance_paused", lambda *a: False)
+    calls = []
+
+    def run(cfg, root, *, run_as_user):
+        calls.append((root, run_as_user))
+        return 0, "ok"
+
+    monkeypatch.setattr(f"mcd_agent.cli.{handler}", run)
+    command = [operation, str(tmp_path / "mcd.toml"), str(root), "bound-instance"]
+    target.symlink_to(outside, target_is_directory=True)
+    assert filesystem.main(command) == 2
+    assert calls == []
+    target.unlink()
+    target.mkdir()
+    assert filesystem.main(command) == 0
+    assert calls == [(str(root), "instance-user")]
+
+
 def test_optional_external_plugin_capabilities_and_authenticated_dispatch(monkeypatch, tmp_path):
     service = _service(tmp_path)
     token, _ = service.credentials.issue_credential(
