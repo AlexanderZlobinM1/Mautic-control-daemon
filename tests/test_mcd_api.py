@@ -520,7 +520,8 @@ def test_registration_acme_hook_uses_only_bound_mcc_challenge(monkeypatch, tmp_p
     assert calls == ["present", "status", "cleanup"]
 
 
-def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkeypatch, tmp_path):
+@pytest.mark.parametrize("state_backend", ["sqlite", "mysql_hybrid"])
+def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkeypatch, tmp_path, state_backend):
     from collections import deque
     from contextlib import closing
     from mcd_agent.daemon import TaskStore, _dispatch_manual_requests_for_root
@@ -528,6 +529,10 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
 
     service = _service(tmp_path)
     service.cfg.command_timeout_sec = 60
+    service.cfg.state_backend = state_backend
+    service.cfg.state_mysql_host = "localhost"
+    service.cfg.state_mysql_user = "root"
+    service.cfg.state_mysql_password = ""
     console = tmp_path / "mautic" / "bin" / "console"
     console.parent.mkdir(parents=True)
     console.touch()
@@ -610,16 +615,21 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
         ("permissions-repair", "permissions-repair", {}, None),
     ],
 )
-def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path, task, command, arguments, entity):
+@pytest.mark.parametrize("state_backend", ["sqlite", "mysql_hybrid"])
+def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path, task, command, arguments, entity, state_backend):
     from contextlib import closing
     import sys
 
     from mcd_agent import api_mautic_queue
     from mcd_agent.enrollment import EnrollmentResult
-    from mcd_scheduler_core.store import SQLiteTaskStore
+    from mcd_agent.daemon import TaskStore
 
     service = MCDAPIService(_config(tmp_path))
     service.cfg.command_timeout_sec = 60
+    service.cfg.state_backend = state_backend
+    service.cfg.state_mysql_host = "localhost"
+    service.cfg.state_mysql_user = "root"
+    service.cfg.state_mysql_password = ""
     config = tmp_path / "mcd.toml"
     config.touch()
     service.cfg.config_file_path = str(config)
@@ -658,7 +668,7 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
     }
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[0] == 202
     assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[1]["status"] == "queued"
-    with closing(SQLiteTaskStore(service.cfg.state_db_path)) as store:
+    with closing(TaskStore(service.cfg.state_db_path, service.cfg)) as store:
         row, = store.pending_manual_requests(install.root)
         assert row["entity_id"] == entity
         assert row["request_key"] == f"mcd-api:{generation}:variant-op"
@@ -682,6 +692,32 @@ def test_typed_mautic_task_variants_use_the_existing_queue(monkeypatch, tmp_path
     invalid = {**body, "operation_id": "invalid-op", "idempotency_key": "invalid-key",
                "input": {"task": task, "arguments": {"argv": ["sh"]}}}
     assert service.request("POST", "/api/v1/agent/operations", body=invalid, headers=headers)[0] == 422
+
+
+
+def test_hybrid_scheduler_with_usable_mysql_credentials_does_not_advertise_sqlite_queue(tmp_path):
+    service = _service(tmp_path)
+    service.cfg.state_backend = "mysql_hybrid"
+    service.cfg.state_mysql_host = "localhost"
+    service.cfg.state_mysql_user = "mcd"
+    service.cfg.state_mysql_password = "fixture-password"
+    token, _ = service.credentials.issue_credential(
+        host_uid=service.identity["host_uid"], capabilities=["capabilities", "mautic-task"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    _, capability = service.request("GET", "/api/v1/agent/capabilities", headers=headers)
+    assert capability["api_capabilities"]["mautic_tasks"] == []
+    assert capability["api_capabilities"]["run_all_tasks"] == []
+    assert all(item["operation"] != "mautic-task" for item in capability["operations"])
+    request = {
+        "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
+        "operation_id": "mysql-native-op", "idempotency_key": "mysql-native-key",
+        "scope": {"host_uid": service.identity["host_uid"], "instance_uid": "instance-0042"},
+        "input": {"task": "segments-update", "arguments": {}},
+    }
+    code, receipt = service.request("POST", "/api/v1/agent/operations", body=request, headers=headers)
+    assert code == 422 and receipt["error_code"] == "mautic_task_backend_unsupported"
+    assert not Path(service.cfg.state_db_path).exists()
 
 
 @pytest.mark.parametrize(

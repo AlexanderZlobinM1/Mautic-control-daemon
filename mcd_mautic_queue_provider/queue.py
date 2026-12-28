@@ -13,7 +13,7 @@ from mcd_scheduler_core.store import SQLiteTaskStore
 from mcd_agent.executor import build_mautic_exec_args
 from mcd_agent.maintenance_mode import instance_maintenance_paused
 from mcd_agent.mautic_local_context import load_cached_install
-from mcd_agent.state_backend import normalized_state_backend
+from mcd_agent.state_backend import mysql_state_enabled
 
 
 _TASKS = {
@@ -29,7 +29,9 @@ _FILESYSTEM_TASKS = {"cache-hard": "cache_hard", "permissions-repair": "permissi
 
 
 def available(cfg: Any) -> bool:
-    return normalized_state_backend(cfg) == "sqlite"
+    # A hybrid configuration with unusable credentials never enables the
+    # scheduler's MySQL mode. Temporary MySQL failures leave that mode enabled.
+    return not mysql_state_enabled(cfg)
 
 
 def _passive(cfg: Any) -> bool:
