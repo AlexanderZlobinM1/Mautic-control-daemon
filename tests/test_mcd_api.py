@@ -53,6 +53,37 @@ def _service(tmp_path: Path) -> MCDAPIService:
     )
 
 
+def test_registered_listener_does_not_hold_wal_between_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from mcd_agent.enrollment import EnrollmentResult
+
+    auth_path = tmp_path / "mcd-api-auth.db"
+    state_path = tmp_path / "mcd-state.db"
+    with closing(APICredentialStore(auth_path)) as store:
+        store.install_registration(
+            EnrollmentResult(
+                "registration", "fixture-host", "fixture-agent", 5,
+                "https://fixture-agent.example/api/v1/agent", "enrolled",
+                "https://mcc.example", "fixture-state", "fixture-catalog",
+            ), "fixture-inbound",
+        )
+        assert store.authenticate(token="fixture-inbound", host_uid="fixture-host", capability="health")
+        for suffix in ("-wal", "-shm"):
+            assert not auth_path.with_name(auth_path.name + suffix).exists()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            sequences = list(executor.map(
+                lambda _: registration_for_state(state_path, next_sequence=True)["sequence"], range(8)
+            ))
+        assert sorted(sequences) == list(range(1, 9))
+        assert store.registration()["sequence"] == 8
+        assert store.registration()["catalog_credential"] == "fixture-catalog"
+        for suffix in ("-wal", "-shm"):
+            assert not auth_path.with_name(auth_path.name + suffix).exists()
+
+
 def test_enrollment_issues_scoped_bearer_once_and_identity_is_bound(tmp_path: Path) -> None:
     service = _service(tmp_path)
     service.credentials.stage_enrollment_token(

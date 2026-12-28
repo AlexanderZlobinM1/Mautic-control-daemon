@@ -20,6 +20,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -129,7 +130,7 @@ def _safe_identity(cfg: Any) -> dict[str, Any]:
 
 
 class APICredentialStore:
-    """Keep local registration state in the agent's private state directory."""
+    """Keep local registration state without holding SQLite files open between operations."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
@@ -140,9 +141,17 @@ class APICredentialStore:
         finally:
             os.close(fd)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(
+        self._closed = False
+        self._uri = Path(self.path).absolute().as_uri() + "?mode=rw"
+        with self._connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._initialize(conn)
+
+    @staticmethod
+    def _initialize(conn: sqlite3.Connection) -> None:
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS api_credentials (
                 token_hash TEXT PRIMARY KEY,
@@ -154,7 +163,7 @@ class APICredentialStore:
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS enrollment_tokens (
                 token_hash TEXT PRIMARY KEY,
@@ -165,7 +174,7 @@ class APICredentialStore:
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             """CREATE TABLE IF NOT EXISTS api_registration (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 registration_id TEXT NOT NULL, host_uid TEXT NOT NULL,
@@ -175,23 +184,33 @@ class APICredentialStore:
                 catalog_credential TEXT NOT NULL DEFAULT ''
             )"""
         )
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(api_registration)")}
-            if "catalog_credential" not in columns:
-                self._conn.execute("ALTER TABLE api_registration ADD COLUMN catalog_credential TEXT NOT NULL DEFAULT ''")
-        self._conn.execute(
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(api_registration)")}
+        if "catalog_credential" not in columns:
+            conn.execute("ALTER TABLE api_registration ADD COLUMN catalog_credential TEXT NOT NULL DEFAULT ''")
+        conn.execute(
             """CREATE TABLE IF NOT EXISTS api_operation_keys (
                 generation INTEGER NOT NULL, idempotency_key TEXT NOT NULL,
                 operation_id TEXT NOT NULL,
                 PRIMARY KEY (generation, idempotency_key), UNIQUE (operation_id)
             )"""
         )
-        self._conn.commit()
+
+    @contextmanager
+    def _connection(self, *, write: bool = False):
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("API credential store is closed")
+            with closing(sqlite3.connect(self._uri, uri=True, timeout=5.0)) as conn:
+                if write:
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        yield conn
+                else:
+                    yield conn
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._closed = True
 
     @staticmethod
     def _hash(token: str) -> str:
@@ -207,17 +226,16 @@ class APICredentialStore:
     ) -> None:
         if len(token) < 24:
             raise ValueError("enrollment_token_too_short")
-        with self._lock:
-            self._conn.execute(
+        with self._connection(write=True) as conn:
+            conn.execute(
                 "INSERT OR REPLACE INTO enrollment_tokens(token_hash,registration_id,host_uid,expires_at,used_at) VALUES(?,?,?,?,NULL)",
                 (self._hash(token), registration_id, host_uid, float(expires_at)),
             )
-            self._conn.commit()
 
     def consume_enrollment_token(self, *, token: str, registration_id: str, host_uid: str) -> bool:
         now = time.time()
-        with self._lock:
-            row = self._conn.execute(
+        with self._connection(write=True) as conn:
+            row = conn.execute(
                 "SELECT token_hash,registration_id,host_uid,expires_at,used_at FROM enrollment_tokens WHERE token_hash=?",
                 (self._hash(token),),
             ).fetchone()
@@ -225,50 +243,49 @@ class APICredentialStore:
                 return False
             if row[1] != registration_id or row[2] != host_uid or row[4] is not None or float(row[3]) <= now:
                 return False
-            self._conn.execute("UPDATE enrollment_tokens SET used_at=? WHERE token_hash=?", (now, row[0]))
-            self._conn.commit()
+            conn.execute("UPDATE enrollment_tokens SET used_at=? WHERE token_hash=?", (now, row[0]))
             return True
 
     def issue_credential(self, *, host_uid: str, capabilities: list[str]) -> tuple[str, int]:
         token = secrets.token_urlsafe(48)
-        with self._lock:
-            row = self._conn.execute(
+        with self._connection(write=True) as conn:
+            row = conn.execute(
                 "SELECT COALESCE(MAX(generation),0) FROM api_credentials WHERE host_uid=?",
                 (host_uid,),
             ).fetchone()
             generation = int(row[0] or 0) + 1
-            self._conn.execute(
+            conn.execute(
                 "UPDATE api_credentials SET revoked_at=? WHERE host_uid=? AND revoked_at IS NULL",
                 (time.time(), host_uid),
             )
-            self._conn.execute(
+            conn.execute(
                 "INSERT INTO api_credentials(token_hash,host_uid,generation,capabilities_json,issued_at,revoked_at) VALUES(?,?,?,?,?,NULL)",
                 (self._hash(token), host_uid, generation, _canonical_json(sorted(set(capabilities))), time.time()),
             )
-            self._conn.commit()
         return token, generation
 
     def check_registration_generation(self, host_uid: str, generation: int) -> None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT host_uid,generation FROM api_registration WHERE singleton=1"
-            ).fetchone()
-            if row and row[0] != host_uid:
-                raise ValueError("registration_host_mismatch")
-            if row and int(row[1]) >= generation:
-                raise ValueError("registration_generation_stale")
+        with self._connection() as conn:
+            self._check_generation(conn, host_uid, generation)
+
+    @staticmethod
+    def _check_generation(conn: sqlite3.Connection, host_uid: str, generation: int) -> None:
+        row = conn.execute("SELECT host_uid,generation FROM api_registration WHERE singleton=1").fetchone()
+        if row and row[0] != host_uid:
+            raise ValueError("registration_host_mismatch")
+        if row and int(row[1]) >= generation:
+            raise ValueError("registration_generation_stale")
 
     def install_registration(self, result: EnrollmentResult, token: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            self.check_registration_generation(result.host_uid, result.generation)
-            self._conn.execute("UPDATE api_credentials SET revoked_at=? WHERE revoked_at IS NULL", (time.time(),))
-            self._conn.execute(
+        with self._connection(write=True) as conn:
+            self._check_generation(conn, result.host_uid, result.generation)
+            conn.execute("UPDATE api_credentials SET revoked_at=? WHERE revoked_at IS NULL", (time.time(),))
+            conn.execute(
                 "INSERT INTO api_credentials VALUES (?,?,?,?,?,NULL)",
                 (self._hash(token), result.host_uid, result.generation,
                  _canonical_json(sorted(_SUPPORTED_OPERATIONS)), time.time()),
             )
-            self._conn.execute(
+            conn.execute(
                 """INSERT OR REPLACE INTO api_registration (
                     singleton, registration_id, host_uid, agent_id, generation, api_url,
                     mcc_origin, state_credential, sequence, catalog_credential
@@ -278,16 +295,14 @@ class APICredentialStore:
             )
 
     def registration(self, *, next_sequence: bool = False) -> dict[str, Any] | None:
-        with self._lock, self._conn:
+        with self._connection(write=next_sequence) as conn:
             if next_sequence:
-                self._conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
-            cur = self._conn.execute("SELECT * FROM api_registration WHERE singleton=1")
-            row = cur.fetchone()
-            return dict(zip((field[0] for field in cur.description), row)) if row else None
+                conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
+            return _read_registration_row(conn)
 
     def claim_operation_key(self, generation: int, key: str, operation_id: str) -> bool:
-        with self._lock, self._conn:
-            cur = self._conn.execute(
+        with self._connection(write=True) as conn:
+            cur = conn.execute(
                 "INSERT OR IGNORE INTO api_operation_keys VALUES (?,?,?)",
                 (generation, key, operation_id),
             )
@@ -296,8 +311,8 @@ class APICredentialStore:
     def authenticate(self, *, token: str, host_uid: str, capability: str | None = None) -> dict[str, Any] | None:
         if not token:
             return None
-        with self._lock:
-            row = self._conn.execute(
+        with self._connection() as conn:
+            row = conn.execute(
                 "SELECT host_uid,generation,capabilities_json,issued_at FROM api_credentials WHERE token_hash=? AND revoked_at IS NULL",
                 (self._hash(token),),
             ).fetchone()
@@ -317,26 +332,27 @@ class APICredentialStore:
         }
 
 
+def _read_registration_row(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    cur = conn.execute("SELECT * FROM api_registration WHERE singleton=1")
+    row = cur.fetchone()
+    return dict(zip((field[0] for field in cur.description), row)) if row else None
+
+
 def registration_for_state(state_db_path: str | Path | None, *, next_sequence: bool = False) -> dict[str, Any] | None:
     if not state_db_path:
         return None
     path = Path(state_db_path).resolve().parent / "mcd-api-auth.db"
     if not path.is_file():
         return None
-    if not next_sequence:
-        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
-        try:
-            conn.row_factory = sqlite3.Row
-            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_registration'").fetchone()
-            row = conn.execute("SELECT * FROM api_registration WHERE singleton=1").fetchone() if exists else None
-            return dict(row) if row else None
-        finally:
-            conn.close()
-    store = APICredentialStore(path)
-    try:
-        return store.registration(next_sequence=next_sequence)
-    finally:
-        store.close()
+    uri = path.as_uri() + ("?mode=rw" if next_sequence else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_registration'").fetchone()
+        if not exists:
+            return None
+        with conn:
+            if next_sequence:
+                conn.execute("UPDATE api_registration SET sequence=sequence+1 WHERE singleton=1")
+            return _read_registration_row(conn)
 
 
 def post_registration_message(
