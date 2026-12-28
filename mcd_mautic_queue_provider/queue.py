@@ -3,6 +3,7 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any, Mapping
 
 from mcd_scheduler_core import sqlite_lifecycle
@@ -17,15 +18,22 @@ from mcd_agent.state_backend import normalized_state_backend
 
 _TASKS = {
     "segments-update": ("segments:update", "segment", "segment_id"),
+    "campaigns-update": ("campaigns:update", "campaign_rebuild", "campaign_id"),
     "campaigns-rebuild": ("campaigns:rebuild", "campaign_rebuild", "campaign_id"),
     "campaign-trigger": ("campaign:trigger", "campaign_trigger", "campaign_id"),
+    "import": ("import", "import", "import_id"),
     "cache-clear": ("cache:clear", "cache_clear", None),
     "cache-warm": ("cache:warmup", "cache_warm", None),
 }
+_FILESYSTEM_TASKS = {"cache-hard": "cache_hard", "permissions-repair": "permissions_fix"}
 
 
 def available(cfg: Any) -> bool:
     return normalized_state_backend(cfg) == "sqlite"
+
+
+def supported_tasks() -> list[str]:
+    return sorted(_TASKS.keys() | _FILESYSTEM_TASKS.keys())
 
 
 def request_key(receipt: Mapping[str, Any]) -> str:
@@ -36,35 +44,50 @@ def enqueue(cfg: Any, instance_uid: str, payload: Mapping[str, Any], key: str) -
     if not available(cfg):
         raise ValueError("mautic_task_backend_unsupported")
     task = payload.get("task")
-    if not isinstance(task, str) or task not in _TASKS:
+    if not isinstance(task, str) or (task not in _TASKS and task not in _FILESYSTEM_TASKS):
         raise ValueError("mcd_task_not_supported")
-    command, task_type, argument = _TASKS[task]
+    filesystem = task in _FILESYSTEM_TASKS
+    command, task_type, argument = (None, _FILESYSTEM_TASKS[task], None) if filesystem else _TASKS[task]
     arguments = payload.get("arguments", {})
-    if not isinstance(arguments, dict) or set(arguments) != ({argument} if argument else set()):
+    if not isinstance(arguments, dict) or set(arguments) - ({argument} if argument else set()):
         raise ValueError("mcd_task_arguments_invalid")
-    entity_id = arguments[argument] if argument else None
-    if argument and (type(entity_id) is not int or not 1 <= entity_id <= 2**63 - 1):
+    entity_id = arguments.get(argument) if argument else None
+    if arguments and (type(entity_id) is not int or not 1 <= entity_id <= 2**63 - 1):
         raise ValueError("mcd_task_arguments_invalid")
     try:
         install = load_cached_install(cfg, instance_uid=instance_uid)
     except (OSError, sqlite3.Error, ValueError):
         raise ValueError("mautic_task_instance_unavailable") from None
     root = Path(install.root)
-    if str(install.runtime or "host") != "host" or not root.is_absolute() or str(root.resolve()) != str(root):
+    if (
+        str(install.runtime or "host") != "host"
+        or not root.is_absolute()
+        or root == Path("/")
+        or root.resolve() != root
+    ):
         raise ValueError("mautic_task_runtime_unavailable")
     if instance_maintenance_paused(cfg, str(root)):
         raise ValueError("instance_maintenance_admission_blocked")
     if str(getattr(cfg, "profile_name", "") or "").strip().lower() == "passive":
         raise ValueError("passive_profile_user_dispatch_disabled")
-    php = install.runtime_php_bin or getattr(cfg, "php_bin", "")
-    user = install.runtime_user or getattr(cfg, "mautic_run_as_user", "")
-    console = Path(install.console_path)
-    if not Path(php).is_absolute() or not user or not console.is_absolute():
-        raise ValueError("mautic_task_runtime_unavailable")
-    argv = build_mautic_exec_args(
-        php_bin=php, root=str(root), command=command, instance_id=entity_id,
-        run_as_user=user, console_path=str(console),
-    )
+    if filesystem:
+        cfg_path = Path(str(cfg.config_file_path or ""))
+        if not cfg_path.is_file():
+            raise ValueError("mautic_task_runtime_unavailable")
+        argv = [
+            sys.executable, "-I", "-m", "mcd_mautic_queue_provider.filesystem",
+            task, str(cfg_path.resolve()), str(root), install.instance_uid,
+        ]
+    else:
+        php = install.runtime_php_bin or getattr(cfg, "php_bin", "")
+        user = install.runtime_user or getattr(cfg, "mautic_run_as_user", "")
+        console = Path(install.console_path)
+        if not Path(php).is_absolute() or not user or not console.is_absolute():
+            raise ValueError("mautic_task_runtime_unavailable")
+        argv = build_mautic_exec_args(
+            php_bin=php, root=str(root), command=command, instance_id=entity_id,
+            run_as_user=user, console_path=str(console),
+        )
     if any(COMMAND_SEPARATOR in arg or "\x00" in arg for arg in argv):
         raise ValueError("mautic_task_runtime_unavailable")
     with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
