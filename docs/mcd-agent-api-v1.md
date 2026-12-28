@@ -228,10 +228,15 @@ registration and locally ready filesystem component. To enable these scopes
 on an existing full controller credential, the registered MCC controller
 explicitly calls `POST /api/v1/agent/plugin-access` with
 `{schema:"mcd-agent-plugin-access-request-v1",host_uid,agent_id,generation}`.
-The agent requires the active binding and an existing catalog credential. It
-returns `200` with `{schema:"mcd-agent-plugin-access-v1",status:"enabled",host_uid,agent_id,generation,operations}`.
-Repeating the same request returns the same grant. The registration, token
-and sequence stay intact. A limited credential cannot grant these scopes.
+The active binding is required. For a registration without a catalog credential,
+MCC may supply a new distinct `catalog_credential` in the authenticated request.
+MCD stores it only if the binding has none and returns `200` with
+`{schema:"mcd-agent-plugin-access-v1",status:"enabled",host_uid,agent_id,generation,operations,catalog_credential_sha256}`.
+MCC records the acknowledged SHA-256 for the same active registration, and the
+response contains only the credential hash. Repeating the request keeps the
+first credential and returns the same grant even if a different candidate was
+supplied. The registration, API bearer, state credential and sequence stay
+intact. A limited credential cannot grant these scopes.
 
 Install, update and reinstall accept `input.plugin_uid`, `package_uid`,
 `plugin_package`, `target_version` and `manifest_sha256`. The outer

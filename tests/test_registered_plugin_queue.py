@@ -200,7 +200,8 @@ def test_explicit_plugin_grant_preserves_existing_registration_and_rejects_limit
     status, receipt = service.request("POST", path, headers=headers, body=body)
     assert status == 200
     assert receipt == {**body, "schema": "mcd-agent-plugin-access-v1", "status": "enabled",
-                       "operations": sorted(api_plugin_queue.OPERATIONS)}
+                       "operations": sorted(api_plugin_queue.OPERATIONS),
+                       "catalog_credential_sha256": hashlib.sha256(b"fixture-catalog").hexdigest()}
     assert service.request("POST", path, headers=headers, body=body) == (200, receipt)
     assert service.credentials.registration() == binding
     after = service.credentials.authenticate(token="fixture-inbound", host_uid=result.host_uid)
@@ -211,6 +212,35 @@ def test_explicit_plugin_grant_preserves_existing_registration_and_rejects_limit
     with pytest.raises(APIError, match="plugin_access_requires_registered_controller"):
         service.request("POST", path, headers={"Authorization": f"Bearer {limited}"},
                         body={**body, "generation": new_generation})
+
+
+def test_existing_registration_can_accept_first_catalog_credential_without_rotation(monkeypatch, tmp_path):
+    from mcd_agent import api
+
+    service = MCDAPIService(_config(tmp_path))
+    state_token, inbound_token, first_catalog_token = "s" * 64, "i" * 64, "c" * 64
+    with monkeypatch.context() as fixture:
+        fixture.setattr(api, "_SUPPORTED_OPERATIONS", api._BASE_OPERATIONS)
+        service.credentials.install_registration(EnrollmentResult(
+            "registration", "fixture-host", "fixture-agent", 5,
+            "https://fixture-agent.example/api/v1/agent", "enrolled", "https://mcc.example", state_token,
+        ), inbound_token)
+    binding = service.credentials.registration(next_sequence=True)
+    body = {"schema": "mcd-agent-plugin-access-request-v1", "host_uid": "fixture-host",
+            "agent_id": "fixture-agent", "generation": 5}
+    headers, path = {"Authorization": f"Bearer {inbound_token}"}, "/api/v1/agent/plugin-access"
+    with pytest.raises(APIError, match="plugin_catalog_registration_unavailable"):
+        service.request("POST", path, headers=headers, body=body)
+    for token in (state_token, inbound_token):
+        with pytest.raises(APIError, match="plugin_catalog_credential_not_distinct"):
+            service.request("POST", path, headers=headers, body={**body, "catalog_credential": token})
+    assert service.credentials.registration() == binding
+    resp = service.request("POST", path, headers=headers, body={**body, "catalog_credential": first_catalog_token})
+    assert resp[0] == 200 and resp[1]["catalog_credential_sha256"] == hashlib.sha256(first_catalog_token.encode()).hexdigest()
+    assert first_catalog_token not in json.dumps(resp)
+    assert service.request("POST", path, headers=headers, body={**body, "catalog_credential": "d" * 64}) == resp
+    assert service.request("POST", path, headers=headers, body=body) == resp
+    assert service.credentials.registration() == {**binding, "catalog_credential": first_catalog_token}
 
 
 def test_durable_plugin_mutations_do_not_replay_even_with_unlimited_scheduler_retries():

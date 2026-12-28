@@ -296,15 +296,15 @@ class APICredentialStore:
                  result.api_url, result.mcc_origin, result.state_credential, result.catalog_credential),
             )
 
-    def enable_registered_plugin_operations(self, *, host_uid: str, agent_id: str, generation: int) -> None:
+    def enable_registered_plugin_operations(
+        self, *, host_uid: str, agent_id: str, generation: int, catalog_credential: str | None,
+    ) -> str:
         with self._connection(write=True) as conn:
             registration = _read_registration_row(conn)
             if not registration or (host_uid, agent_id, generation) != (
                 registration["host_uid"], registration["agent_id"], registration["generation"],
             ):
                 raise APIError("registration_generation_mismatch", status=409)
-            if not registration.get("catalog_credential"):
-                raise APIError("plugin_catalog_registration_unavailable", status=409)
             rows = conn.execute(
                 """SELECT token_hash,capabilities_json FROM api_credentials
                    WHERE host_uid=? AND generation=? AND revoked_at IS NULL""", (host_uid, generation),
@@ -315,11 +315,21 @@ class APICredentialStore:
             scopes = set(json.loads(value))
             if not _BASE_OPERATIONS.issubset(scopes):
                 raise APIError("plugin_access_requires_registered_controller", status=403)
+            active_credential = registration.get("catalog_credential")
+            if not active_credential:
+                if not catalog_credential:
+                    raise APIError("plugin_catalog_registration_unavailable", status=409)
+                if (hmac.compare_digest(self._hash(catalog_credential), token_hash)
+                        or hmac.compare_digest(catalog_credential, registration["state_credential"])):
+                    raise APIError("plugin_catalog_credential_not_distinct", status=409)
+                conn.execute("UPDATE api_registration SET catalog_credential=? WHERE singleton=1", (catalog_credential,))
+                active_credential = catalog_credential
             if not api_plugin_queue.OPERATIONS.issubset(scopes):
                 conn.execute(
                     "UPDATE api_credentials SET capabilities_json=? WHERE token_hash=?",
                     (_canonical_json(sorted(scopes | api_plugin_queue.OPERATIONS)), token_hash),
                 )
+            return self._hash(active_credential)
 
     def registration(self, *, next_sequence: bool = False) -> dict[str, Any] | None:
         with self._connection(write=next_sequence) as conn:
@@ -985,20 +995,26 @@ class MCDAPIService:
         auth = self._auth(headers)
         if not _BASE_OPERATIONS.issubset(auth["capabilities"]):
             raise APIError("plugin_access_requires_registered_controller", status=403)
-        if (set(body) != {"schema", "host_uid", "agent_id", "generation"}
+        fields = {"schema", "host_uid", "agent_id", "generation"}
+        if (not fields <= body.keys() or body.keys() - (fields | {"catalog_credential"})
                 or body["schema"] != "mcd-agent-plugin-access-request-v1"
                 or type(body["generation"]) is not int or body["generation"] < 1):
             raise APIError("plugin_access_request_invalid")
+        catalog_credential = body.get("catalog_credential")
+        if "catalog_credential" in body and (not isinstance(catalog_credential, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", catalog_credential)):
+            raise APIError("plugin_catalog_credential_invalid")
         host_uid = _as_text(body["host_uid"], field="host_uid")
         agent_id = _as_text(body["agent_id"], field="agent_id")
         if host_uid != auth["host_uid"] or body["generation"] != auth["generation"]:
             raise APIError("registration_generation_mismatch", status=409)
-        self.credentials.enable_registered_plugin_operations(
+        digest = self.credentials.enable_registered_plugin_operations(
             host_uid=host_uid, agent_id=agent_id, generation=auth["generation"],
+            catalog_credential=catalog_credential,
         )
         return {"schema": "mcd-agent-plugin-access-v1", "status": "enabled", "host_uid": host_uid,
                 "agent_id": agent_id, "generation": auth["generation"],
-                "operations": sorted(api_plugin_queue.OPERATIONS)}
+                "operations": sorted(api_plugin_queue.OPERATIONS), "catalog_credential_sha256": digest}
 
     def request(self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: Any = None) -> tuple[int, dict[str, Any]]:
         headers = headers or {}
