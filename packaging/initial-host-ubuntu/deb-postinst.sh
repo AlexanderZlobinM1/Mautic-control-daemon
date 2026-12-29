@@ -13,6 +13,13 @@ owner_file=$root/etc/runtime-update-owner
 install -d -m 0700 /run/mcd-initial-host
 exec 9>/run/mcd-initial-host/install.lock
 flock -n 9
+if [ "${MCD_APT_ADOPT_CURRENT:-}" = 1 ]; then
+    /usr/bin/python3 -I /usr/lib/mcd-runtime-updater/mcd_runtime_apt.py \
+        --verify-adoption "$target" "$archive_sha" "$manifest_sha"
+    systemctl is-active --quiet mcd.service
+    "$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json
+    exit 0
+fi
 if [ ! -e "$root" ] && [ ! -L "$root" ]; then
     /usr/bin/python3 -I "$bridge" --install-dir "$root" \
         --archive "$payload/runtime.tar.gz" --initialize-from-config "$payload/initial-mcd.toml" \
@@ -41,10 +48,14 @@ PY
         :
     elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
         /usr/bin/mcd-runtime-updater --recover-pending
+        set --
+        if [ -n "${MCD_APT_BACKUP_LEASE_OWNER:-}" ]; then
+            set -- "--backup-lease-owner" "$MCD_APT_BACKUP_LEASE_OWNER"
+        fi
         /usr/bin/python3 -I "$bridge" --install-dir "$root" \
             --archive "$payload/runtime.tar.gz" --expected-target "$target" \
             --expected-archive-sha256 "$archive_sha" --expected-manifest-sha256 "$manifest_sha" \
-            --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --json
+            --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --json "$@"
     else
         echo 'Installed MCD runtime does not match this package and APT does not own it' >&2
         exit 1

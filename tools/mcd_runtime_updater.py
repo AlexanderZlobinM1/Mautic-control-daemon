@@ -164,7 +164,7 @@ def _catalog_request(opener, registration, current: str, transport: str, headers
                                  current=current, transport=transport)
 
 
-def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
+def run(install_dir: Path, bridge, opener, *, generation: int | None = None) -> dict[str, Any]:
     owner_path = install_dir / "etc" / "runtime-update-owner"
     transport = owner_path.read_text(encoding="utf-8").strip() if owner_path.is_file() else "https"
     if transport not in {"https", "apt"}:
@@ -178,6 +178,8 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
             return {"status": "deferred", "reason": "backup_in_progress"}
         except bridge.ActivationBusy:
             return {"status": "deferred", "reason": "activation_lease_busy"}
+        except apt.AptBusy:
+            return {"status": "deferred", "reason": "apt_busy"}
         except apt.AptUpdateError as exc:
             raise CatalogError(str(exc)) from exc
         if recovered is not None:
@@ -185,7 +187,8 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
     runtime = bridge._runtime_config_snapshot(config).get("runtime", {})
     if not isinstance(runtime, dict):
         raise CatalogError("runtime_catalog_update_config_invalid")
-    if runtime.get("mcd_auto_update_enabled", True) is not True or runtime.get("mcd_update_policy") == "off":
+    if (runtime.get("mcd_update_policy") == "off"
+            or (generation is None and runtime.get("mcd_auto_update_enabled", True) is not True)):
         return {"status": "disabled"}
     current = json.loads((install_dir / "runtime" / bridge.MANIFEST_NAME).read_text())["version"]
     if not isinstance(current, str) or not _VERSION.fullmatch(current):
@@ -194,6 +197,8 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
     registration = _read_registration(state_path)
     if registration is None:
         return {"status": "disabled", "reason": "runtime_catalog_registration_required"}
+    if generation is not None and registration["generation"] != generation:
+        raise CatalogError("runtime_catalog_registration_changed")
     headers = {
         "Authorization": f"Bearer {registration['catalog_credential']}",
         "User-Agent": f"mcd-agent/{current} corporate-managed/1.0",
@@ -209,16 +214,20 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
                     and _catalog_request(opener, registration, current, transport, headers) == artifact)
 
         try:
-            return apt.apply(install_dir, bridge, config, current, artifact["target"], admitted)
+            return {"previous_version": current, **apt.apply(install_dir, bridge, config, current, artifact["target"], admitted)}
         except bridge.BackupInProgress:
             return {"status": "deferred", "reason": "backup_in_progress", "version": current}
         except bridge.ActivationBusy:
             return {"status": "deferred", "reason": "activation_lease_busy", "version": current}
+        except apt.AptBusy:
+            return {"status": "deferred", "reason": "apt_busy"}
         except apt.AptUpdateError as exc:
             raise CatalogError(str(exc)) from exc
     archive = _download(opener, artifact, headers, install_dir / "var" / "updates" / "catalog")
     if _read_registration(state_path) != registration:
         raise CatalogError("runtime_catalog_registration_changed")
+    if owner_path.is_file() and owner_path.read_text(encoding="utf-8").strip() != "https":
+        raise CatalogError("runtime_update_owner_changed")
     args = bridge._parser().parse_args([
         "--install-dir", str(install_dir), "--config", str(config), "--archive", str(archive),
         "--expected-target", artifact["target"], "--expected-archive-sha256", artifact["sha256"],
@@ -237,14 +246,37 @@ def run(install_dir: Path, bridge, opener) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install-dir", type=Path, default=Path("/opt/mcd"))
+    parser.add_argument("--operation-id")
+    parser.add_argument("--registration-generation", type=int)
+    parser.add_argument("--adopt-apt", action="store_true", help="Adopt an already active, byte-identical standalone runtime during recovery")
     parser.add_argument("--recover-pending", action="store_true", help="Recover a local activation without contacting MCC")
     options = parser.parse_args(argv)
+    if options.adopt_apt and (os.geteuid() != 0 or options.recover_pending or options.operation_id
+                              or options.registration_generation is not None):
+        parser.error("APT recovery adoption requires a separate local root invocation")
+    if options.operation_id and (options.registration_generation is None or options.registration_generation < 1
+                                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", options.operation_id)):
+        parser.error("invalid registered update operation")
     bridge = _load_bridge()
     install_dir = options.install_dir.resolve()
     if options.recover_pending:
         return bridge.main(["--install-dir", str(install_dir), "--recover-pending"])
     try:
-        result = run(install_dir, bridge, request.build_opener(_NoRedirect()))
+        if options.adopt_apt:
+            apt = _load_tool("mcd_runtime_apt.py")
+            try:
+                result = apt.adopt(install_dir, bridge, install_dir / "etc/mcd.toml")
+            except bridge.BackupInProgress:
+                result = {"status": "deferred", "reason": "backup_in_progress"}
+            except bridge.ActivationBusy:
+                result = {"status": "deferred", "reason": "activation_lease_busy"}
+            except apt.AptBusy:
+                result = {"status": "deferred", "reason": "apt_busy"}
+            except apt.AptUpdateError as exc:
+                raise CatalogError(str(exc)) from exc
+        else:
+            result = run(install_dir, bridge, request.build_opener(_NoRedirect()),
+                         generation=options.registration_generation)
     except CatalogError as exc:
         result = {"status": "failed", "reason": str(exc)}
     except error.HTTPError as exc:
@@ -252,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
         exc.close()
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         result = {"status": "failed", "reason": type(exc).__name__}
+    if options.operation_id:
+        result["operation_id"] = options.operation_id
     print(json.dumps(result, sort_keys=True))
     return 1 if result["status"] in {"failed", "rolled_back"} else 0
 

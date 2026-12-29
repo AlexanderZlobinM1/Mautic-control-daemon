@@ -17057,7 +17057,7 @@ def _monitor_running(
                 # and races the next FIFO item; the next poll/reconciliation
                 # owns any deliberate retry decision.  Explicit retry calls
                 # still pass through _respawn_task's per-instance singleton.
-                if rc != 0 and not lock_busy and task.task_type not in {"import", "apt_upgrade"}:
+                if rc != 0 and not lock_busy and task.task_type not in {"import", "apt_upgrade", "mcd_runtime_update"}:
                     logging.warning("[%s] %s entity=%s failed rc=%s", task.root, task.task_type, task.entity_id, rc)
                     retry_max = _effective_task_retry_max(config, task)
                     retry_enabled = (retry_max <= 0) or (retry_max > 1)
@@ -17219,7 +17219,7 @@ def _monitor_running(
         # hours.  It is never killed or implicitly retried by the generic
         # scheduler; its terminal receipt or explicit operator retry owns the
         # outcome.
-        if task.task_type == "apt_upgrade":
+        if task.task_type in {"apt_upgrade", "mcd_runtime_update"}:
             timeout_threshold = None
         if alive and (timeout_threshold is None or elapsed <= timeout_threshold):
             _segment_runtime_marker_write(store, task, status="running", now_ts=now)
@@ -17520,11 +17520,10 @@ def _dispatch_host_manual_requests(
 ) -> None:
     """Dispatch explicit host operations without requiring a Mautic instance.
 
-    The queue is durable and FIFO.  Only the narrow APT job contract is
-    accepted here; arbitrary commands stored in TaskStore are rejected before
-    process creation.
+    Both OS APT and registered runtime updates use the durable host FIFO.
     """
 
+    from mcd_agent import api_runtime_update
     from mcd_agent.apt_jobs import (
         host_task_root as apt_job_host_task_root,
         output_paths as apt_job_output_paths,
@@ -17537,12 +17536,15 @@ def _dispatch_host_manual_requests(
         req_id = int(row["id"])
         task_type = str(row["task_type"] or "").strip().lower()
         args = [value for value in str(row["command_str"] or "").split(_CMD_SEP) if value]
-        if task_type != "apt_upgrade" or "apt-upgrade" not in args:
-            store.finish_manual_request(req_id, "failed", "invalid_host_request_payload")
-            continue
         try:
             operation_index = args.index("--operation-id")
             operation_id = validate_apt_operation_id(args[operation_index + 1])
+            if task_type == api_runtime_update.TASK_TYPE:
+                generation = int(args[args.index("--registration-generation") + 1])
+                if generation < 1 or args != api_runtime_update.command(operation_id, generation):
+                    raise ValueError("invalid runtime update payload")
+            elif task_type != "apt_upgrade" or "apt-upgrade" not in args:
+                raise ValueError("invalid host request payload")
         except (ValueError, IndexError):
             store.finish_manual_request(req_id, "failed", "apt_operation_id_missing")
             continue
@@ -17553,7 +17555,7 @@ def _dispatch_host_manual_requests(
             store=store,
             running=running,
             root=root,
-            task_type="apt_upgrade",
+            task_type=task_type,
             entity_id=None,
             args=args,
             timeout_sec=int(row["timeout_sec"] or max(6 * 60 * 60, config.command_timeout_sec)),
@@ -17568,7 +17570,7 @@ def _dispatch_host_manual_requests(
             # Busy/update-fenced work remains queued; it is never converted to
             # a false failure merely because the slot is unavailable now.
             return
-        store.mark_manual_request_launched(req_id, _task_key(root, "apt_upgrade", None))
+        store.mark_manual_request_launched(req_id, _task_key(root, task_type, None))
         return
 
 

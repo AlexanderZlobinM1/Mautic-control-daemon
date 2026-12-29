@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import api_mautic_queue, api_plugin_queue
+from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
@@ -61,8 +61,8 @@ _BASE_OPERATIONS = {
     "mautic-task",
     "operation-support",
 }
-_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS
-_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"}
+_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | {api_runtime_update.OPERATION}
+_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task", api_runtime_update.OPERATION}
 
 
 class APIError(ValueError):
@@ -558,6 +558,18 @@ class APIReceiptStore:
                     result["status"] = terminal = "failed"
                 if terminal == "failed":
                     result["error_code"] = error_code
+        if operation == api_runtime_update.OPERATION:
+            outcome = api_runtime_update.result(self.state_db_path, receipt["operation_id"])
+            if outcome:
+                result["result"] = outcome
+                if status == "lost" and outcome["outcome"] in {"updated", "up_to_date", "disabled", "deferred"}:
+                    # Activation can restart this monitor before it sees the
+                    # updater's exit. The same operation's typed result is durable.
+                    result["status"] = terminal = "succeeded"
+            if (not outcome or outcome["outcome"] in {"failed", "rolled_back"}) and terminal == "succeeded":
+                result["status"] = terminal = "failed"
+            if terminal != "succeeded":
+                result["error_code"] = "runtime_update_failed"
         if terminal != "succeeded" and "error_code" not in result:
             result["error_code"] = {
                 "skipped": "mautic_task_admission_rejected", "lost": "mautic_task_process_lost",
@@ -664,7 +676,7 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan", "mautic-task", "external-plugin"} | api_plugin_queue.MUTATIONS.keys()
+        mutating = {"instances-rescan", "mautic-task", "external-plugin", api_runtime_update.OPERATION} | api_plugin_queue.MUTATIONS.keys()
         operations_enabled = _SUPPORTED_OPERATIONS
         external = external_component_capability_projection(self.cfg, refresh=False, repair_cache=False)
         plugins = [{"identity": item["identity"], "operations": item["operations"]}
@@ -674,6 +686,10 @@ class MCDAPIService:
             operations_enabled = operations_enabled - {"external-plugin"}
         api_capabilities = api_mautic_queue.capability(self.cfg)
         registration = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
+        if api_runtime_update.available(self.cfg, registration):
+            api_capabilities["host_operations"] = [api_runtime_update.OPERATION]
+        else:
+            operations_enabled = operations_enabled - {api_runtime_update.OPERATION}
         plugin_operations = api_plugin_queue.capabilities(self.cfg, registration, external)
         api_capabilities["plugin_operations"] = plugin_operations
         operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
@@ -868,7 +884,16 @@ class MCDAPIService:
         operation = _as_text(request.get("operation"), field="operation", max_length=128)
         if operation not in _SUPPORTED_OPERATIONS:
             raise APIError("unsupported_operation", status=422)
-        auth = {"generation": 0} if local else self._auth(headers, operation)
+        if operation == api_runtime_update.OPERATION:
+            if local:
+                raise APIError("runtime_update_requires_registered_controller", status=403)
+            auth = self._auth(headers)
+            registration = self.credentials.registration()
+            if (not registration or auth["generation"] != registration["generation"]
+                    or auth["host_uid"] != registration["host_uid"]):
+                raise APIError("runtime_update_requires_registered_controller", status=403)
+        else:
+            auth = {"generation": 0} if local else self._auth(headers, operation)
         operation_id = _as_text(request.get("operation_id"), field="operation_id")
         if not _ID_RE.fullmatch(operation_id):
             raise APIError("operation_id_invalid")
@@ -977,6 +1002,9 @@ class MCDAPIService:
         try:
             if receipt["operation"] == "mautic-task":
                 api_mautic_queue.enqueue(self.cfg, receipt["instance_uid"], value, api_mautic_queue.request_key(receipt))
+            elif receipt["operation"] == api_runtime_update.OPERATION:
+                api_runtime_update.enqueue(self.cfg, receipt, api_mautic_queue.request_key(receipt),
+                                           self.credentials.registration())
             else:
                 registered = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
                 api_plugin_queue.enqueue(self.cfg, receipt, value, pins, registered)

@@ -983,8 +983,34 @@ def _slug(value: Any, fallback: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value or "").strip()).strip("-") or fallback
 
 
+def _backup_lease_held_by(path: Path, owner_pid: int) -> bool:
+    """Verify the updater still holds this exact exclusive flock during postinst."""
+    try:
+        proc = Path("/proc") / str(owner_pid)
+        expected = path.stat()
+        if owner_pid < 2 or proc.stat().st_uid != 0:
+            return False
+        for fd in (proc / "fd").iterdir():
+            try:
+                current = fd.stat()
+                if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+                    continue
+                info = (proc / "fdinfo" / fd.name).read_text()
+            except FileNotFoundError:
+                continue
+            if any(line.startswith("lock:") and line.split()[2:6] == [
+                "FLOCK", "ADVISORY", "WRITE", str(owner_pid),
+            ] for line in info.splitlines()):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 @contextmanager
-def _backup_activation_guard(install_dir: Path, config: Path) -> Iterator[None]:
+def _backup_activation_guard(
+    install_dir: Path, config: Path, *, owner_pid: int | None = None,
+) -> Iterator[None]:
     """Hold the backup provider's own leases until the package switch ends."""
     if fcntl is None:
         raise BridgeError("POSIX flock is required for the backup activation guard")
@@ -1011,6 +1037,10 @@ def _backup_activation_guard(install_dir: Path, config: Path) -> Iterator[None]:
         )
     with ExitStack() as locks:
         for path in lock_paths:
+            if owner_pid is not None:
+                if not _backup_lease_held_by(path, owner_pid):
+                    raise BackupInProgress("MCD update deferred: inherited backup lease is missing")
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = locks.enter_context(path.open("a+", encoding="utf-8"))
             try:
@@ -1717,7 +1747,11 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         with ExitStack() as activation:
             try:
                 if not args.sandbox:
-                    activation.enter_context(_backup_activation_guard(install_dir, config))
+                    owner_pid = getattr(args, "backup_lease_owner", None)
+                    if owner_pid is None:
+                        activation.enter_context(_backup_activation_guard(install_dir, config))
+                    else:
+                        activation.enter_context(_backup_activation_guard(install_dir, config, owner_pid=owner_pid))
                 barrier_created = activation.enter_context(_scheduler_barrier(install_dir, durable=durable_recovery))
             except (OSError, BridgeError):
                 shutil.rmtree(stage, ignore_errors=True)
@@ -1992,6 +2026,7 @@ def initialize_runtime(args: argparse.Namespace) -> dict[str, Any]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install-dir", default="/opt/mcd")
+    parser.add_argument("--backup-lease-owner", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--archive", help="Locally transported runtime-only archive")
     parser.add_argument("--config")
     parser.add_argument("--expected-archive-sha256")

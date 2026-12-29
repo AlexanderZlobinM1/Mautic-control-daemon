@@ -69,6 +69,9 @@ def stage(args: argparse.Namespace) -> dict[str, str]:
         "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
         f"Depends: python3-venv, systemd, mcd-registration-nginx-debian (>= {registration_min_version}), "
         f"mcd-runtime-updater (>= {updater_version})\n"
+        "X-MCD-Apt-Activation: backup-lease-v1\n"
+        f"X-MCD-Runtime-Archive-SHA256: {args.runtime_sha256}\n"
+        f"X-MCD-Runtime-Manifest-SHA256: {args.manifest_sha256}\n"
         "Description: MCD first installation and scheduler service\n",
     )
     replacements = {
@@ -122,7 +125,7 @@ def stage_updater(output: Path, version: str) -> None:
         "Package: mcd-runtime-updater\n"
         f"Version: {version}\nArchitecture: all\n"
         "Section: admin\nPriority: optional\nMaintainer: MCD Operations\n"
-        "Depends: python3, python3 (>= 3.11) | python3-tomli, systemd\n"
+        "Depends: python3, python3 (>= 3.11) | python3-tomli, systemd, unattended-upgrades\n"
         "Description: MCD runtime update and interrupted activation recovery\n",
     )
     postinst = control / "postinst"
@@ -134,6 +137,8 @@ def stage_updater(output: Path, version: str) -> None:
         target = scripts / filename
         shutil.copyfile(ROOT / "tools" / filename, target)
         target.chmod(0o755)
+    (scripts / "runtime-update-api-v1").write_text("runtime-update\n")
+    (scripts / "runtime-apt-adoption-v1").write_text("mcd-runtime-apt-adoption-v1\n")
     bin_dir = output / "usr" / "bin"
     bin_dir.mkdir()
     (bin_dir / "mcd-runtime-updater").symlink_to("../lib/mcd-runtime-updater/mcd_runtime_updater.py")

@@ -132,7 +132,7 @@ def test_apt_owner_accepts_only_registered_version_and_leaves_tar_to_https(tmp_p
 
     monkeypatch.setattr(apt, "apply", apply)
     opener = SimpleNamespace(open=open_request)
-    assert updater.run(tmp_path, bridge, opener) == {"status": "updated", "version": "1.8.5"}
+    assert updater.run(tmp_path, bridge, opener) == {"status": "updated", "version": "1.8.5", "previous_version": "1.8.4"}
     assert calls == ["1.8.5"]
     assert requests == [requests[0]] * 2
     assert requests[0] == {"schema": "mcd-runtime-catalog-request-v1", "current_version": "1.8.4",
@@ -186,7 +186,7 @@ def test_apt_exact_package_plan_and_recovery(tmp_path, monkeypatch, outcome):
 
     monkeypatch.setattr(bridge, "_backup_activation_guard", guard)
 
-    def simulate(exe, *argv, cwd=None, timeout=120):
+    def simulate(exe, *argv, cwd=None, timeout=120, extra_env=None):
         traffic.append((exe, argv))
         if exe.endswith("/dpkg-query"):
             return " ".join(state)
@@ -230,6 +230,20 @@ def test_apt_exact_package_plan_and_recovery(tmp_path, monkeypatch, outcome):
         state[:] = ["installed", version]
         return ""
 
+    def unattended(stage, pin, architecture, suite):
+        assert apt._journal(install_dir).is_file()
+        assert architecture == "amd64" and suite == "noble" and pin["version"] == "1.8.5"
+        if outcome == "foreign":
+            raise apt.AptUpdateError("runtime_apt_would_change_other_packages")
+        if outcome in {"rolled_back", "interrupted"}:
+            state[:] = ["half-configured", pin["version"]]
+            if outcome == "interrupted":
+                raise KeyboardInterrupt
+            raise apt.AptUpdateError("fixture postinst failed")
+        state[:] = ["installed", pin["version"]]
+        manifest.write_text(json.dumps({"version": pin["version"]}))
+
+    monkeypatch.setattr(apt, "_unattended_install", unattended)
     monkeypatch.setattr(apt, "_run", simulate)
     if outcome == "backup":
         with pytest.raises(bridge.BackupInProgress):
@@ -252,3 +266,49 @@ def test_apt_exact_package_plan_and_recovery(tmp_path, monkeypatch, outcome):
     assert state == ["installed", "1.8.5" if outcome == "updated" else "1.8.4"]
     assert not apt._journal(install_dir).exists()
     assert not cache.exists() or not list(cache.iterdir())
+
+
+def test_unattended_dpkg_hook_checks_plan_and_archive(monkeypatch, tmp_path):
+    apt = _tool("mcd_runtime_apt.py")
+    pin = {"version": "1.8.8", "filename": "mcd-initial-host_1.8.8_amd64.deb", "sha256": "a" * 64}
+    monkeypatch.setattr(apt, "_run", lambda *args: "")
+    filename = tmp_path / pin["filename"]
+    files = []
+    monkeypatch.setattr(apt, "_verify", lambda path, pin, arch: files.append((path, pin, arch)) or filename)
+    prefix = "VERSION 2\nX=ignored\n\n"
+    apt._check_dpkg_plan(iter((prefix
+        + f"mcd-initial-host 1.8.7 < 1.8.8 {filename}\n"
+        + "mcd-initial-host 1.8.7 < 1.8.8 **CONFIGURE**\n").splitlines(True)), pin, "amd64")
+    assert files == [(tmp_path, pin, "amd64")]
+    for action in (
+        f"mcd-initial-host 1.8.7 < 1.8.9 {filename}\n",
+        "mcd-initial-host 1.8.7 > - **REMOVE**\n",
+        "another-package 3.2 < 3.3 **CONFIGURE**\n",
+    ):
+        with pytest.raises(apt.AptUpdateError, match="runtime_apt_plan_candidate_mismatch"):
+            apt._check_dpkg_plan(iter((prefix + action).splitlines(True)), pin, "amd64")
+
+
+def test_standalone_adoption_requires_existing_exact_activation_receipt(monkeypatch, tmp_path):
+    apt = _tool("mcd_runtime_apt.py")
+    unit = tmp_path / "mcd.service"
+    unit.touch()
+    monkeypatch.setattr(apt, "STANDALONE_UNIT", unit)
+    for name in ("etc", "var", "runtime"):
+        (tmp_path / name).mkdir()
+    manifest = b'{"version":"1.8.8"}'
+    archive_sha = "b" * 64
+    manifest_sha = hashlib.sha256(manifest).hexdigest()
+    (tmp_path / "runtime/mcd-runtime-manifest.json").write_bytes(manifest)
+    (tmp_path / "var/runtime-bootstrap-receipt.json").write_text(json.dumps({
+        "status": "success", "target": "1.8.8",
+        "archive_sha256": archive_sha, "manifest_sha256": manifest_sha,
+    }))
+    owner = tmp_path / "etc/runtime-update-owner"
+    apt._check_standalone(tmp_path, "1.8.8", archive_sha, manifest_sha)
+    assert not owner.exists()
+    with pytest.raises(apt.AptUpdateError, match="runtime_apt_adoption_receipt_mismatch"):
+        apt._check_standalone(tmp_path, "1.8.8", "a" * 64, manifest_sha)
+    owner.write_text("apt\n")
+    with pytest.raises(apt.AptUpdateError, match="runtime_apt_adoption_not_standalone"):
+        apt._check_standalone(tmp_path, "1.8.8", archive_sha, manifest_sha)
