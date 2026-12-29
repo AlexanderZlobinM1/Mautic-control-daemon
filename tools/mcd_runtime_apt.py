@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Install one approved revision through the host's signed MCD APT source."""
+"""Use native unattended upgrades and adopt existing MCD runtime packages."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ CACHE = Path("/var/lib/mcd-runtime-updater")
 INSTALL_ROOT = Path("/opt/mcd")
 STANDALONE_UNIT = Path("/etc/systemd/system/mcd.service")
 UNATTENDED = Path("/usr/bin/unattended-upgrade")
-PLAN_GUARD = "/usr/lib/mcd-runtime-updater/mcd_runtime_apt.py"
+NATIVE_CONFIG = Path("/etc/apt/apt.conf.d/99-mcd-native-unattended")
 VERSION = re.compile(r"1\.(?:8|9|[1-9][0-9]+)\.(?:0|[1-9][0-9]*)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 _MUTATION = re.compile(r"^(Inst|Conf|Remv|Purg) (\S+)", re.MULTILINE)
@@ -171,79 +171,6 @@ def _install_plan(stage: Path, path: Path, architecture: str, *, rollback: bool 
 
 
 
-def _check_dpkg_plan(lines, pin: dict[str, str], architecture: str) -> None:
-    """Reject extra package actions and verify the actual DEB handed to dpkg."""
-    if next(lines, "").strip() != "VERSION 2":
-        raise AptUpdateError("runtime_apt_plan_protocol_invalid")
-    for line in lines:
-        if not line.strip():
-            break
-    if _run("/usr/bin/dpkg", "--audit").strip():
-        raise AptUpdateError("runtime_apt_local_package_state_invalid")
-    unpack = 0
-    for line in lines:
-        fields = line.rstrip("\n").split(" ", 4)
-        if len(fields) != 5:
-            raise AptUpdateError("runtime_apt_plan_protocol_invalid")
-        name, _, direction, version, action = fields
-        if name != PACKAGE or version != pin["version"] or direction not in {"<", "="}:
-            raise AptUpdateError("runtime_apt_plan_candidate_mismatch")
-        if action == "**CONFIGURE**":
-            continue
-        path = Path(action)
-        if not path.is_absolute() or action.startswith("**") or unpack:
-            raise AptUpdateError("runtime_apt_plan_candidate_mismatch")
-        if _verify(path.parent, pin, architecture) != path:
-            raise AptUpdateError("runtime_apt_plan_candidate_mismatch")
-        unpack += 1
-
-
-def _unattended_install(stage: Path, candidate: dict[str, str], architecture: str, suite: str) -> None:
-    if not UNATTENDED.is_file():
-        raise AptUpdateError("runtime_unattended_upgrade_unavailable")
-    path = _verify(stage, candidate, architecture)
-    if _run("/usr/bin/dpkg-deb", "-f", str(path), "X-MCD-Apt-Activation").strip() != "backup-lease-v1":
-        raise AptUpdateError("runtime_apt_backup_lease_abi_unavailable")
-    archives = stage / "archives"
-    (archives / "partial").mkdir(exist_ok=True)
-    cached = archives / candidate["filename"]
-    shutil.copyfile(path, cached)
-    cached.chmod(0o644)
-    # Keep the source, candidate pin, and hook local to this invocation.
-    # The normal Ubuntu automatic updates configuration remains independent.
-    preferences = stage / "preferences"
-    target = candidate["version"]
-    preferences.write_text(
-        f"Package: {PACKAGE}\nPin: version {target}\nPin-Priority: 1000\n\n"
-        f"Package: {PACKAGE}\nPin: version *\nPin-Priority: -1\n",
-    )
-    native_config = stage / "unattended.conf"
-    native_config.write_text(
-        'Dir::Etc::Parts "-";\nDir::Etc::Main "/dev/null";\n'
-        f'Dir::Etc::Preferences "{preferences}";\nDir::Etc::PreferencesParts "-";\n'
-        + "".join(f'{key} "{value}";\n' for key, value in (
-            option.split("=", 1) for option in _options(stage) if option != "-o"
-        ))
-        + 'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n'
-        f'Unattended-Upgrade::Origins-Pattern {{ "origin=SalesSnap MCD,site=repo.sales-snap.com,codename={suite},component=main"; }};\n'
-        f'Unattended-Upgrade::Package-Whitelist {{ "^{PACKAGE}$"; }};\n'
-        'Unattended-Upgrade::Package-Whitelist-Strict "true";\n'
-        'Unattended-Upgrade::Automatic-Reboot "false";\n'
-        'Unattended-Upgrade::Remove-Unused-Dependencies "false";\n'
-        'Unattended-Upgrade::Remove-New-Unused-Dependencies "false";\n'
-        'Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";\n'
-        'Unattended-Upgrade::Allow-downgrade "false";\n'
-        'Unattended-Upgrade::MinimalSteps "false";\n'
-        'APT::Install-Recommends "false";\n'
-        f'DPkg::Pre-Install-Pkgs {{ "{PLAN_GUARD}"; }};\n'
-        f'DPkg::Tools::Options::{PLAN_GUARD}::Version "2";\n',
-    )
-    _run(str(UNATTENDED), timeout=900, extra_env={
-        "APT_CONFIG": str(native_config),
-        "MCD_APT_PLAN_PIN": json.dumps({"architecture": architecture, "package": candidate}),
-        "MCD_APT_BACKUP_LEASE_OWNER": str(os.getpid()),
-    })
-
 def _runtime_version(install_dir: Path, bridge) -> str:
     return json.loads((install_dir / "runtime" / bridge.MANIFEST_NAME).read_text())["version"]
 
@@ -305,61 +232,32 @@ def recover(install_dir: Path, bridge, config: Path) -> dict | None:
         return _recover(install_dir, bridge, config, json.loads(journal.read_text()))
 
 
-def apply(install_dir: Path, bridge, config: Path, current: str, target: str, admitted) -> dict:
+def update_now(install_dir: Path, bridge, current: str) -> dict:
     if install_dir != INSTALL_ROOT:
         raise AptUpdateError("runtime_apt_install_root_invalid")
-    with bridge._exclusive_lock(install_dir / "var" / "mcd-apt-updater.lock"):
-        journal = _journal(install_dir)
-        if journal.exists():
-            return _recover(install_dir, bridge, config, json.loads(journal.read_text()))
-        if (_package_status() != ("installed", current) or _runtime_version(install_dir, bridge) != current
-                or _run("/usr/bin/dpkg", "--audit").strip()):
-            raise AptUpdateError("runtime_apt_local_package_state_invalid")
-        with bridge._backup_activation_guard(install_dir, config):
-            pass
-        architecture, suite = _checked_source()
-        CACHE.mkdir(mode=0o755, parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix="transaction-", dir=CACHE))
-        stage.chmod(0o755)
-        try:
-            (stage / "lists").mkdir()
-            (stage / "archives").mkdir()
-            _run("/usr/bin/apt-get", *_options(stage), "update", timeout=300)
-            previous = _download(stage, architecture, suite, current)
-            candidate = _download(stage, architecture, suite, target)
-            if (_package_status() != ("installed", current) or _runtime_version(install_dir, bridge) != current
-                    or _run("/usr/bin/dpkg", "--audit").strip()):
-                raise AptUpdateError("runtime_apt_local_package_state_invalid")
-            data = {
-                "schema": "mcd-apt-package-activation-v1", "stage": stage.name, "architecture": architecture,
-                "previous": previous, "target": candidate,
-            }
-            with bridge._backup_activation_guard(install_dir, config):
-                if not admitted():
-                    raise AptUpdateError("runtime_apt_admission_changed")
-                bridge._flush_tree(stage)
-                journal.parent.mkdir(parents=True, exist_ok=True)
-                bridge._write_durable(journal, json.dumps(data, sort_keys=True).encode())
-                try:
-                    _unattended_install(stage, candidate, architecture, suite)
-                except AptUpdateError:
-                    if (_package_status() == ("installed", current)
-                            and _runtime_version(install_dir, bridge) == current):
-                        _clear(install_dir, bridge, stage)
-                        raise
-                    activation_failed = True
-                else:
-                    activation_failed = False
-            if activation_failed:
-                return _recover(install_dir, bridge, config, data)
-            if (_package_status() != ("installed", target)
-                    or _runtime_version(install_dir, bridge) != target):
-                return _recover(install_dir, bridge, config, data)
-            _clear(install_dir, bridge, stage)
-            return {"status": "updated", "version": target, "sha256": candidate["sha256"]}
-        finally:
-            if stage.is_dir() and not journal.exists():
-                shutil.rmtree(stage)
+    if not NATIVE_CONFIG.is_file():
+        raise AptUpdateError("runtime_unattended_configuration_missing")
+    architecture, suite = _checked_source()
+    _run("/usr/bin/apt-get", "update", timeout=300)
+    _run(str(UNATTENDED), timeout=900)
+    active = _runtime_version(install_dir, bridge)
+    if _package_status() != ("installed", active):
+        raise AptUpdateError("runtime_apt_local_package_state_invalid")
+    if active == current:
+        return {"status": "up_to_date", "version": current}
+    receipt = json.loads((install_dir / "var/runtime-bootstrap-receipt.json").read_text())
+    if receipt.get("status") != "success" or receipt.get("target") != active:
+        raise AptUpdateError("runtime_apt_activation_unconfirmed")
+    fields = _run("/usr/bin/apt-cache", "-o", f"Dir::Etc::sourcelist={SOURCE}",
+                  "-o", "Dir::Etc::sourceparts=-", "show", f"{PACKAGE}={active}")
+    filename = f"pool/mcd/{suite}/{PACKAGE}_{active}_{architecture}.deb"
+    for stanza in fields.split("\n\n"):
+        row = dict(line.split(": ", 1) for line in stanza.splitlines()
+                   if line and not line.startswith(" ") and ": " in line)
+        if row.get("Filename") == filename and SHA256.fullmatch(row.get("SHA256", "")):
+            return {"status": "updated", "version": active, "sha256": row["SHA256"]}
+    raise AptUpdateError("runtime_apt_activation_checksum_missing")
+
 
 
 def _check_standalone(install_dir: Path, version: str, archive_sha: str, manifest_sha: str) -> None:
@@ -452,8 +350,7 @@ if __name__ == "__main__":
             with bridge._backup_activation_guard(INSTALL_ROOT, INSTALL_ROOT / "etc/mcd.toml", owner_pid=owner):
                 _check_standalone(INSTALL_ROOT, *sys.argv[2:])
             raise SystemExit(0)
-        binding = json.loads(os.environ["MCD_APT_PLAN_PIN"])
-        _check_dpkg_plan(iter(sys.stdin), binding["package"], binding["architecture"])
+        raise AptUpdateError("runtime_apt_invocation_invalid")
     except (AptUpdateError, KeyError, TypeError, OSError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, AptUpdateError) else type(exc).__name__
         print(f"MCD rejected the unattended APT package plan: {reason}", file=sys.stderr)

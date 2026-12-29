@@ -35,7 +35,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import io
 import json
@@ -1688,10 +1688,18 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
     ).returncode == 0
 
     owner_pid = getattr(args, "backup_lease_owner", None)
-    with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
+    native_apt = getattr(args, "native_apt_activation", False)
+    if native_apt and (os.geteuid() != 0 or args.no_systemd or args.sandbox
+            or install_dir != Path("/opt/mcd") or owner_pid is not None
+            or (install_dir / "etc/runtime-update-owner").read_text().strip() != "apt"
+            or _run([args.systemctl, "show", args.service_name, "--property=ActiveState", "--value"],
+                    cwd=Path("/")).stdout.strip() != "inactive"):
+        raise BridgeError("native APT activation requires a stopped APT-owned scheduler")
+    update_lock = nullcontext() if native_apt else _exclusive_lock(install_dir / "var" / "mcd-self-update.lock")
+    with update_lock:
         if journal_path.exists():
             raise BridgeError("pending runtime activation must be recovered before another update")
-        if not args.sandbox:
+        if not (args.sandbox or native_apt):
             with _backup_activation_guard(install_dir, config, owner_pid=owner_pid):
                 pass
         manifest = _extract_archive(archive, stage)
@@ -1747,9 +1755,11 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
 
         with ExitStack() as activation:
             try:
-                if not args.sandbox:
-                    activation.enter_context(_backup_activation_guard(install_dir, config, owner_pid=owner_pid))
-                barrier_created = activation.enter_context(_scheduler_barrier(install_dir, durable=durable_recovery))
+                barrier_created = False
+                if not native_apt:
+                    if not args.sandbox:
+                        activation.enter_context(_backup_activation_guard(install_dir, config, owner_pid=owner_pid))
+                    barrier_created = activation.enter_context(_scheduler_barrier(install_dir, durable=durable_recovery))
             except (OSError, BridgeError):
                 shutil.rmtree(stage, ignore_errors=True)
                 raise
@@ -2051,6 +2061,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-initial", action="store_true", help="Validate the pinned initial install without writing the managed root")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--durable-recovery", action="store_true", help="Journal activations for local restart recovery")
+    parser.add_argument("--native-apt-activation", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--recover-pending", action="store_true", help="Recover an interrupted activation from its local journal")
     return parser
 

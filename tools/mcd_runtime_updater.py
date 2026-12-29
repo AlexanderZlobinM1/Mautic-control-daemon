@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Poll the registered MCC catalog and activate an exactly pinned runtime."""
+"""Activate a verified APT or standalone MCC release."""
 
 from __future__ import annotations
 
@@ -60,13 +60,11 @@ def _origin(value: str) -> str:
     return value
 
 
-def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], current: str, transport: str = "https") -> dict[str, Any] | None:
+def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], current: str) -> dict[str, Any] | None:
     if (not isinstance(response, dict) or response.get("schema") != "mcc-mcd-runtime-catalog-v1"
             or any(response.get(key) != value for key, value in binding.items())
             or type(response.get("generation")) is not int or response.get("current_version") != current):
         raise CatalogError("runtime_catalog_binding_invalid")
-    if transport == "apt" and response.get("transport") != "apt":
-        raise CatalogError("runtime_catalog_transport_mismatch")
     status = response.get("status")
     target = response.get("target_version")
     artifact = response.get("artifact")
@@ -76,10 +74,6 @@ def _catalog_artifact(response: Any, *, origin: str, binding: dict[str, Any], cu
             or not isinstance(target, str) or not _VERSION.fullmatch(target)
             or tuple(map(int, target.split("."))) <= tuple(map(int, current.split(".")))):
         raise CatalogError("runtime_catalog_target_invalid")
-    if transport == "apt":
-        if artifact is not None:
-            raise CatalogError("runtime_catalog_transport_mismatch")
-        return {"target": target}
     if not isinstance(artifact, dict):
         raise CatalogError("runtime_catalog_artifact_invalid")
     archive_digest = artifact.get("sha256")
@@ -148,12 +142,10 @@ def _load_bridge():
     return _load_tool("mcd_runtime_bootstrap.py")
 
 
-def _catalog_request(opener, registration, current: str, transport: str, headers: dict[str, str]) -> dict | None:
+def _catalog_request(opener, registration, current: str, headers: dict[str, str]) -> dict | None:
     origin = _origin(registration["mcc_origin"])
     binding = {key: registration[key] for key in ("host_uid", "agent_id", "generation")}
     payload = {"schema": "mcd-runtime-catalog-request-v1", **binding, "current_version": current}
-    if transport == "apt":
-        payload["transport"] = transport
     req = request.Request(origin + _PREFIX, json.dumps(payload).encode(),
                           headers={**headers, "Content-Type": "application/json"}, method="POST")
     with opener.open(req, timeout=12) as response:
@@ -161,7 +153,7 @@ def _catalog_request(opener, registration, current: str, transport: str, headers
         if len(raw) > 32768:
             raise CatalogError("runtime_catalog_response_too_large")
         return _catalog_artifact(json.loads(raw), origin=origin, binding=binding,
-                                 current=current, transport=transport)
+                                 current=current)
 
 
 def run(install_dir: Path, bridge, opener, *, generation: int | None = None) -> dict[str, Any]:
@@ -193,36 +185,30 @@ def run(install_dir: Path, bridge, opener, *, generation: int | None = None) -> 
     current = json.loads((install_dir / "runtime" / bridge.MANIFEST_NAME).read_text())["version"]
     if not isinstance(current, str) or not _VERSION.fullmatch(current):
         return {"status": "disabled", "reason": "runtime_catalog_stable_agent_required"}
+    if apt is not None and generation is None:
+        return {"status": "disabled", "reason": "runtime_managed_by_unattended_upgrades"}
     state_path = Path(runtime.get("state_db_path") or (install_dir / "var" / "mcd-state.db"))
     registration = _read_registration(state_path)
+    if generation is not None and (registration is None or registration["generation"] != generation):
+        raise CatalogError("runtime_catalog_registration_changed")
+    if apt is not None:
+        try:
+            result = apt.update_now(install_dir, bridge, current)
+            return {"previous_version": current, **result} if result["status"] == "updated" else result
+        except apt.AptBusy:
+            return {"status": "deferred", "reason": "apt_busy", "version": current}
+        except apt.AptUpdateError as exc:
+            raise CatalogError(str(exc)) from exc
+
     if registration is None:
         return {"status": "disabled", "reason": "runtime_catalog_registration_required"}
-    if generation is not None and registration["generation"] != generation:
-        raise CatalogError("runtime_catalog_registration_changed")
     headers = {
         "Authorization": f"Bearer {registration['catalog_credential']}",
         "User-Agent": f"mcd-agent/{current} corporate-managed/1.0",
     }
-    artifact = _catalog_request(opener, registration, current, transport, headers)
+    artifact = _catalog_request(opener, registration, current, headers)
     if artifact is None:
         return {"status": "up_to_date", "version": current}
-    if apt is not None:
-        def admitted():
-            return (_read_registration(state_path) == registration
-                    and owner_path.read_text(encoding="utf-8").strip() == "apt"
-                    and bridge._runtime_config_snapshot(config).get("runtime", {}) == runtime
-                    and _catalog_request(opener, registration, current, transport, headers) == artifact)
-
-        try:
-            return {"previous_version": current, **apt.apply(install_dir, bridge, config, current, artifact["target"], admitted)}
-        except bridge.BackupInProgress:
-            return {"status": "deferred", "reason": "backup_in_progress", "version": current}
-        except bridge.ActivationBusy:
-            return {"status": "deferred", "reason": "activation_lease_busy", "version": current}
-        except apt.AptBusy:
-            return {"status": "deferred", "reason": "apt_busy"}
-        except apt.AptUpdateError as exc:
-            raise CatalogError(str(exc)) from exc
     archive = _download(opener, artifact, headers, install_dir / "var" / "updates" / "catalog")
     if _read_registration(state_path) != registration:
         raise CatalogError("runtime_catalog_registration_changed")

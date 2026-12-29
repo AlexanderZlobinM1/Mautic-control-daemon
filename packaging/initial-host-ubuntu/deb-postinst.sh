@@ -47,15 +47,15 @@ PY
     then
         :
     elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
+        test "$(systemctl show mcd.service --property=KillMode --value)" = process
+        trap 'systemctl start mcd.service' EXIT
+        systemctl stop mcd.service
         /usr/bin/mcd-runtime-updater --recover-pending
-        set --
-        if [ -n "${MCD_APT_BACKUP_LEASE_OWNER:-}" ]; then
-            set -- "--backup-lease-owner" "$MCD_APT_BACKUP_LEASE_OWNER"
-        fi
         /usr/bin/python3 -I "$bridge" --install-dir "$root" \
             --archive "$payload/runtime.tar.gz" --expected-target "$target" \
             --expected-archive-sha256 "$archive_sha" --expected-manifest-sha256 "$manifest_sha" \
-            --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --json "$@"
+            --custom-cache-dir "$root/var/custom" --companion-service mcd-api --durable-recovery --native-apt-activation --json
+        trap - EXIT
     else
         echo 'Installed MCD runtime does not match this package and APT does not own it' >&2
         exit 1
@@ -77,9 +77,8 @@ if [ -f "$payload/scheduler-core.conf" ] && ! cmp -s "$payload/scheduler-core.co
     trap - 0
 fi
 systemctl daemon-reload
-systemctl enable --now mcd.service mcd-updater.timer
+systemctl enable --now mcd.service
 systemctl is-active --quiet mcd.service
-systemctl is-active --quiet mcd-updater.timer
 # A just-started scheduler can briefly contend with the integrity probe.
 for attempt in 1 2; do
     if "$root/venv/bin/mcd-cli" health --config "$root/etc/mcd.toml" --json; then

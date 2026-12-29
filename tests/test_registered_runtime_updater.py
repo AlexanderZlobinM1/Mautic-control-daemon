@@ -95,56 +95,42 @@ def test_standalone_updater_honors_disabled_policy_without_registration(tmp_path
     assert updater.run(tmp_path, bridge, None) == {"status": "disabled"}
 
 
-def test_apt_owner_accepts_only_registered_version_and_leaves_tar_to_https(tmp_path, monkeypatch):
+def test_apt_owner_uses_local_signed_apt_without_mcc_catalog(tmp_path, monkeypatch):
     updater = _tool("mcd_runtime_updater.py")
     apt = _tool("mcd_runtime_apt.py")
     bridge = _tool("mcd_runtime_bootstrap.py")
     (tmp_path / "etc").mkdir()
     (tmp_path / "runtime").mkdir()
-    (tmp_path / "runtime" / bridge.MANIFEST_NAME).write_text('{"version":"1.8.4"}')
+    (tmp_path / "runtime" / bridge.MANIFEST_NAME).write_text('{"version":"1.8.10"}')
     (tmp_path / "etc" / "runtime-update-owner").write_text("apt\n")
     config = tmp_path / "etc" / "mcd.toml"
     config.write_text('[runtime]\nmcd_update_policy="approved"\n')
     registration = {"host_uid": "fixture", "agent_id": "agent", "generation": 2,
                     "mcc_origin": "https://mcc.fixture.example", "catalog_credential": "fixture"}
-    monkeypatch.setattr(updater, "_read_registration", lambda _: registration)
     monkeypatch.setattr(updater, "_load_tool", lambda _: apt)
-    monkeypatch.setattr(updater, "_download", lambda *args: pytest.fail("APT cannot download the MCC tar"))
-
-    requests = []
+    monkeypatch.setattr(updater, "_catalog_request", lambda *args: pytest.fail("APT cannot request an MCC release"))
+    monkeypatch.setattr(updater, "_read_registration", lambda _: pytest.fail("APT timer does not require credentials"))
     calls = []
-    reply = {"schema": "mcc-mcd-runtime-catalog-v1", "status": "update_available",
-             "current_version": "1.8.4", "target_version": "1.8.5", "transport": "apt",
-             "policy": "approved", "host_uid": "fixture", "agent_id": "agent", "generation": 2}
 
-    def open_request(req, timeout):
-        requests.append(json.loads(req.data))
-        assert req.get_header("Authorization") == "Bearer fixture"
-        assert req.get_header("User-agent") == "mcd-agent/1.8.4 corporate-managed/1.0"
-        return io.BytesIO(json.dumps(reply).encode())
-
-    def apply(root, native_bridge, cfg, current, target, admitted):
-        assert (root, cfg, current, target) == (tmp_path, config, "1.8.4", "1.8.5")
+    def update_now(root, native_bridge, current):
+        assert (root, current) == (tmp_path, "1.8.10")
         assert native_bridge is bridge
-        assert admitted()
-        calls.append(target)
-        return {"status": "updated", "version": target}
+        calls.append(current)
+        return {"status": "updated", "version": "1.8.11"}
 
-    monkeypatch.setattr(apt, "apply", apply)
-    opener = SimpleNamespace(open=open_request)
-    assert updater.run(tmp_path, bridge, opener) == {"status": "updated", "version": "1.8.5", "previous_version": "1.8.4"}
-    assert calls == ["1.8.5"]
-    assert requests == [requests[0]] * 2
-    assert requests[0] == {"schema": "mcd-runtime-catalog-request-v1", "current_version": "1.8.4",
-                           "host_uid": "fixture", "agent_id": "agent", "generation": 2, "transport": "apt"}
-
-    reply.pop("transport")
-    with pytest.raises(updater.CatalogError, match="runtime_catalog_transport_mismatch"):
-        updater.run(tmp_path, bridge, opener)
+    monkeypatch.setattr(apt, "update_now", update_now)
+    assert updater.run(tmp_path, bridge, None) == {
+        "status": "disabled", "reason": "runtime_managed_by_unattended_upgrades",
+    }
+    assert calls == []
     config.write_text('[runtime]\nmcd_auto_update_enabled=false\nmcd_update_policy="approved"\n')
     assert updater.run(tmp_path, bridge, None) == {"status": "disabled"}
+    monkeypatch.setattr(updater, "_read_registration", lambda _: registration)
+    assert updater.run(tmp_path, bridge, None, generation=2)["version"] == "1.8.11"
+    with pytest.raises(updater.CatalogError, match="runtime_catalog_registration_changed"):
+        updater.run(tmp_path, bridge, None, generation=1)
     config.write_text('[runtime]\nmcd_update_policy="off"\n')
-    assert updater.run(tmp_path, bridge, None) == {"status": "disabled"}
+    assert updater.run(tmp_path, bridge, None, generation=2) == {"status": "disabled"}
 
 
 def test_standalone_recovery_does_not_open_network_or_require_config(tmp_path, monkeypatch):
@@ -160,133 +146,19 @@ def test_standalone_recovery_does_not_open_network_or_require_config(tmp_path, m
     assert calls == [["--install-dir", str(tmp_path.resolve()), "--recover-pending"]]
 
 
-@pytest.mark.parametrize("outcome", ["updated", "rolled_back", "backup", "foreign", "withdrawn", "interrupted"])
-def test_apt_exact_package_plan_and_recovery(tmp_path, monkeypatch, outcome):
-    import contextlib
-
+def test_immediate_update_runs_the_native_unattended_upgrade(monkeypatch, tmp_path):
     apt = _tool("mcd_runtime_apt.py")
-    bridge = _tool("mcd_runtime_bootstrap.py")
-    cache, install_dir = tmp_path / "apt", tmp_path / "opt"
-    monkeypatch.setattr(apt, "CACHE", cache)
-    monkeypatch.setattr(apt, "INSTALL_ROOT", install_dir)
+    config = tmp_path / "99-mcd-native-unattended"
+    config.touch()
+    monkeypatch.setattr(apt, "INSTALL_ROOT", tmp_path)
+    monkeypatch.setattr(apt, "NATIVE_CONFIG", config)
     monkeypatch.setattr(apt, "_checked_source", lambda: ("amd64", "noble"))
-    monkeypatch.setattr(bridge, "recover_pending_activation", lambda *args: {"status": "idle"})
-    (install_dir / "runtime").mkdir(parents=True)
-    manifest = install_dir / "runtime" / bridge.MANIFEST_NAME
-    manifest.write_text('{"version":"1.8.4"}')
-    config = install_dir / "etc" / "mcd.toml"
-    state = ["installed", "1.8.4"]
-    traffic = []
-
-    @contextlib.contextmanager
-    def guard(*args):
-        if outcome == "backup":
-            raise bridge.BackupInProgress()
-        yield
-
-    monkeypatch.setattr(bridge, "_backup_activation_guard", guard)
-
-    def simulate(exe, *argv, cwd=None, timeout=120, extra_env=None):
-        traffic.append((exe, argv))
-        if exe.endswith("/dpkg-query"):
-            return " ".join(state)
-        if exe.endswith("/dpkg"):
-            return "amd64" if "--print-architecture" in argv else ""
-        if exe.endswith("/apt-cache"):
-            version = argv[-1].split("=")[1]
-            return f"Package: {apt.PACKAGE}\nVersion: {version}\nArchitecture: amd64\n" + (
-                f"Filename: pool/mcd/noble/{apt.PACKAGE}_{version}_amd64.deb\n"
-                f"SHA256: {hashlib.sha256(version.encode()).hexdigest()}\nSize: {len(version)}\n"
-            )
-        if exe.endswith("/dpkg-deb"):
-            version = Path(argv[1]).read_text()
-            return f"Package: {apt.PACKAGE}\nVersion: {version}\nArchitecture: amd64\n"
-        assert exe.endswith("/apt-get")
-        if "update" in argv:
-            assert f"Dir::Etc::sourcelist={apt.SOURCE}" in argv and "Dir::Etc::sourceparts=-" in argv
-            assert "Acquire::AllowInsecureRepositories=false" in argv
-            return ""
-        if "download" in argv:
-            version = argv[-1].split("=")[1]
-            (cwd / f"{apt.PACKAGE}_{version}_amd64.deb").write_text(version)
-            return ""
-        assert "Dir::Etc::sourcelist=/dev/null" in argv and "--no-remove" in argv
-        path = Path(argv[-1])
-        version = path.read_text()
-        if "-s" in argv:
-            if outcome == "foreign":
-                return f"Inst {apt.PACKAGE} (1.8.5)\nConf python3 (3.12)"
-            return f"Inst {apt.PACKAGE} ({version})\nConf {apt.PACKAGE} ({version})"
-        assert "-y" in argv
-        assert apt._journal(install_dir).is_file()
-        if version == "1.8.5" and outcome in {"rolled_back", "interrupted"}:
-            state[:] = ["half-configured", version]
-            if outcome == "interrupted":
-                raise KeyboardInterrupt
-            raise apt.AptUpdateError("fixture postinst failed")
-        if version == "1.8.4":
-            assert "--allow-downgrades" in argv
-        manifest.write_text(json.dumps({"version": version}))
-        state[:] = ["installed", version]
-        return ""
-
-    def unattended(stage, pin, architecture, suite):
-        assert apt._journal(install_dir).is_file()
-        assert architecture == "amd64" and suite == "noble" and pin["version"] == "1.8.5"
-        if outcome == "foreign":
-            raise apt.AptUpdateError("runtime_apt_would_change_other_packages")
-        if outcome in {"rolled_back", "interrupted"}:
-            state[:] = ["half-configured", pin["version"]]
-            if outcome == "interrupted":
-                raise KeyboardInterrupt
-            raise apt.AptUpdateError("fixture postinst failed")
-        state[:] = ["installed", pin["version"]]
-        manifest.write_text(json.dumps({"version": pin["version"]}))
-
-    monkeypatch.setattr(apt, "_unattended_install", unattended)
-    monkeypatch.setattr(apt, "_run", simulate)
-    if outcome == "backup":
-        with pytest.raises(bridge.BackupInProgress):
-            apt.apply(install_dir, bridge, config, "1.8.4", "1.8.5", lambda: True)
-        assert not cache.exists()
-    elif outcome in {"foreign", "withdrawn"}:
-        error = "runtime_apt_would_change_other_packages" if outcome == "foreign" else "runtime_apt_admission_changed"
-        with pytest.raises(apt.AptUpdateError, match=error):
-            apt.apply(install_dir, bridge, config, "1.8.4", "1.8.5", lambda: outcome != "withdrawn")
-        assert not any("-y" in args for _, args in traffic)
-    else:
-        if outcome == "interrupted":
-            with pytest.raises(KeyboardInterrupt):
-                apt.apply(install_dir, bridge, config, "1.8.4", "1.8.5", lambda: True)
-            assert apt._journal(install_dir).is_file()
-            result = apt.recover(install_dir, bridge, config)
-        else:
-            result = apt.apply(install_dir, bridge, config, "1.8.4", "1.8.5", lambda: True)
-        assert result["status"] == ("updated" if outcome == "updated" else "rolled_back")
-    assert state == ["installed", "1.8.5" if outcome == "updated" else "1.8.4"]
-    assert not apt._journal(install_dir).exists()
-    assert not cache.exists() or not list(cache.iterdir())
-
-
-def test_unattended_dpkg_hook_checks_plan_and_archive(monkeypatch, tmp_path):
-    apt = _tool("mcd_runtime_apt.py")
-    pin = {"version": "1.8.8", "filename": "mcd-initial-host_1.8.8_amd64.deb", "sha256": "a" * 64}
-    monkeypatch.setattr(apt, "_run", lambda *args: "")
-    filename = tmp_path / pin["filename"]
-    files = []
-    monkeypatch.setattr(apt, "_verify", lambda path, pin, arch: files.append((path, pin, arch)) or filename)
-    prefix = "VERSION 2\nX=ignored\n\n"
-    apt._check_dpkg_plan(iter((prefix
-        + f"mcd-initial-host 1.8.7 < 1.8.8 {filename}\n"
-        + "mcd-initial-host 1.8.7 < 1.8.8 **CONFIGURE**\n").splitlines(True)), pin, "amd64")
-    assert files == [(tmp_path, pin, "amd64")]
-    for action in (
-        f"mcd-initial-host 1.8.7 < 1.8.9 {filename}\n",
-        "mcd-initial-host 1.8.7 > - **REMOVE**\n",
-        "another-package 3.2 < 3.3 **CONFIGURE**\n",
-    ):
-        with pytest.raises(apt.AptUpdateError, match="runtime_apt_plan_candidate_mismatch"):
-            apt._check_dpkg_plan(iter((prefix + action).splitlines(True)), pin, "amd64")
+    monkeypatch.setattr(apt, "_runtime_version", lambda *_: "1.8.9")
+    monkeypatch.setattr(apt, "_package_status", lambda: ("installed", "1.8.9"))
+    calls = []
+    monkeypatch.setattr(apt, "_run", lambda *command, **kwargs: calls.append(command))
+    assert apt.update_now(tmp_path, object(), "1.8.9") == {"status": "up_to_date", "version": "1.8.9"}
+    assert calls == [("/usr/bin/apt-get", "update"), ("/usr/bin/unattended-upgrade",)]
 
 
 def test_standalone_adoption_requires_existing_exact_activation_receipt(monkeypatch, tmp_path):
