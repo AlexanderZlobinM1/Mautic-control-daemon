@@ -41,7 +41,7 @@ def _run(
     *args: str, cwd: Path | None = None, timeout: int = 120, extra_env: dict[str, str] | None = None,
 ) -> str:
     environment = os.environ.copy()
-    for name in ("APT_CONFIG", "MCD_APT_PLAN_PIN", "MCD_APT_BACKUP_LEASE_OWNER", "MCD_APT_ADOPT_CURRENT"):
+    for name in ("APT_CONFIG", "MCD_APT_BACKUP_LEASE_OWNER", "MCD_APT_ADOPT_CURRENT"):
         environment.pop(name, None)
     environment.update(extra_env or {})
     try:

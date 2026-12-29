@@ -10,9 +10,6 @@ archive_sha='@ARCHIVE_SHA@'
 manifest_sha='@MANIFEST_SHA@'
 owner_file=$root/etc/runtime-update-owner
 
-install -d -m 0700 /run/mcd-initial-host
-exec 9>/run/mcd-initial-host/install.lock
-flock -n 9
 if [ "${MCD_APT_ADOPT_CURRENT:-}" = 1 ]; then
     /usr/bin/python3 -I /usr/lib/mcd-runtime-updater/mcd_runtime_apt.py \
         --verify-adoption "$target" "$archive_sha" "$manifest_sha"
