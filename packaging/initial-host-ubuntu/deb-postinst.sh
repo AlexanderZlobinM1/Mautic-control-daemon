@@ -44,6 +44,8 @@ PY
     then
         :
     elif [ -n "${2:-}" ] && [ -f "$owner_file" ] && [ "$(cat "$owner_file")" = apt ]; then
+        systemctl disable --now mcd-updater.timer
+        systemctl stop mcd-updater.service
         test "$(systemctl show mcd.service --property=KillMode --value)" = process
         trap 'systemctl start mcd.service' EXIT
         systemctl stop mcd.service
