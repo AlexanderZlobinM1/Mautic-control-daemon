@@ -33,7 +33,7 @@ loads inventory and runs typed work for existing instances. The DEBs contain
 MCD and its local providers, with no Mautic installation step.
 
 APT records itself as the runtime update owner in the local
-`/opt/mcd/etc/runtime-update-owner` file. With updater 0.2.2 and enabled
+`/opt/mcd/etc/runtime-update-owner` file. With updater 0.2.3 and enabled
 automatic updates, the timer sends the registered catalog request with
 `transport: "apt"`. MCC returns the exact version allowed by the host
 policy. The updater downloads the current rollback package and that version

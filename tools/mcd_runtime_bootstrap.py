@@ -1692,8 +1692,8 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
     if native_apt and (os.geteuid() != 0 or args.no_systemd or args.sandbox
             or install_dir != Path("/opt/mcd") or owner_pid is not None
             or (install_dir / "etc/runtime-update-owner").read_text().strip() != "apt"
-            or _run([args.systemctl, "show", args.service_name, "--property=ActiveState", "--value"],
-                    cwd=Path("/")).stdout.strip() != "inactive"):
+            or _run([args.systemctl, "show", args.service_name, "--property=MainPID", "--value"],
+                    cwd=Path("/")).stdout.strip() != "0"):
         raise BridgeError("native APT activation requires a stopped APT-owned scheduler")
     update_lock = nullcontext() if native_apt else _exclusive_lock(install_dir / "var" / "mcd-self-update.lock")
     with update_lock:

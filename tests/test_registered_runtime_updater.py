@@ -101,7 +101,7 @@ def test_apt_owner_uses_local_signed_apt_without_mcc_catalog(tmp_path, monkeypat
     bridge = _tool("mcd_runtime_bootstrap.py")
     (tmp_path / "etc").mkdir()
     (tmp_path / "runtime").mkdir()
-    (tmp_path / "runtime" / bridge.MANIFEST_NAME).write_text('{"version":"1.8.10"}')
+    (tmp_path / "runtime" / bridge.MANIFEST_NAME).write_text('{"version":"1.8.11"}')
     (tmp_path / "etc" / "runtime-update-owner").write_text("apt\n")
     config = tmp_path / "etc" / "mcd.toml"
     config.write_text('[runtime]\nmcd_update_policy="approved"\n')
@@ -113,10 +113,10 @@ def test_apt_owner_uses_local_signed_apt_without_mcc_catalog(tmp_path, monkeypat
     calls = []
 
     def update_now(root, native_bridge, current):
-        assert (root, current) == (tmp_path, "1.8.10")
+        assert (root, current) == (tmp_path, "1.8.11")
         assert native_bridge is bridge
         calls.append(current)
-        return {"status": "updated", "version": "1.8.11"}
+        return {"status": "updated", "version": "1.8.12"}
 
     monkeypatch.setattr(apt, "update_now", update_now)
     assert updater.run(tmp_path, bridge, None) == {
@@ -126,7 +126,7 @@ def test_apt_owner_uses_local_signed_apt_without_mcc_catalog(tmp_path, monkeypat
     config.write_text('[runtime]\nmcd_auto_update_enabled=false\nmcd_update_policy="approved"\n')
     assert updater.run(tmp_path, bridge, None) == {"status": "disabled"}
     monkeypatch.setattr(updater, "_read_registration", lambda _: registration)
-    assert updater.run(tmp_path, bridge, None, generation=2)["version"] == "1.8.11"
+    assert updater.run(tmp_path, bridge, None, generation=2)["version"] == "1.8.12"
     with pytest.raises(updater.CatalogError, match="runtime_catalog_registration_changed"):
         updater.run(tmp_path, bridge, None, generation=1)
     config.write_text('[runtime]\nmcd_update_policy="off"\n')
