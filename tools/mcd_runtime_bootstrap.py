@@ -1687,11 +1687,12 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         [args.systemctl, "is-active", "--quiet", companion], cwd=Path("/"), check=False,
     ).returncode == 0
 
+    owner_pid = getattr(args, "backup_lease_owner", None)
     with _exclusive_lock(install_dir / "var" / "mcd-self-update.lock"):
         if journal_path.exists():
             raise BridgeError("pending runtime activation must be recovered before another update")
         if not args.sandbox:
-            with _backup_activation_guard(install_dir, config):
+            with _backup_activation_guard(install_dir, config, owner_pid=owner_pid):
                 pass
         manifest = _extract_archive(archive, stage)
         target = str(manifest.get("version") or "").strip()
@@ -1747,11 +1748,7 @@ def bridge(args: argparse.Namespace) -> dict[str, Any]:
         with ExitStack() as activation:
             try:
                 if not args.sandbox:
-                    owner_pid = getattr(args, "backup_lease_owner", None)
-                    if owner_pid is None:
-                        activation.enter_context(_backup_activation_guard(install_dir, config))
-                    else:
-                        activation.enter_context(_backup_activation_guard(install_dir, config, owner_pid=owner_pid))
+                    activation.enter_context(_backup_activation_guard(install_dir, config, owner_pid=owner_pid))
                 barrier_created = activation.enter_context(_scheduler_barrier(install_dir, durable=durable_recovery))
             except (OSError, BridgeError):
                 shutil.rmtree(stage, ignore_errors=True)
