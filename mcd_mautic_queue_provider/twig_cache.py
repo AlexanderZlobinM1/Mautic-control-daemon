@@ -1,6 +1,5 @@
 """Resolve and clear the dedicated Twig directory of a supported host install."""
 
-from collections.abc import Mapping
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -16,7 +15,8 @@ _TARGET = 'MAUTIC_TWIG_CACHE_DIR'
 _PROD_CACHE = re.compile(r"['\"]cache['\"]\s*=>\s*['\"]%env\(resolve:MAUTIC_TWIG_CACHE_DIR\)%['\"]")
 _PHP_TOKEN = re.compile(r"\s+|//[^\n]*|\#[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|=>|.")
 _LITERAL = re.compile(r"(['\"])([^'\"\\\x00]+)\1")
-_MAX_CONFIG_BYTES = 128 * 1024
+# local.php includes instance settings as well as the temp path.
+_MAX_CONFIG_BYTES = 4 * 1024 * 1024
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -104,14 +104,6 @@ def cache_directory(root: str, runtime: str) -> Path:
     except (OSError, RuntimeError) as exc:
         raise ValueError('twig_cache_temp_path_invalid') from exc
     return target
-
-
-def supports_instance(instance: Mapping) -> bool:
-    try:
-        cache_directory(instance['application_root'], instance['runtime'])
-    except (ValueError, OSError):
-        return False
-    return True
 
 
 def _clear_contents(fd: int, device: int) -> int:

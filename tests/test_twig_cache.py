@@ -81,7 +81,7 @@ def test_fails_closed_outside_verified_twig_layout(tmp_path, invalid):
     assert outside.read_text() == 'keep'
 
 
-def test_operation_report_for_exact_supported_instance_only(tmp_path):
+def test_builtin_twig_report_does_not_inspect_instance_cache_layout(tmp_path):
     cfg, root = instance_fixture(tmp_path)
     _, neighbor = instance_fixture(tmp_path, uid='neighbor')
     _layout(root)
@@ -93,7 +93,8 @@ def test_operation_report_for_exact_supported_instance_only(tmp_path):
     assert row['operation_id'] == 'mautic-cache:twig'
     assert row['command']['tokens'] == ['cache:twig']
     assert row['command']['fixed_arguments'] == ['--instance-uid', 'selected']
-    assert collect_operation_support(cfg, operation=twig_cache.OPERATION_ID, instance_uid='neighbor', scenarios=[])['operations'] == []
+    neighbor_report = collect_operation_support(cfg, operation=twig_cache.OPERATION_ID, instance_uid='neighbor', scenarios=[])
+    assert [row['operation_id'] for row in neighbor_report['operations']] == [twig_cache.OPERATION_ID]
     assert Path(cfg.state_db_path).read_bytes() == before
     assert not (root / 'var').exists()
 
@@ -118,7 +119,10 @@ def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monk
             _install_mysql_schema(cfg, connection)
     Path(cfg.config_file_path).touch()
     root = tmp_path / 'mautic'
-    _layout(root)
+    _layout(root, split=True)
+    local_config = root / 'config/local.php'
+    local_config.write_text(local_config.read_text() + '\n/* ' + 'saved setting ' * 14000 + ' */\n')
+    assert local_config.stat().st_size > 128 * 1024
     install = MauticInstall(name='fixture', root=str(root), console_path=str(root / 'bin/console'),
                             instance_uid='instance-0042', runtime='host', source='fixture')
     for module in ('mcd_agent.mautic_local_context', 'mcd_mautic_queue_provider.queue', 'mcd_mautic_queue_provider.filesystem'):
@@ -141,7 +145,11 @@ def test_cli_and_registered_api_run_identical_twig_worker_and_read_receipts(monk
     bad = {**body, 'operation_id': 'twig-invalid', 'idempotency_key': 'twig-invalid',
            'input': {**payload, 'arguments': {'path': '/outside'}}}
     assert service.request('POST', '/api/v1/agent/operations', headers=headers, body=bad)[0] == 422
+    # Admission requires the UID binding, even when the cache layout has not
+    # been inspected. The worker resolves and validates the path at execution.
+    override = _write(root / 'config/config_override.php', '<?php /* transient override */')
     assert service.request('POST', '/api/v1/agent/operations', headers=headers, body=body)[0] == 202
+    override.unlink()
     assert service.request('POST', '/api/v1/agent/operations', headers=headers, body=body)[1]['status'] == 'queued'
     monkeypatch.setattr(sys, 'argv', ['mcd-cli', 'cache:twig', '--instance-uid', install.instance_uid, '--operation-id', 'twig-cli'])
     assert cli.main() == 0
