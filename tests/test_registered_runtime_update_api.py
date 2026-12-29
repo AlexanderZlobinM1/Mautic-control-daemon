@@ -2,15 +2,18 @@ from contextlib import closing
 import json
 from pathlib import Path
 
+import pytest
+
 from mcd_agent import api_runtime_update, apt_jobs, daemon
-from mcd_agent.api import MCDAPIService
+from mcd_agent.api import APIError, MCDAPIService
 from mcd_agent.enrollment import EnrollmentResult
 from mcd_mautic_queue_provider.state import HybridTaskStore
 from mcd_scheduler_core.model import COMMAND_SEPARATOR
 from test_mcd_api import _config
 
 
-def test_registered_runtime_update_replays_one_host_queue_request(monkeypatch, tmp_path):
+@pytest.mark.parametrize("upgrade_registration", [False, True])
+def test_registered_runtime_update_replays_one_host_queue_request(monkeypatch, tmp_path, upgrade_registration):
     cfg = _config(tmp_path)
     cfg.command_timeout_sec = 10
     service = MCDAPIService(cfg)
@@ -21,6 +24,16 @@ def test_registered_runtime_update_replays_one_host_queue_request(monkeypatch, t
             "https://mcc.example", "fixture-state", "fixture-catalog",
         ), "fixture-inbound",
     )
+    if upgrade_registration:
+        # Agents enrolled before runtime-update was added retain their existing bearer.
+        with service.credentials._connection(write=True) as conn:
+            capabilities, = conn.execute(
+                "SELECT capabilities_json FROM api_credentials WHERE revoked_at IS NULL",
+            ).fetchone()
+            conn.execute(
+                "UPDATE api_credentials SET capabilities_json=? WHERE revoked_at IS NULL",
+                (json.dumps([name for name in json.loads(capabilities) if name != "runtime-update"]),),
+            )
     monkeypatch.setattr(api_runtime_update, "available", lambda cfg, registration: bool(registration))
     headers = {"Authorization": "Bearer fixture-inbound"}
     body = {
@@ -55,3 +68,11 @@ def test_registered_runtime_update_replays_one_host_queue_request(monkeypatch, t
     assert terminal["status"] == "succeeded"
     assert terminal["result"] == {"outcome": "deferred", "reason": "backup_in_progress"}
     assert reopened.request("POST", "/api/v1/agent/operations", body=body, headers=headers) == (200, terminal)
+
+    rotated, _ = reopened.credentials.issue_credential(
+        host_uid="fixture-host", capabilities=["runtime-update"],
+    )
+    with pytest.raises(APIError, match="receipt_not_found"):
+        reopened.request(
+            "GET", "/api/v1/agent/receipts/update-op", headers={"Authorization": f"Bearer {rotated}"},
+        )

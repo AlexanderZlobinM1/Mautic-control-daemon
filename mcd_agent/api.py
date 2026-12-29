@@ -678,6 +678,14 @@ class MCDAPIService:
             raise APIError("identity_mismatch", status=409)
         return result
 
+    def _is_registered_controller(self, auth: Mapping[str, Any]) -> bool:
+        registration = self.credentials.registration()
+        return bool(
+            registration
+            and auth["generation"] == registration["generation"]
+            and auth["host_uid"] == registration["host_uid"]
+        )
+
     def _health(self) -> dict[str, Any]:
         if self.health_provider is not None:
             return dict(self.health_provider())
@@ -909,9 +917,7 @@ class MCDAPIService:
             if local:
                 raise APIError("runtime_update_requires_registered_controller", status=403)
             auth = self._auth(headers)
-            registration = self.credentials.registration()
-            if (not registration or auth["generation"] != registration["generation"]
-                    or auth["host_uid"] != registration["host_uid"]):
+            if not self._is_registered_controller(auth):
                 raise APIError("runtime_update_requires_registered_controller", status=403)
         else:
             auth = {"generation": 0} if local else self._auth(headers, operation)
@@ -1096,7 +1102,12 @@ class MCDAPIService:
             receipt = self.receipts.get(operation_id)
             if receipt is None:
                 raise APIError("receipt_not_found", status=404)
-            if receipt.get("generation") != auth["generation"] or receipt.get("operation") not in auth["capabilities"]:
+            operation = receipt.get("operation")
+            if receipt.get("generation") != auth["generation"]:
+                raise APIError("receipt_not_found", status=404)
+            if operation not in auth["capabilities"] and not (
+                operation == api_runtime_update.OPERATION and self._is_registered_controller(auth)
+            ):
                 raise APIError("receipt_not_found", status=404)
             return 200, self.receipts.observe_queue(receipt)
         raise APIError("route_not_found", status=404)
