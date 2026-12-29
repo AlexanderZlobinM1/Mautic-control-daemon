@@ -17741,7 +17741,10 @@ def _dispatch_manual_requests_for_root(
                 now_ts=time.time(),
             )
             if not prepared:
-                store.finish_manual_request(req_id, "skipped", prepare_reason)
+                # The running segment owns this dependency until it exits.
+                # Leave the same request pending and consider other work.
+                if prepare_reason not in {"manual_dependency_overlap_running", "manual_overlap_active"}:
+                    store.finish_manual_request(req_id, "skipped", prepare_reason)
                 continue
 
         def launch() -> bool:

@@ -850,12 +850,12 @@ def manual_claim(
     items = set(normalize_ids(state.get("items"))) | set(normalize_ids(state.get("follow_up")))
     finished = set(normalize_ids(state.get("done"))) | set(normalize_ids(state.get("errors")))
     active = set(normalize_ids(state.get("claimed"))) | set(normalize_ids(state.get("running")))
-    if set(ids) & finished:
-        return state, False, "manual_overlap_terminal"
     if set(ids) & active:
         return state, False, "manual_overlap_active"
 
-    claimed_ids = [sid for sid in ids if sid in items]
+    # A new manual request can run after a scheduled item finishes. Only
+    # claim unfinished cycle items so its result cannot rewrite that cycle.
+    claimed_ids = [sid for sid in ids if sid in items and sid not in finished]
     state["claimed"] = normalize_ids([*state.get("claimed", []), *claimed_ids])
     if claimed_ids:
         state["status"] = "active"

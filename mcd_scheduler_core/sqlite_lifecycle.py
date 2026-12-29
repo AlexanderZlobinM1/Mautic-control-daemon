@@ -137,9 +137,9 @@ def read_bound(conn: sqlite3.Connection, request_key: str) -> dict[str, object] 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(manual_requests)")}
     if "request_key" not in columns:
         return None
-    fields = ("status", "launched_at", "finished_at")
+    fields = ("id", "task_type", "entity_id", "status", "launched_at", "finished_at", "note")
     row = conn.execute(
-        "SELECT status,launched_at,finished_at FROM manual_requests WHERE request_key=?",
+        "SELECT id,task_type,entity_id,status,launched_at,finished_at,note FROM manual_requests WHERE request_key=?",
         (request_key,),
     ).fetchone()
     return dict(zip(fields, row)) if row is not None else None

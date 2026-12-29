@@ -422,6 +422,18 @@ it does not accept a command or executable. Long-running adapters will return
 TaskStore/supervision/receipt semantics; status polling is never a delivery
 channel for a new job.
 
+
+For a registered `mautic-task`, HTTP 202 indicates that MCD has accepted the
+operation. Read the receipt for the same `operation_id` to confirm execution.
+While it waits, `status` is `queued`, `result.queue_status` is `pending`, and
+`started_at` is absent. Once the scheduler starts that request, the receipt
+returns `status: "running"` and the durable UTC `started_at` timestamp.
+The receipt's instance UID and `result.queue_request_id`, `task_type` and
+`entity_id` identify the exact local request. For example, a request to update
+segment 125 has `task_type: "segment"` and `entity_id: 125`. A task with no
+entity ID returns `null` for `entity_id`. The terminal receipt retains these
+fields and the start time if the request ran.
+
 ## Failure contract
 
 Errors use a stable `error_code` and do not echo secrets, raw subprocess

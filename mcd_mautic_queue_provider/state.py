@@ -1532,7 +1532,8 @@ class HybridTaskStore(SQLiteTaskStore):
         placeholders, aliases = self._mysql_alias_where()
         try:
             rows = self._mysql_query(
-                f"SELECT r.status,r.launched_at,r.finished_at FROM `{records}` AS b JOIN `{requests}` AS r "
+                "SELECT r.id,r.task_type,r.entity_id,r.status,r.launched_at,r.finished_at,r.note "
+                f"FROM `{records}` AS b JOIN `{requests}` AS r "
                 "ON r.host_name=b.host_name AND r.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(b.payload_json,'$.id')) AS UNSIGNED) "
                 f"WHERE b.host_name IN ({placeholders}) AND b.`key`=%s",
                 (*aliases, _bound_request_record(request_key)),

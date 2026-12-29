@@ -587,8 +587,150 @@ def test_typed_mautic_queue_has_one_durable_request_and_terminal_readback(monkey
     reopened = MCDAPIService(service.cfg, credentials=service.credentials, receipts=service.receipts)
     _, receipt = reopened.request("GET", status_path, headers=headers)
     assert receipt["status"] == "succeeded"
-    assert receipt["result"] == {"queue_status": "done"}
+    assert receipt["result"] == {
+        "queue_status": "done", "queue_request_id": rows[0]["id"], "task_type": "segment", "entity_id": 17,
+    }
     assert reopened.request("POST", "/api/v1/agent/operations", **kwargs) == (200, receipt)
+
+
+def test_registered_segment_waits_for_running_cycle_and_dispatches_same_request(monkeypatch, tmp_path):
+    import subprocess
+    import sys
+    import time
+    from collections import deque
+    from contextlib import closing
+
+    from mcd_agent import api_mautic_queue, daemon
+    from mcd_agent.segment_admission import sync_cycle
+
+    service = _service(tmp_path)
+    service.cfg.command_timeout_sec = 60
+    console = tmp_path / "mautic" / "bin" / "console"
+    console.parent.mkdir(parents=True)
+    console.touch()
+    root = str(console.parent.parent)
+    install = MauticInstall(
+        name="fixture", root=root, console_path=str(console),
+        instance_uid="instance-0042", runtime_php_bin="/usr/bin/php", runtime_user="www-data",
+        source="fixture",
+    )
+    monkeypatch.setattr(api_mautic_queue, "load_cached_install", lambda *_args, **_kwargs: install)
+    monkeypatch.setattr(api_mautic_queue, "instance_maintenance_paused", lambda *_: False)
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lambda *_args, **_kwargs: install)
+
+    token, generation = service.credentials.issue_credential(
+        host_uid=service.identity["host_uid"], capabilities=["mautic-task"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    operations = "/api/v1/agent/operations"
+    segment_receipt = "/api/v1/agent/receipts/segment-125"
+    request_body = {
+        "schema": "mcd-agent-operation-request-v1", "operation": "mautic-task",
+        "operation_id": "segment-125", "run_id": "native-run", "idempotency_key": "segment-key",
+        "scope": {"host_uid": service.identity["host_uid"], "instance_uid": install.instance_uid},
+        "input": {"task": "segments-update", "arguments": {"segment_id": 125}},
+    }
+    cache_body = {
+        **request_body, "operation_id": "cache-op", "idempotency_key": "cache-key",
+        "input": {"task": "cache-clear"},
+    }
+
+    assert service.request("POST", operations, body=request_body, headers=headers)[0] == 202
+    assert service.request("POST", operations, body=cache_body, headers=headers)[0] == 202
+
+    spawned = []
+
+    def spawn(_config, *, args, **_kwargs):
+        spawned.append(args)
+        return subprocess.Popen([sys.executable, "-c", "pass"])
+
+    monkeypatch.setattr(daemon, "_spawn_scheduler_task", spawn)
+    monkeypatch.setattr(daemon, "_SEGMENT_DISPATCH_WAKEUP", None)
+
+    with closing(daemon.TaskStore(service.cfg.state_db_path, service.cfg)) as store:
+        first_id = store.pending_manual_requests(root)[0]["id"]
+        cycle_key = daemon._segment_cycle_key(root)
+        state, _, _ = sync_cycle(
+            None, planned_ids=[125], never_built=[125], running_ids=[125], now_ts=time.time(),
+        )
+        store.put_runtime_sync(cycle_key, state)
+        automatic = daemon.RunningTask(
+            row_id=0, root=root, task_key=daemon._task_key(root, "segment", 125),
+            task_type="segment", entity_id=125, command_str="fixture",
+            timeout_sec=60, attempts=1, started_at=time.time(), pid=42,
+        )
+        automatic.row_id = store.add_running(automatic)
+        running = {automatic.task_key: automatic}
+        popens = {}
+
+        def dispatch():
+            daemon._dispatch_manual_requests_for_root(
+                config=service.cfg, store=store, running=running, popens=popens,
+                root=root, mautic_major=7,
+                seg_sql_ring=deque(), seg_prio_ring=deque(), seg_reg_ring=deque(),
+                trg_prio_ring=deque(), trg_reg_ring=deque(), reb_prio_ring=deque(), reb_reg_ring=deque(),
+            )
+
+        try:
+            dispatch()
+            dispatch()
+            assert [args[-2:] for args in spawned] == [["cache:clear", "--no-interaction"]]
+            _, queued = service.request("GET", segment_receipt, headers=headers)
+            assert queued["status"] == "queued"
+            assert queued["operation_id"] == "segment-125"
+            assert queued["instance_uid"] == install.instance_uid
+            assert queued["result"] == {
+                "queue_status": "pending", "queue_request_id": first_id, "task_type": "segment", "entity_id": 125,
+            }
+            assert "started_at" not in queued
+            row, = store.pending_manual_requests(root)
+            assert row["id"] == first_id
+            assert row["request_key"] == f"mcd-api:{generation}:segment-125"
+            assert row["launched_at"] is None
+
+            cache_key = daemon._task_key(root, "cache_clear", None)
+            assert popens[cache_key].wait(timeout=10) == 0
+            cache_task = running.pop(cache_key)
+            store.finish(cache_task.row_id, "done", 0, None)
+            store.finish_manual_request(cache_task.manual_request_id, "done")
+            store.finish(automatic.row_id, "done", 0, None)
+            del running[automatic.task_key]
+            daemon._segment_cycle_terminal(
+                store, root=root, entity_id=125, success=True, note=None, now_ts=time.time(),
+            )
+            assert store.get_runtime_sync(cycle_key)["done"] == [125]
+
+            dispatch()
+            dispatch()
+            assert len(spawned) == 2
+            assert spawned[1][-4:] == ["mautic:segments:update", "-i", "125", "--no-interaction"]
+            manual = running[automatic.task_key]
+            assert manual.manual_request_id == first_id
+            _, started = service.request("GET", segment_receipt, headers=headers)
+            assert started["status"] == "running"
+            assert started["operation_id"] == queued["operation_id"]
+            assert started["instance_uid"] == queued["instance_uid"]
+            assert started["result"] == {**queued["result"], "queue_status": "launched"}
+            assert started["started_at"] >= started["accepted_at"]
+            assert service.request("POST", operations, body=request_body, headers=headers) == (202, started)
+            assert not store.pending_manual_requests(root)
+
+            assert popens[automatic.task_key].wait(timeout=10) == 0
+            store.finish(manual.row_id, "done", 0, None)
+            store.finish_manual_request(first_id, "done")
+            daemon._segment_cycle_manual_terminal(
+                store, root=root, request_id=first_id, success=True, note=None, now_ts=time.time(),
+            )
+            _, completed = service.request("GET", segment_receipt, headers=headers)
+            assert completed["status"] == "succeeded"
+            assert completed["started_at"] == started["started_at"]
+            assert completed["result"] == {**queued["result"], "queue_status": "done"}
+            assert store.get_runtime_sync(cycle_key)["done"] == [125]
+        finally:
+            for process in popens.values():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
 
 
 @pytest.mark.parametrize(

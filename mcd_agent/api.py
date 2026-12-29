@@ -540,14 +540,35 @@ class APIReceiptStore:
         if row is None:
             return receipt
         status = row["status"]
+        observed = dict(receipt)
+        queue_result = {"queue_status": status}
+        if operation == "mautic-task":
+            queue_result.update(queue_request_id=row["id"], task_type=row["task_type"], entity_id=row["entity_id"])
+            observed["result"] = queue_result
+            if row["launched_at"] is not None:
+                observed["started_at"] = datetime.fromtimestamp(
+                    row["launched_at"], tz=timezone.utc,
+                ).isoformat().replace("+00:00", "Z")
         if status in {"pending", "launched"}:
-            return {**receipt, "status": "queued" if status == "pending" else "running"}
+            observed["status"] = "queued" if status == "pending" else "running"
+            return observed
         if not row["finished_at"]:
             return receipt
         terminal = {"done": "succeeded", "cancelled": "cancelled", "skipped": "blocked"}.get(status, "failed")
-        result = {**receipt, "status": terminal, "completed_at": datetime.fromtimestamp(
+        result = {**observed, "status": terminal, "completed_at": datetime.fromtimestamp(
             row["finished_at"], tz=timezone.utc).isoformat().replace("+00:00", "Z")}
-        result["result"] = {"queue_status": status}
+        result["result"] = queue_result
+        if operation == "mautic-task" and status == "skipped":
+            admission_reason = row.get("note")
+            if admission_reason in {
+                "instance_binding_changed",
+                "passive_profile_user_dispatch_disabled",
+                "manual_dependency_overlap_static_lanes",
+                "manual_dependency_overlap_ordinary",
+                "manual_dependency_overlap_static",
+                "manual_static_claim_conflict",
+            }:
+                result["result"]["admission_reason"] = admission_reason
         if operation in api_plugin_queue.MUTATIONS:
             if status not in {"cancelled", "skipped"}:
                 native, error_code = api_plugin_queue.terminal_result(self.state_db_path, receipt)
