@@ -12,7 +12,7 @@ class _Store:
     def __init__(self) -> None:
         self.finished: list[tuple[int, str, str]] = []
 
-    def pending_manual_requests(self, root: str, limit: int = 32):
+    def pending_manual_requests(self, root: str | None, limit: int = 32, **kwargs):
         return [
             {
                 "id": 17,
@@ -32,10 +32,11 @@ class _PassivePluginStore(_Store):
         super().__init__()
         self.launched: list[tuple[int, str]] = []
 
-    def pending_manual_requests(self, root: str, limit: int = 32):
-        return [
+    def pending_manual_requests(self, root, limit=32, *, task_type=None, exclude_task_type=None):
+        rows = [
             {
                 "id": 18,
+                "root": "/var/www/mautic",
                 "task_type": "plugins_apply",
                 "entity_id": None,
                 "command_str": "mcd-cli\x1fplugins\x1f--machine-result\x1f--operation-id\x1fpassive-plugin-18",
@@ -49,6 +50,8 @@ class _PassivePluginStore(_Store):
                 "timeout_sec": 1800,
             },
         ]
+        return [row for row in rows if (task_type is None or row["task_type"] == task_type)
+                and row["task_type"] != exclude_task_type]
 
     def mark_manual_request_launched(self, req_id: int, task_key: str) -> None:
         self.launched.append((req_id, task_key))
@@ -111,15 +114,18 @@ def test_passive_cli_rejects_every_user_task_command() -> None:
         assert "passive profile rejects MCD user-task execution" in output
 
 
-def test_passive_dispatch_runs_durable_plugin_jobs_but_rejects_scheduler_tasks(tmp_path) -> None:
+def test_passive_dispatch_runs_durable_plugin_jobs_but_rejects_scheduler_tasks(monkeypatch, tmp_path) -> None:
     store = _PassivePluginStore()
     rings = _rings()
     config = SimpleNamespace(
         profile_name="passive",
         command_timeout_sec=1800,
         state_db_path=str(tmp_path / "mcd-state.db"),
+        backup_enabled=False,
     )
 
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install",
+                        lambda *a, **kw: SimpleNamespace(root=kw["root"]))
     with patch.object(daemon, "_submit_if_slot", return_value=True) as submit:
         daemon._dispatch_manual_requests_for_root(
             config=config,
@@ -129,6 +135,12 @@ def test_passive_dispatch_runs_durable_plugin_jobs_but_rejects_scheduler_tasks(t
             root="/var/www/mautic",
             monitor_cycle_done=None,
             **rings,
+        )
+
+        submit.assert_not_called()
+        daemon._dispatch_plugin_manual_request(
+            config=config, store=store, running={}, popens={},
+            backup_running=False,
         )
 
     assert store.finished == [(19, "skipped", "passive_profile_user_dispatch_disabled")]

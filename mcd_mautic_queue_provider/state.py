@@ -1634,22 +1634,31 @@ class HybridTaskStore(SQLiteTaskStore):
         return int(cur.lastrowid)
 
     @_task_store_serialized
-    def pending_manual_requests(self, root: str, limit: int = 32) -> list[dict[str, object]]:
+    def pending_manual_requests(
+        self, root: str | None, limit: int = 32, *,
+        task_type: str | None = None, exclude_task_type: str | None = None,
+    ) -> list[dict[str, object]]:
         lim = max(1, int(limit))
         if self._mysql_mode:
             table = self._mysql_tables.get("manual_requests", "")
             if table and self._mysql_available():
                 try:
                     placeholders, aliases = self._mysql_alias_where()
+                    clauses = [f"host_name IN ({placeholders})", "status='pending'"]
+                    params = list(aliases)
+                    if root is not None:
+                        clauses.append("root=%s")
+                        params.append(str(root))
+                    if task_type is not None:
+                        clauses.append("task_type=%s")
+                        params.append(task_type)
+                    if exclude_task_type is not None:
+                        clauses.append("task_type<>%s")
+                        params.append(exclude_task_type)
                     rows = self._mysql_query(
-                        f"""
-                        SELECT *
-                        FROM `{table}`
-                        WHERE host_name IN ({placeholders}) AND status='pending' AND root=%s
-                        ORDER BY requested_at ASC, id ASC
-                        LIMIT {lim}
-                        """,
-                        (*aliases, str(root)),
+                        f"SELECT * FROM `{table}` WHERE {' AND '.join(clauses)} "
+                        f"ORDER BY requested_at ASC, id ASC LIMIT {lim}",
+                        tuple(params),
                     )
                     for row in rows:
                         note = str(row.get("note") or "")
@@ -1659,7 +1668,9 @@ class HybridTaskStore(SQLiteTaskStore):
                 except Exception:
                     pass
 
-        return super().pending_manual_requests(root, lim)
+        return super().pending_manual_requests(
+            root, lim, task_type=task_type, exclude_task_type=exclude_task_type,
+        )
 
     @_task_store_serialized
     def get_manual_request_status(self, req_id: int) -> str | None:

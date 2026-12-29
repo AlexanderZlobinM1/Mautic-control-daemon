@@ -15875,10 +15875,13 @@ def _submit_if_slot_uncoordinated(
     if store.has_running_task_key(key):
         return False
     if manual_request_id is not None:
-        if task_type == "plugins_apply" and _manual_plugin_queue_busy(running):
-            return False
-        if any(
-            task.root == root and task.manual_request_id is not None
+        if task_type == "plugins_apply":
+            if _manual_plugin_queue_busy(running):
+                return False
+        elif any(
+            task.root == root
+            and task.manual_request_id is not None
+            and getattr(task, "task_type", "") != "plugins_apply"
             for task in running.values()
         ):
             return False
@@ -15919,16 +15922,12 @@ def _submit_if_slot_uncoordinated(
     ):
         return False
     dedicated_super = str(task_type or "").strip().lower() in _SCHEDULER_SUPER_PRIORITY_TASK_TYPES
-    host_slots = _scheduler_host_slots_available(
-        config,
-        running,
-        task_type,
-        root=root,
-        store=store,
-    )
-    if not manual_override and not dedicated_super and host_slots is not None and host_slots <= 0:
-        return False
     if not manual_override and not dedicated_super:
+        host_slots = _scheduler_host_slots_available(
+            config, running, task_type, root=root, store=store,
+        )
+        if host_slots is not None and host_slots <= 0:
+            return False
         instance_slots = _scheduler_instance_slots_available(
             config,
             running,
@@ -16310,6 +16309,7 @@ def _monitor_running(
     segment_liveness_probe: Callable[[RunningTask], Mapping[str, object] | bool] | None = None,
     import_liveness_probe: Callable[[RunningTask], Mapping[str, object] | bool] | None = None,
     roots: set[str] | None = None,
+    task_type: str | None = None,
 ) -> None:
     now = time.time()
     db_configs = db_configs_by_root or {}
@@ -16823,6 +16823,8 @@ def _monitor_running(
 
     for key, task in list(running.items()):
         if roots is not None and str(task.root) not in roots:
+            continue
+        if task_type is not None and task.task_type != task_type:
             continue
         _plugin_operation_runtime_heartbeat(store, task, now)
         _monitor_sequential_batch_children(task)
@@ -17570,6 +17572,69 @@ def _dispatch_host_manual_requests(
         return
 
 
+def _dispatch_plugin_manual_request(
+    *,
+    config: AgentConfig,
+    store: TaskStore,
+    running: dict[str, RunningTask],
+    popens: dict[str, subprocess.Popen[bytes]],
+    backup_running: bool,
+) -> None:
+    """Start the oldest durable plugin request independently of the Mautic planner."""
+    if _manual_plugin_queue_busy(running) or _scheduler_maintenance_paused(config):
+        return
+    backup_paused, _ = _backup_dispatch_pause_state(config, backup_running=backup_running)
+    if backup_paused:
+        return
+
+    pending = store.pending_manual_requests(None, limit=1, task_type="plugins_apply")
+    if not pending:
+        return
+    row = pending[0]
+    root = str(row["root"])
+
+    from mcd_agent.mautic_local_context import load_cached_install
+    from mcd_agent.plugin_jobs import output_paths as plugin_job_output_paths
+
+    req_id = int(row["id"])
+    try:
+        install = load_cached_install(config, instance_uid=row.get("request_instance_uid"), root=root)
+    except ValueError:
+        store.finish_manual_request(req_id, "skipped", "instance_binding_changed")
+        return
+    if not _scheduler_install_is_runnable(install):
+        return
+
+    args = str(row["command_str"] or "").split(_CMD_SEP)
+    try:
+        operation_index = args.index("--operation-id")
+        stdout_path, stderr_path = plugin_job_output_paths(
+            config.state_db_path, args[operation_index + 1].strip(),
+        )
+    except (ValueError, IndexError):
+        store.finish_manual_request(req_id, "failed", "plugin_operation_id_missing")
+        return
+    Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
+    launched = _submit_if_slot(
+        config=config,
+        store=store,
+        running=running,
+        root=root,
+        task_type="plugins_apply",
+        entity_id=None,
+        args=args,
+        timeout_sec=int(row["timeout_sec"] or config.command_timeout_sec),
+        max_parallel_for_type=1,
+        popens=popens,
+        ignore_limit=True,
+        manual_request_id=req_id,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+    )
+    if launched:
+        store.mark_manual_request_launched(req_id, _task_key(root, "plugins_apply", None))
+
+
 def _dispatch_manual_requests_for_root(
     *,
     config: AgentConfig,
@@ -17590,43 +17655,18 @@ def _dispatch_manual_requests_for_root(
     segment_super_priority_ids: set[int] | None = None,
     segment_priority_ids: set[int] | None = None,
 ) -> None:
-    pending = store.pending_manual_requests(root, limit=64)
+    pending = store.pending_manual_requests(root, limit=64, exclude_task_type="plugins_apply")
     if not pending:
         return
-    passive_profile = str(getattr(config, "profile_name", "") or "").strip().lower() == "passive"
-    if passive_profile:
-        # Passive disables scheduler-owned Mautic work, not explicit plugin
-        # management.  Plugin jobs are already durable, explicitly requested
-        # operations and must reach the normal supervisor/terminal-receipt
-        # path.  Reject only the scheduler/manual task families that passive
-        # owns, while preserving unrelated plugin requests in FIFO order.
-        rejected = 0
-        dispatchable: list[dict[str, object]] = []
+    if str(getattr(config, "profile_name", "") or "").strip().lower() == "passive":
         for row in pending:
-            task_type = str(row.get("task_type") or "").strip().lower()
-            if task_type == "plugins_apply":
-                dispatchable.append(row)
-                continue
-            try:
-                req_id = int(row["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            store.finish_manual_request(req_id, "skipped", "passive_profile_user_dispatch_disabled")
-            rejected += 1
-        pending = dispatchable
-        if not pending:
-            if rejected:
-                logging.warning(
-                    "[%s] passive profile rejected manual user-task dispatch requests=%s; plugin management remains enabled",
-                    root,
-                    rejected,
-                )
-            return
+            store.finish_manual_request(int(row["id"]), "skipped", "passive_profile_user_dispatch_disabled")
         logging.warning(
-            "[%s] passive profile rejected manual user-task dispatch requests=%s; dispatching explicit plugin jobs",
+            "[%s] passive profile rejected manual user-task dispatch requests=%s",
             root,
-            rejected,
+            len(pending),
         )
+        return
     manual_segment_snapshot: Mapping[object, object] | None = None
     manual_segment_parents: dict[int, set[int]] = {}
     if db is not None:
@@ -17702,19 +17742,6 @@ def _dispatch_manual_requests_for_root(
                 store.finish_manual_request(req_id, "skipped", prepare_reason)
                 continue
 
-        stdout_path = ""
-        stderr_path = ""
-        if task_type == "plugins_apply":
-            try:
-                from mcd_agent.plugin_jobs import output_paths as plugin_job_output_paths
-
-                operation_index = args.index("--operation-id")
-                operation_id = str(args[operation_index + 1]).strip()
-                stdout_path, stderr_path = plugin_job_output_paths(config.state_db_path, operation_id)
-                Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
-            except (ValueError, IndexError):
-                store.finish_manual_request(req_id, "failed", "plugin_operation_id_missing")
-                continue
         def launch() -> bool:
             return _submit_if_slot(
                 config=config,
@@ -17729,8 +17756,6 @@ def _dispatch_manual_requests_for_root(
                 popens=popens,
                 ignore_limit=True,
                 manual_request_id=req_id,
-                stdout_path=stdout_path,
-                stderr_path=stderr_path,
             )
 
         def release_claim() -> None:
@@ -17743,9 +17768,11 @@ def _dispatch_manual_requests_for_root(
                 )
 
         result = dispatch_manual_request(
-            store=store, running=running, root=root, request_id=req_id,
-            task_key=_task_key(root, task_type, entity_id), launch=launch, release_claim=release_claim,
-            shared_lane_busy=lambda: task_type == "plugins_apply" and _manual_plugin_queue_busy(running),
+            store=store,
+            running={key: task for key, task in running.items()
+                     if getattr(task, "task_type", "") != "plugins_apply"},
+            root=root, request_id=req_id, task_key=_task_key(root, task_type, entity_id),
+            launch=launch, release_claim=release_claim, shared_lane_busy=lambda: False,
         )
         if result == "pending":
             break
@@ -18398,7 +18425,7 @@ def scheduler_ticks(
 
         ordinary_plan_wakeup.set()
 
-    def _monitor_one_root(root: str) -> None:
+    def _monitor_one_root(root: str, *, plugin_only: bool) -> None:
         """Run the canonical lifecycle monitor for one root-local slice."""
 
         try:
@@ -18417,6 +18444,7 @@ def scheduler_ticks(
                 segment_liveness_probe=_segment_liveness_probe,
                 import_liveness_probe=_import_liveness_probe,
                 roots={root},
+                task_type="plugins_apply" if plugin_only else None,
             )
         finally:
             with _SCHEDULER_RUNTIME_LOCK:
@@ -18452,7 +18480,9 @@ def scheduler_ticks(
         # Idle inventory roots require no lifecycle poll.  Durable running rows
         # and adopted external work are the complete ownership set after a
         # restart, so thread/work growth is independent of inventory size.
-        roots = {str(task.root).strip() for task in running.values() if str(task.root).strip()}
+        active_tasks = running.values()
+        roots = {task.root for task in active_tasks if task.root}
+        plugin_roots = {task.root for task in active_tasks if task.task_type == "plugins_apply"}
         roots.update(
             str(row.get("root") or "").strip()
             for row in store.running_rows()
@@ -18471,11 +18501,14 @@ def scheduler_ticks(
             if root in lifecycle_monitor_futures:
                 continue
             with _SCHEDULER_RUNTIME_LOCK:
-                if root in main_dispatch_busy_roots or root in lifecycle_monitor_busy_roots:
+                plugin_only = root in main_dispatch_busy_roots
+                if root in lifecycle_monitor_busy_roots or (plugin_only and root not in plugin_roots):
                     continue
                 lifecycle_monitor_busy_roots.add(root)
             try:
-                lifecycle_monitor_futures[root] = lifecycle_control_executor.submit(_monitor_one_root, root)
+                lifecycle_monitor_futures[root] = lifecycle_control_executor.submit(
+                    _monitor_one_root, root, plugin_only=plugin_only,
+                )
             except Exception:
                 with _SCHEDULER_RUNTIME_LOCK:
                     lifecycle_monitor_busy_roots.discard(root)
@@ -20895,6 +20928,18 @@ def scheduler_ticks(
             else:
                 time.sleep(1.0)
 
+    def _dispatch_host_plugin_jobs() -> None:
+        local_backup_running = config.backup_enabled and (
+            (backup_thread is not None and backup_thread.is_alive()) or backup_lock_active(config)
+        )
+        _dispatch_plugin_manual_request(
+            config=config,
+            store=store,
+            running=running,
+            popens=popens,
+            backup_running=local_backup_running,
+        )
+
     def _host_manual_job_worker() -> None:
         while _test_stop_event is None or not _test_stop_event.is_set():
             try:
@@ -20906,6 +20951,10 @@ def scheduler_ticks(
                 )
             except Exception as exc:
                 logging.warning("host manual job dispatch failed: %s", exc)
+            try:
+                _dispatch_host_plugin_jobs()
+            except Exception as exc:
+                logging.warning("plugin manual job dispatch failed: %s", exc)
             if _test_stop_event is not None:
                 _test_stop_event.wait(1.0)
             else:
@@ -21373,6 +21422,7 @@ def scheduler_ticks(
             running=running,
             popens=popens,
         )
+        _dispatch_host_plugin_jobs()
 
     def _maintenance_cleanup_worker() -> None:
         """Drain the service ring without sharing the ordinary dispatch loop."""

@@ -1,16 +1,18 @@
 from contextlib import closing
+from collections import deque
 from dataclasses import dataclass
 import hashlib
 import io
 import json
 import tarfile
 import zipfile
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from mcd_agent import api_plugin_queue, plugin_jobs
+from mcd_agent import api_plugin_queue, daemon, plugin_jobs
 from mcd_agent.api import APIError, MCDAPIService
 from mcd_agent.enrollment import EnrollmentResult
 from mcd_agent.models import MauticInstall
@@ -298,6 +300,13 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
     cfg = _config(tmp_path)
     Path(cfg.config_file_path).touch()
     cfg.command_timeout_sec = 60
+    cfg.state_backend = "mysql_hybrid"
+    cfg.state_mysql_host = "127.0.0.1"
+    cfg.state_mysql_user = "root"
+    cfg.scheduler_pause_flag_path = str(tmp_path / "scheduler.pause")
+    cfg.backup_enabled = True
+    cfg.backup_schedule_enabled = False
+    cfg.worker_watchdog_sec = 0
     root = tmp_path / "mautic"
     root.mkdir()
     install = MauticInstall(
@@ -319,6 +328,10 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
         name="neighbor", root=str(other_root), console_path=str(other_root / "bin/console"),
         instance_uid="instance-0043", source="fixture",
     )
+    for target in (install, neighbor):
+        console = Path(target.console_path)
+        console.parent.mkdir()
+        console.touch()
     installs = {target.instance_uid: target for target in (install, neighbor)}
     monkeypatch.setattr(api_plugin_queue, "load_cached_install", lambda cfg, *, instance_uid, root=None: installs[instance_uid])
     monkeypatch.setattr(api_plugin_queue, "instance_maintenance_paused", lambda *a: False)
@@ -351,7 +364,46 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
         status, receipt = service.request("POST", "/api/v1/agent/operations", body=other_body, headers=headers)
         assert status == 202 and receipt["status"] == "queued"
 
-    with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
+    def native_receipt(request_body):
+        return plugin_jobs.with_receipt({
+            "schema": "mcd-plugin-operation-result-v2", "operation_id": request_body["operation_id"],
+            "instance_uid": request_body["scope"]["instance_uid"],
+            "action": api_plugin_queue.MUTATIONS[request_body["operation"]], "terminal": True,
+            "status": "success", "rc": 0,
+        })
+
+    native = native_receipt(body)
+    neighbor_native = native_receipt(other_body)
+
+    def lookup(_config, *, instance_uid, root):
+        target = installs[instance_uid]
+        assert target.root == root
+        return target
+
+    monkeypatch.setattr("mcd_agent.mautic_local_context.load_cached_install", lookup)
+    # Keep launch, durable attempt, and completion real. The offline child
+    # substitutes only for the native plugin executor's filesystem work.
+    spawn = daemon._spawn_command
+    launched = []
+
+    def fixture_child(*, args, **kwargs):
+        task_type = kwargs["ownership"]["type"]
+        launched.append((task_type, kwargs["root"]))
+        if task_type == "plugins_apply":
+            assert "-m" in args and "mcd_agent.api_plugin_queue" in args
+            assert args[args.index("--root") + 1] == kwargs["root"]
+            operation_id = args[args.index("--operation-id") + 1]
+            receipt = {"plugin-op": native, "plugin-neighbor": neighbor_native}[operation_id]
+            child = "print(" + repr("MCD_PLUGIN_OPERATION_RESULT=" + json.dumps(receipt)) + ")"
+        else:
+            assert task_type == "cache_clear"
+            child = "pass"
+        return spawn(args=[sys.executable, "-c", child], **kwargs)
+
+    monkeypatch.setattr(daemon, "_spawn_command", fixture_child)
+
+    with closing(api_plugin_queue.HybridTaskStore(cfg.state_db_path, cfg)) as store:
+        assert not store._mysql_mode
         row, = store.pending_manual_requests(str(root))
         assert row["task_type"] == "plugins_apply"
         assert row["request_instance_uid"] == install.instance_uid
@@ -366,22 +418,89 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
         assert neighboring_row["request_key"] == "mcd-api:5:plugin-neighbor"
         assert neighboring_row["request_instance_uid"] == neighbor.instance_uid
         assert row["id"] != neighboring_row["id"]
-        store.mark_manual_request_launched(row["id"], "fixture")
-        store.finish_manual_request(row["id"], "done")
-    native = plugin_jobs.with_receipt({
-        "schema": "mcd-plugin-operation-result-v2", "operation_id": "plugin-op",
-        "instance_uid": install.instance_uid, "action": api_plugin_queue.MUTATIONS[body["operation"]], "terminal": True,
-        "status": "success", "rc": 0,
-    })
-    output = Path(plugin_jobs.output_paths(cfg.state_db_path, "plugin-op")[0])
-    output.parent.mkdir()
-    output.write_text("MCD_PLUGIN_OPERATION_RESULT=" + json.dumps(native))
+
+        running, popens = {}, {}
+        rings = {name: deque() for name in (
+            "seg_sql_ring", "seg_prio_ring", "seg_reg_ring", "trg_prio_ring",
+            "trg_reg_ring", "reb_prio_ring", "reb_reg_ring",
+        )}
+        kwargs = dict(config=cfg, store=store, running=running, popens=popens)
+
+        # The routine planner has no plugin work, including when its DB
+        # context is unavailable. The durable job is picked up by its own tick.
+        def unexpected_db_read():
+            pytest.fail("plugin dispatch consulted the routine segment planner")
+
+        daemon._dispatch_manual_requests_for_root(
+            **kwargs, root=str(root), db=SimpleNamespace(fetch_published_segment_filters=unexpected_db_read),
+            **rings,
+        )
+        assert launched == []
+
+        Path(cfg.scheduler_pause_flag_path).touch()
+        daemon._dispatch_plugin_manual_request(**kwargs, backup_running=False)
+        Path(cfg.scheduler_pause_flag_path).unlink()
+        daemon._dispatch_plugin_manual_request(**kwargs, backup_running=True)
+        with daemon.instance_dispatch_fence(cfg, str(root), exclusive=True):
+            daemon._dispatch_plugin_manual_request(**kwargs, backup_running=False)
+        assert not launched
+        assert store.get_manual_request_status(row["id"]) == "pending"
+        assert store.get_manual_request_status(neighboring_row["id"]) == "pending"
+
+        cache_request = store.enqueue_bound_request(
+            root=str(root), task_type="cache_clear", entity_id=None, command_str="fixture",
+            timeout_sec=60, subject_id=install.instance_uid, request_key="routine-first",
+        )
+        daemon._dispatch_manual_requests_for_root(**kwargs, root=str(root), **rings)
+        daemon._dispatch_plugin_manual_request(**kwargs, backup_running=False)
+        assert launched == [("cache_clear", str(root)), ("plugins_apply", str(root))]
+        assert store.get_manual_request_status(row["id"]) == "launched"
+        assert store.get_manual_request_status(cache_request) == "launched"
+        assert {item["manual_request_id"] for item in store.running_rows()} == {row["id"], cache_request}
+
+        daemon._dispatch_plugin_manual_request(**kwargs, backup_running=False)
+        assert store.get_manual_request_status(neighboring_row["id"]) == "pending"
+
+        # Finish only the routine, then verify a second routine can start
+        # while the original plugin still owns the one host-wide plugin slot.
+        popens[daemon._task_key(str(root), "cache_clear", None)].wait(timeout=10)
+        daemon._monitor_running(**kwargs, task_type="cache_clear")
+        second_routine = store.enqueue_bound_request(
+            root=str(root), task_type="cache_clear", entity_id=None, command_str="fixture",
+            timeout_sec=60, subject_id=install.instance_uid, request_key="routine-second",
+        )
+        daemon._dispatch_manual_requests_for_root(**kwargs, root=str(root), **rings)
+        assert store.get_manual_request_status(second_routine) == "launched"
+
+        for proc in list(popens.values()):
+            proc.wait(timeout=10)
+        daemon._monitor_running(**kwargs, task_type="plugins_apply")
+        assert store.get_manual_request_status(row["id"]) == "done"
+        assert store.get_manual_request_status(second_routine) == "launched"
+        daemon._monitor_running(**kwargs)
+        assert not running
+        assert store.get_manual_request_status(neighboring_row["id"]) == "pending"
     _, receipt = service.request("GET", "/api/v1/agent/receipts/plugin-op", headers=headers)
     assert receipt["status"] == "succeeded"
     assert receipt["result"]["plugin_receipt"] == native
     _, other_receipt = service.request("GET", "/api/v1/agent/receipts/plugin-neighbor", headers=headers)
     assert other_receipt["status"] == "queued"
     assert other_receipt["instance_uid"] == neighbor.instance_uid
+
+    with closing(SQLiteTaskStore(cfg.state_db_path)) as store:
+        daemon._dispatch_plugin_manual_request(
+            config=cfg, store=store, running=running, popens=popens, backup_running=False,
+        )
+        assert launched[-1] == ("plugins_apply", str(other_root))
+        assert launched.count(("plugins_apply", str(root))) == 1
+        assert store.get_manual_request_status(neighboring_row["id"]) == "launched"
+        for proc in list(popens.values()):
+            proc.wait(timeout=10)
+        daemon._monitor_running(config=cfg, store=store, running=running, popens=popens)
+        assert store.get_manual_request_status(neighboring_row["id"]) == "done"
+    _, receipt = service.request("GET", "/api/v1/agent/receipts/plugin-neighbor", headers=headers)
+    assert receipt["result"]["plugin_receipt"] == neighbor_native
+    assert service.request("POST", "/api/v1/agent/operations", body=body, headers=headers)[1]["status"] == "succeeded"
 
     token, _ = service.credentials.issue_credential(host_uid="fixture-host", capabilities=["mautic-task"])
     with pytest.raises(APIError, match="unauthorized"):

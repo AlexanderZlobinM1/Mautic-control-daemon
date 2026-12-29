@@ -145,13 +145,26 @@ class SQLiteTaskStore:
         )
 
     @serialize_store_access
-    def pending_manual_requests(self, root: str, limit: int = 32) -> list[dict[str, object]]:
+    def pending_manual_requests(
+        self, root: str | None, limit: int = 32, *,
+        task_type: str | None = None, exclude_task_type: str | None = None,
+    ) -> list[dict[str, object]]:
+        clauses = ["status='pending'"]
+        params: list[str | int] = []
+        if root is not None:
+            clauses.append("root=?")
+            params.append(str(root))
+        if task_type is not None:
+            clauses.append("task_type=?")
+            params.append(task_type)
+        if exclude_task_type is not None:
+            clauses.append("task_type<>?")
+            params.append(exclude_task_type)
+        params.append(max(1, int(limit)))
         return self._sqlite_fetchall_dicts(
-            """
-            SELECT * FROM manual_requests WHERE status='pending' AND root=?
-            ORDER BY requested_at ASC, id ASC LIMIT ?
-            """,
-            (str(root), max(1, int(limit))),
+            f"SELECT * FROM manual_requests WHERE {' AND '.join(clauses)} "
+            "ORDER BY requested_at ASC, id ASC LIMIT ?",
+            tuple(params),
         )
 
     @serialize_store_access
