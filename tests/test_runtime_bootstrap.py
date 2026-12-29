@@ -162,6 +162,52 @@ def test_backup_leases_protect_activation_in_both_directions(tmp_path: Path) -> 
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_apt_bridge_checks_inherited_backup_lease_during_preflight_and_activation(tmp_path, monkeypatch):
+    import fcntl
+
+    bridge = _load_bridge()
+    install = tmp_path / "install"
+    config = install / "etc" / "mcd.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[backup]\nhost_name="fixture"\nlock_dir="locks"\n')
+    archive = tmp_path / "candidate.tar.gz"
+    archive.touch()
+    lease = install / "locks" / "backup-fixture.lock"
+    lease.parent.mkdir()
+    owner = os.getpid()
+    observed = []
+
+    def verify_lease(path, owner_pid):
+        observed.append((path, owner_pid))
+        with path.open("a+") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return path == lease and owner_pid == owner
+
+    def extract(_archive, stage):
+        stage.mkdir()
+        return {"version": "1.8.8"}
+
+    def stop_before_mutation(*_args, **_kwargs):
+        raise bridge.BridgeError("reached scheduler barrier with inherited lease")
+
+    monkeypatch.setattr(bridge, "_backup_lease_held_by", verify_lease)
+    monkeypatch.setattr(bridge, "_extract_archive", extract)
+    monkeypatch.setattr(bridge, "_installed_distribution_version", lambda _install: "1.8.7")
+    monkeypatch.setattr(bridge, "_capture_profile_authority", lambda *_args: {})
+    monkeypatch.setattr(bridge, "_scheduler_status", lambda *_args: {})
+    monkeypatch.setattr(bridge, "_require_runtime_profile_closure", lambda *_args: {})
+    monkeypatch.setattr(bridge, "_scheduler_barrier", stop_before_mutation)
+
+    args = bridge._parser().parse_args([
+        "--install-dir", str(install), "--archive", str(archive), "--backup-lease-owner", str(owner),
+    ])
+    with lease.open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(bridge.BridgeError, match="reached scheduler barrier with inherited lease"):
+            bridge.bridge(args)
+    assert observed == [(lease, owner), (lease, owner)]
+
+
 def test_scheduler_status_uses_package_entrypoint_and_parses_json(tmp_path: Path) -> None:
     bridge = _load_bridge()
     config = tmp_path / "mcd.toml"
