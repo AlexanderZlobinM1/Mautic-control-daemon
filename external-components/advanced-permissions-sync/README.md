@@ -53,3 +53,13 @@ state report. The component offers the attachment on assigned receivers. It
 applies a locally confirmed request only after fetching the exact snapshot and
 attachment digests again for the live assignment. Existing receivers continue
 to apply the snapshot through the same local command.
+
+An unchanged receiver completes the ordinary exchange without calling the
+synchronization endpoint. Advanced Permissions 1.5.1 accepts a
+`bootstrap_offer` with only the template ID and both digests. It renews a
+matching cached offer or returns the missing `snapshot` and `bootstrap`
+fields. The component requests only those fields through `bootstrap_fetch`
+using `include_snapshot` and `include_bootstrap`. When a local administrator
+has confirmed a request, the same fetch with both flags false verifies the
+current assignment and digests before the local transaction. Version 1.5.0
+still requires both fields to accept an offer.

@@ -98,15 +98,20 @@ def synchronize(local, mcc) -> str:
     return _fetch_and_apply(local, mcc, {"template_id": template_id, "sha256": published}, local_sha, binding_sha)
 
 
-def _fetch_and_apply(local, mcc, ref: dict, local_sha: str, binding_sha: str, *, offered: bool = False) -> str:
+def _fetch_and_apply(
+    local, mcc, ref: dict, local_sha: str, binding_sha: str, *,
+    offered: bool = False, snapshot: str | None = None,
+) -> str:
     published = ref["sha256"]
-    fetched = _check_mcc(mcc, "fetch", **ref)
-    if fetched["status"] != "changed":
-        return fetched["status"]
-    if any(fetched.get(key) != value for key, value in ref.items()):
-        raise SyncError("synchronization_assignment_changed")
+    if snapshot is None:
+        fetched = _check_mcc(mcc, "fetch", **ref)
+        if fetched["status"] != "changed":
+            return fetched["status"]
+        if any(fetched.get(key) != value for key, value in ref.items()):
+            raise SyncError("synchronization_assignment_changed")
+        snapshot = fetched.get("snapshot")
     try:
-        applied = _check_local(local, "apply", snapshot=_snapshot(fetched.get("snapshot"), published),
+        applied = _check_local(local, "apply", snapshot=_snapshot(snapshot, published),
                                sha256=published, local_sha256=local_sha, binding_sha256=binding_sha)
         if _digest(applied.get("applied_sha256")) != published:
             raise SyncError("synchronization_apply_verification_failed")
@@ -119,36 +124,51 @@ def _fetch_and_apply(local, mcc, ref: dict, local_sha: str, binding_sha: str, *,
     return "in_sync"
 
 
-def _bootstrap_content(mcc, ref: dict) -> dict:
-    reply = _check_mcc(mcc, "bootstrap_fetch", **ref)
-    if any(reply.get(key) != value for key, value in ref.items()):
+def _bootstrap_content(mcc, ref: dict, missing: set[str]) -> dict:
+    reply = _check_mcc(mcc, "bootstrap_fetch", **ref,
+                       include_snapshot="snapshot" in missing, include_bootstrap="bootstrap" in missing)
+    if reply["status"] not in {"changed", "in_sync"} or any(reply.get(key) != value for key, value in ref.items()):
         raise SyncError("synchronization_assignment_changed")
-    return {
-        "snapshot": _snapshot(reply.get("snapshot"), ref["sha256"]),
-        "bootstrap": _snapshot(reply.get("bootstrap"), ref["bootstrap_sha256"], limit=MAX_BOOTSTRAP_BYTES),
-    }
+    content = {}
+    if "snapshot" in missing:
+        content["snapshot"] = _snapshot(reply.get("snapshot"), ref["sha256"])
+    if "bootstrap" in missing:
+        content["bootstrap"] = _snapshot(reply.get("bootstrap"), ref["bootstrap_sha256"], limit=MAX_BOOTSTRAP_BYTES)
+    return content
 
 
-def _offer_bootstrap(local, mcc, ref: dict) -> bool:
-    offer = _check_local(local, "bootstrap_offer", **ref, **_bootstrap_content(mcc, ref))
+def _offer_bootstrap(local, mcc, ref: dict) -> tuple[bool, str | None]:
+    try:
+        offer = _check_local(local, "bootstrap_offer", **ref)
+    except SyncError as exc:
+        if str(exc) != "invalid_request":
+            raise
+        # Advanced Permissions 1.5.0 requires both bytes for bootstrap_offer.
+        offer = {"accepted": False, "missing": ["snapshot", "bootstrap"]}
+    content = {}
+    if offer.get("accepted") is False:
+        missing = offer.get("missing")
+        if (not isinstance(missing, list) or not missing
+                or any(field not in ("snapshot", "bootstrap") for field in missing)):
+            raise SyncError("synchronization_bootstrap_offer_invalid")
+        content = _bootstrap_content(mcc, ref, set(missing))
+        offer = _check_local(local, "bootstrap_offer", **ref, **content)
     if offer.get("accepted") is not True:
         raise SyncError("synchronization_bootstrap_offer_invalid")
     pending = _check_local(local, "bootstrap_pending").get("pending")
     if pending is None:
-        return False
+        return False, content.get("snapshot")
     request = pending.get("request_id") if isinstance(pending, dict) else None
     if (not isinstance(request, str) or not re.fullmatch(r"[0-9a-f]{32}", request)
             or any(pending.get(key) != value for key, value in ref.items())):
         raise SyncError("synchronization_bootstrap_request_invalid")
-    # Pull the current assignment and both exact digests again immediately
-    # before committing the locally confirmed request.
-    offer = _check_local(local, "bootstrap_offer", **ref, **_bootstrap_content(mcc, ref))
-    if offer.get("accepted") is not True:
-        raise SyncError("synchronization_bootstrap_offer_invalid")
+    # Revalidate the assignment and both digests, using the already accepted
+    # local offer for the transaction.
+    _bootstrap_content(mcc, ref, set())
     result = _check_local(local, "bootstrap_apply", request_id=request, **ref)
     if type(result.get("created")) is not int or result["created"] < 0:
         raise SyncError("synchronization_bootstrap_result_invalid")
-    return True
+    return True, content.get("snapshot")
 
 
 def publish_bootstrap(local, mcc, digest: str) -> str:
@@ -190,26 +210,22 @@ def reconcile_receiver(local, mcc, assignment: dict, *, bootstrap_enabled: bool)
     digest = _digest(assignment["sha256"])
     ref = {"template_id": template_id, "sha256": digest}
     local_sha = _digest(description.get("sha256"))
-    observed = _check_mcc(mcc, "inspect", mode="receiver", sha256=local_sha)
-    if observed["status"] in {"paused", "unassigned", "conflict"}:
-        return observed["status"]
-    if any(observed.get(key) != value for key, value in ref.items()):
-        raise SyncError("synchronization_assignment_changed")
     created = False
     offered = False
+    snapshot = None
     if bootstrap_enabled:
         attachment = assignment.get("bootstrap_sha256")
         if attachment is not None:
-            created = _offer_bootstrap(local, mcc, {**ref, "bootstrap_sha256": _digest(attachment)})
+            created, snapshot = _offer_bootstrap(local, mcc, {**ref, "bootstrap_sha256": _digest(attachment)})
             offered = not created
             if created:
                 description = _check_local(local, "describe")
                 if description.get("mode") != "receiver":
                     return "unassigned"
+                local_sha = _digest(description.get("sha256"))
         else:
             _check_local(local, "bootstrap_clear")
 
-    local_sha = _digest(description.get("sha256"))
     if local_sha == digest:
         if created:
             _check_mcc(mcc, "result", **ref, applied_sha256=digest)
@@ -218,4 +234,10 @@ def reconcile_receiver(local, mcc, assignment: dict, *, bootstrap_enabled: bool)
         # Creating missing roles preserves existing role matrices. The next
         # ordinary settings exchange applies any remaining differences.
         return "bootstrap_completed"
-    return _fetch_and_apply(local, mcc, ref, local_sha, _digest(description.get("binding_sha256")), offered=offered)
+    observed = _check_mcc(mcc, "inspect", mode="receiver", sha256=local_sha)
+    if observed["status"] in {"paused", "unassigned", "conflict"}:
+        return observed["status"]
+    if any(observed.get(key) != value for key, value in ref.items()):
+        raise SyncError("synchronization_assignment_changed")
+    return _fetch_and_apply(local, mcc, ref, local_sha, _digest(description.get("binding_sha256")),
+                            offered=offered, snapshot=snapshot)
