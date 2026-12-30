@@ -901,3 +901,72 @@ def test_optional_external_plugin_capabilities_and_authenticated_dispatch(monkey
     assert status == 200 and receipt["result"] == {"status": "ok"}
     assert service.request("POST", "/api/v1/agent/operations", headers=headers, body=body) == (status, receipt)
     assert calls == [{"identity": "wazuh-component", "operation": "status", "operation_input": {}, "installed_only": True}]
+
+
+def test_instance_monitor_stream_sends_empty_and_changed_frames_without_new_requests(tmp_path, monkeypatch):
+    from http.client import HTTPConnection
+    import os
+    import sqlite3
+    import time
+
+    from mcd_agent import signals
+    from mcd_agent.api import MONITORING_PATH
+    from mcd_agent.enrollment import EnrollmentResult
+    from mcd_agent.inventory import InstanceInventory
+
+    service = _service(tmp_path)
+    service.credentials.install_registration(EnrollmentResult(
+        "registration", "fixture-host", "fixture-agent", 5, "https://fixture-agent.example/api/v1/agent",
+        "enrolled", "https://mcc.example", "fixture-state", "fixture-catalog",
+    ), "fixture-inbound")
+    root = "/srv/selected"
+    with InstanceInventory(service.cfg.state_db_path) as inventory:
+        with inventory.conn:
+            inventory._upsert_install(MauticInstall(name="Fixture", root=root, source="fixture",
+                console_path=f"{root}/bin/console", instance_uid="selected.example"))
+    with sqlite3.connect(service.cfg.state_db_path) as db:
+        db.executescript("""
+            CREATE TABLE tasks (id INTEGER, root TEXT, task_key TEXT, task_type TEXT,
+                entity_id INTEGER, pid INTEGER, command_str TEXT, started_at REAL,
+                finished_at REAL, state TEXT, rc INTEGER);
+            CREATE TABLE runtime_sync (key TEXT, payload_json TEXT, updated_at REAL);
+        """)
+    monkeypatch.setattr(signals, "_ps_console_processes", lambda: [
+        {"pid": 2, "elapsed_sec": 1, "args": "php /srv/other/bin/console mautic:segments:update -i 55"},
+    ])
+    server = MCDAPIServer(("127.0.0.1", 0), service)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=6)
+    path = MONITORING_PATH + "?instance_uid=selected.example"
+    try:
+        connection.request("GET", path)
+        with connection.getresponse() as rejected:
+            assert rejected.status == 401
+        connection.request("GET", path, headers={"Authorization": "Bearer fixture-inbound"})
+        with connection.getresponse() as response:
+            assert response.headers.get_content_type() == "text/event-stream"
+            assert response.getheader("X-Accel-Buffering") == "no"
+
+            def next_frame():
+                line = response.readline()
+                assert response.readline() == b"\n"
+                return json.loads(line[6:]) if line.startswith(b"data: ") else None
+
+            initial = next_frame()
+            assert initial["generation"] == 5
+            assert initial["signals"]["details"]["scheduler"]["sample"] == []
+            assert initial["signals"]["details"]["php_console_recent"] == []
+            now = time.time()
+            with sqlite3.connect(service.cfg.state_db_path) as db:
+                db.executemany("INSERT INTO tasks VALUES (?, ?, ?, 'segment', ?, ?, '', ?, NULL, 'running', NULL)",
+                               [(1, root, 'a', 13, os.getpid(), now), (2, '/srv/other', 'b', 55, os.getpid(), now)])
+            update = next_frame()
+            assert [item["entity_id"] for item in update["signals"]["details"]["scheduler"]["sample"]] == [13]
+            assert next_frame() is None
+        assert not list((tmp_path / "receipts").glob("*.json"))
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
