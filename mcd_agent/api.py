@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update
+from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
@@ -61,8 +61,9 @@ _BASE_OPERATIONS = {
     "mautic-task",
     "operation-support",
 }
-_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | {api_runtime_update.OPERATION}
-_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task", api_runtime_update.OPERATION}
+_CONTROLLER_OPERATIONS = {api_runtime_update.OPERATION} | system_apt.OPERATIONS.keys()
+_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | _CONTROLLER_OPERATIONS
+_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"} | _CONTROLLER_OPERATIONS
 
 
 class APIError(ValueError):
@@ -591,6 +592,17 @@ class APIReceiptStore:
                 result["status"] = terminal = "failed"
             if terminal != "succeeded":
                 result["error_code"] = "runtime_update_failed"
+        if operation in system_apt.OPERATIONS:
+            outcome = system_apt.result(self.state_db_path, receipt["operation_id"])
+            if outcome is not None:
+                result["result"] = outcome
+                if status == "lost" and outcome.get("status") == "ok":
+                    result["status"] = terminal = "succeeded"
+            if not outcome or outcome.get("status") != "ok":
+                if terminal == "succeeded":
+                    result["status"] = terminal = "failed"
+            if terminal == "failed":
+                result["error_code"] = (outcome or {}).get("reason", "apt_operation_failed")
         if terminal != "succeeded" and "error_code" not in result:
             result["error_code"] = {
                 "skipped": "mautic_task_admission_rejected", "lost": "mautic_task_process_lost",
@@ -705,7 +717,7 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan", "mautic-task", "external-plugin", api_runtime_update.OPERATION} | api_plugin_queue.MUTATIONS.keys()
+        mutating = {"instances-rescan", "external-plugin"} | _QUEUED_OPERATIONS
         operations_enabled = _SUPPORTED_OPERATIONS
         external = external_component_capability_projection(self.cfg, refresh=False, repair_cache=False)
         plugins = [{"identity": item["identity"], "operations": item["operations"]}
@@ -719,6 +731,10 @@ class MCDAPIService:
             api_capabilities["host_operations"] = [api_runtime_update.OPERATION]
         else:
             operations_enabled = operations_enabled - {api_runtime_update.OPERATION}
+        if system_apt.available(registration):
+            api_capabilities.setdefault("host_operations", []).extend(system_apt.OPERATIONS)
+        else:
+            operations_enabled = operations_enabled - system_apt.OPERATIONS.keys()
         plugin_operations = api_plugin_queue.capabilities(self.cfg, registration, external)
         api_capabilities["plugin_operations"] = plugin_operations
         operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
@@ -913,12 +929,14 @@ class MCDAPIService:
         operation = _as_text(request.get("operation"), field="operation", max_length=128)
         if operation not in _SUPPORTED_OPERATIONS:
             raise APIError("unsupported_operation", status=422)
-        if operation == api_runtime_update.OPERATION:
+        if operation in _CONTROLLER_OPERATIONS:
+            error_code = ("runtime_update_requires_registered_controller" if operation == api_runtime_update.OPERATION
+                          else "apt_operation_requires_registered_controller")
             if local:
-                raise APIError("runtime_update_requires_registered_controller", status=403)
+                raise APIError(error_code, status=403)
             auth = self._auth(headers)
             if not self._is_registered_controller(auth):
-                raise APIError("runtime_update_requires_registered_controller", status=403)
+                raise APIError(error_code, status=403)
         else:
             auth = {"generation": 0} if local else self._auth(headers, operation)
         operation_id = _as_text(request.get("operation_id"), field="operation_id")
@@ -928,7 +946,7 @@ class MCDAPIService:
         if not _ID_RE.fullmatch(idempotency_key):
             raise APIError("idempotency_key_invalid")
         scope = _object(request.get("scope", {}), field="scope")
-        if scope.keys() - {"host_uid", "instance_uid"}:
+        if scope.keys() - {"host_uid", "instance_uid"} or (operation in system_apt.OPERATIONS and set(scope) != {"host_uid"}):
             raise APIError("operation_schema_invalid")
         scope_host = _as_text(scope.get("host_uid", self.identity["host_uid"]), field="scope.host_uid")
         if not hmac.compare_digest(scope_host, str(self.identity["host_uid"])):
@@ -1032,6 +1050,9 @@ class MCDAPIService:
             elif receipt["operation"] == api_runtime_update.OPERATION:
                 api_runtime_update.enqueue(self.cfg, receipt, api_mautic_queue.request_key(receipt),
                                            self.credentials.registration())
+            elif receipt["operation"] in system_apt.OPERATIONS:
+                system_apt.enqueue(self.cfg, receipt, api_mautic_queue.request_key(receipt),
+                                   self.credentials.registration())
             else:
                 registered = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
                 api_plugin_queue.enqueue(self.cfg, receipt, value, pins, registered)
@@ -1106,7 +1127,7 @@ class MCDAPIService:
             if receipt.get("generation") != auth["generation"]:
                 raise APIError("receipt_not_found", status=404)
             if operation not in auth["capabilities"] and not (
-                operation == api_runtime_update.OPERATION and self._is_registered_controller(auth)
+                operation in _CONTROLLER_OPERATIONS and self._is_registered_controller(auth)
             ):
                 raise APIError("receipt_not_found", status=404)
             return 200, self.receipts.observe_queue(receipt)

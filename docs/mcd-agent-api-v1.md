@@ -434,6 +434,22 @@ segment 125 has `task_type: "segment"` and `entity_id: 125`. A task with no
 entity ID returns `null` for `entity_id`. The terminal receipt retains these
 fields and the start time if the request ran.
 
+### Host APT operations
+
+The active MCC registration can submit `apt-update` and `apt-dist-upgrade`
+through `POST /api/v1/agent/operations`. Both use `scope: {"host_uid": "..."}`,
+`input: {}` and `artifact_pins: []`. The agent reports both names in
+`api_capabilities.host_operations` on systems with APT. Retries reuse the
+operation ID and its host queue entry.
+
+`apt-update` refreshes all configured APT sources. `apt-dist-upgrade` first
+refreshes the same sources and then runs `apt-get dist-upgrade -y` using the
+distribution's candidate selection. Partial index failures stop the operation
+before any upgrade. The registered state sender publishes `apt_state` with the
+observation timestamp and the count of eligible upgrades; held and phased
+packages only count when the native resolver schedules them. The terminal
+receipt returns `result.update_rc` and, when run, `result.upgrade_rc`.
+
 ## Failure contract
 
 Errors use a stable `error_code` and do not echo secrets, raw subprocess

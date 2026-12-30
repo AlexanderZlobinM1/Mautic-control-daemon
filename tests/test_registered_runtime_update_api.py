@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mcd_agent import api_runtime_update, apt_jobs, daemon
+from mcd_agent import api_runtime_update, apt_jobs, daemon, system_apt
 from mcd_agent.api import APIError, MCDAPIService
 from mcd_agent.enrollment import EnrollmentResult
 from mcd_mautic_queue_provider.state import HybridTaskStore
@@ -35,6 +35,7 @@ def test_registered_runtime_update_replays_one_host_queue_request(monkeypatch, t
                 (json.dumps([name for name in json.loads(capabilities) if name != "runtime-update"]),),
             )
     monkeypatch.setattr(api_runtime_update, "available", lambda cfg, registration: bool(registration))
+    monkeypatch.setattr(system_apt, "available", lambda registration: False)
     headers = {"Authorization": "Bearer fixture-inbound"}
     body = {
         "schema": "mcd-agent-operation-request-v1", "operation": "runtime-update",

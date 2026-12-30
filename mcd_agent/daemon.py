@@ -17057,7 +17057,7 @@ def _monitor_running(
                 # and races the next FIFO item; the next poll/reconciliation
                 # owns any deliberate retry decision.  Explicit retry calls
                 # still pass through _respawn_task's per-instance singleton.
-                if rc != 0 and not lock_busy and task.task_type not in {"import", "apt_upgrade", "mcd_runtime_update"}:
+                if rc != 0 and not lock_busy and task.task_type not in {"import", "apt_upgrade", "apt_update", "apt_dist_upgrade", "mcd_runtime_update"}:
                     logging.warning("[%s] %s entity=%s failed rc=%s", task.root, task.task_type, task.entity_id, rc)
                     retry_max = _effective_task_retry_max(config, task)
                     retry_enabled = (retry_max <= 0) or (retry_max > 1)
@@ -17219,7 +17219,7 @@ def _monitor_running(
         # hours.  It is never killed or implicitly retried by the generic
         # scheduler; its terminal receipt or explicit operator retry owns the
         # outcome.
-        if task.task_type in {"apt_upgrade", "mcd_runtime_update"}:
+        if task.task_type in {"apt_upgrade", "apt_update", "apt_dist_upgrade", "mcd_runtime_update"}:
             timeout_threshold = None
         if alive and (timeout_threshold is None or elapsed <= timeout_threshold):
             _segment_runtime_marker_write(store, task, status="running", now_ts=now)
@@ -17523,7 +17523,7 @@ def _dispatch_host_manual_requests(
     Both OS APT and registered runtime updates use the durable host FIFO.
     """
 
-    from mcd_agent import api_runtime_update
+    from mcd_agent import api_runtime_update, system_apt
     from mcd_agent.apt_jobs import (
         host_task_root as apt_job_host_task_root,
         output_paths as apt_job_output_paths,
@@ -17531,6 +17531,8 @@ def _dispatch_host_manual_requests(
     )
 
     root = apt_job_host_task_root(config.state_db_path)
+    if any(task.root == root and task.manual_request_id is not None for task in running.values()):
+        return
     pending = store.pending_manual_requests(root, limit=32)
     for row in pending:
         req_id = int(row["id"])
@@ -17543,6 +17545,12 @@ def _dispatch_host_manual_requests(
                 generation = int(args[args.index("--registration-generation") + 1])
                 if generation < 1 or args != api_runtime_update.command(operation_id, generation):
                     raise ValueError("invalid runtime update payload")
+            elif task_type in system_apt.OPERATIONS.values():
+                generation = int(args[args.index("--registration-generation") + 1])
+                operation = args[3]
+                if (generation < 1 or system_apt.OPERATIONS.get(operation) != task_type
+                        or args != system_apt.command(config, operation, operation_id, generation)):
+                    raise ValueError("invalid APT payload")
             elif task_type != "apt_upgrade" or "apt-upgrade" not in args:
                 raise ValueError("invalid host request payload")
         except (ValueError, IndexError):

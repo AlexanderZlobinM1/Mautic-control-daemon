@@ -2542,6 +2542,11 @@ class MCCStatePusher:
         raise RuntimeError("apt_state_observe_binding_not_configured")
 
     def _apt_state(self, now_ts: float) -> dict[str, Any]:
+        from mcd_agent.system_apt import recent_state
+
+        observation = recent_state(self.cfg, now_ts)
+        if observation is not None:
+            return observation
         interval = max(30, int(getattr(self.cfg, "mcc_push_apt_state_interval_sec", 120) or 120))
         try:
             probe_key = self._apt_probe_key()
@@ -2895,7 +2900,7 @@ class MCCStatePusher:
             transport_capabilities={"plugin": plugin_job_capability()},
         )
         if registered is not None:
-            from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update
+            from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
 
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
@@ -2903,6 +2908,8 @@ class MCCStatePusher:
             }
             if api_runtime_update.available(self.cfg, registered):
                 payload["api_capabilities"]["host_operations"] = [api_runtime_update.OPERATION]
+            if system_apt.available(registered):
+                payload["api_capabilities"].setdefault("host_operations", []).extend(system_apt.OPERATIONS)
         _advertise_image_compatibility(payload)
         runtime_dir = Path(str(getattr(self.cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")) / "runtime"
         if runtime_dir.is_dir():
