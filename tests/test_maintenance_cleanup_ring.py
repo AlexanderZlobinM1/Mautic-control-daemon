@@ -1,8 +1,10 @@
 from collections import deque
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcd_agent import daemon
+from mcd_agent.config import load_config
 
 
 class _Store:
@@ -41,6 +43,46 @@ def _maps():
     return {
         "empty_leads_cleanup_state_cache": {},
     }
+
+
+def test_scheduler_starts_first_due_cleanup_in_service_ring(tmp_path, monkeypatch):
+    config_path = tmp_path / "mcd.toml"
+    config_path.write_text(
+        "[profile]\nname = 'custom'\n"
+        "[runtime]\nempty_leads_cleanup_enabled = true\n"
+        f"state_db_path = '{tmp_path / 'state.db'}'\n",
+        encoding="utf-8",
+    )
+    config = load_config(str(config_path), allow_recover_from_mcc=False)
+    install = _inst(str(tmp_path / "mautic"))
+    inventory = SimpleNamespace(list_instances=lambda: [install])
+    stop = Event()
+    attempted = Event()
+    results = []
+
+    def run_item(worker_config, _store, instance, _ring, **_kwargs):
+        results.append((worker_config, instance))
+        attempted.set()
+        return "idle"
+
+    def start_thread(thread):
+        original_start(thread)
+        if thread.name == "mcd-maintenance-cleanup-ring":
+            attempted.wait(timeout=4)
+            stop.set()
+
+    original_start = Thread.start
+    monkeypatch.setattr(Thread, "start", start_thread)
+    monkeypatch.setattr(daemon, "InstanceInventory", lambda *_args: inventory)
+    monkeypatch.setattr(daemon, "ensure_seeded", lambda *_args: 1)
+    monkeypatch.setattr(daemon, "_ensure_mcd_service_kill_mode", lambda: False)
+    monkeypatch.setattr(daemon, "ensure_managed_web_firewall_loopback", lambda: {})
+    monkeypatch.setattr(daemon, "_apply_instance_runtime_guard", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(daemon, "_run_empty_leads_cleanup_ring_item", run_item)
+
+    daemon.run_loop(config, single_cycle=True, scheduler_only=True, _test_stop_event=stop)
+
+    assert results == [(config, install)]
 
 
 def test_admission_reads_all_live_instances_and_round_robins_without_dispatch_roots():

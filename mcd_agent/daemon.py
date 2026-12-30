@@ -21454,9 +21454,10 @@ def scheduler_ticks(
                     logging.warning("maintenance cleanup inventory refresh failed: %s", exc)
                     with maintenance_cleanup_lock:
                         cleanup_installs = list(maintenance_cleanup_installs_by_root.values())
+                worker_config = config
                 with maintenance_cleanup_lock:
                     admitted_maintenance_installs = _maintenance_cleanup_ring_admit(
-                        config,
+                        worker_config,
                         cleanup_installs,
                         store,
                         maintenance_cleanup_ring,
@@ -21495,7 +21496,6 @@ def scheduler_ticks(
                         break
                     _maintenance_cleanup_ring_save(store, maintenance_cleanup_ring, now_ts=time.time())
                 worker_now = time.time()
-                worker_config = config
                 if queued_service == "empty_leads_cleanup":
                     cleanup_outcome = _run_empty_leads_cleanup_ring_item(
                         worker_config,
