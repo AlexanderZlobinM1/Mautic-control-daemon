@@ -254,6 +254,31 @@ def test_bootstrap_snapshot_is_reused_for_ordinary_apply_in_the_same_exchange():
     assert calls == ["bootstrap_fetch", "inspect", "result"]
 
 
+def test_ordinary_apply_uses_the_accepted_offer_when_local_roles_still_differ():
+    ref = {"template_id": TEMPLATE, "sha256": TARGET, "bootstrap_sha256": ATTACHMENT}
+    calls = []
+
+    def local(value):
+        action = value["action"]
+        if action == "describe":
+            return _local(mode="receiver", sha256=CURRENT, binding_sha256=BINDING)
+        if action == "bootstrap_offer":
+            return _local(accepted=True)
+        if action == "bootstrap_pending":
+            return _local(pending=None)
+        assert value == {"schema": LOCAL_SCHEMA, "action": "apply", **ref,
+                         "local_sha256": CURRENT, "binding_sha256": BINDING}
+        return {"schema": LOCAL_SCHEMA, "status": "error", "error_code": "binding_keys_mismatch"}
+
+    def mcc(value):
+        calls.append(value["action"])
+        assert value["action"] == "inspect"
+        return _mcc("changed")
+
+    assert reconcile_receiver(local, mcc, ref, bootstrap_enabled=True) == "awaiting_confirmation"
+    assert calls == ["inspect"]
+
+
 def test_master_adds_attachment_to_committed_snapshot_only():
     events = []
 

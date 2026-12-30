@@ -62,4 +62,6 @@ fields. The component requests only those fields through `bootstrap_fetch`
 using `include_snapshot` and `include_bootstrap`. When a local administrator
 has confirmed a request, the same fetch with both flags false verifies the
 current assignment and digests before the local transaction. Version 1.5.0
-still requires both fields to accept an offer.
+still requires both fields to accept an offer. If ordinary role rules still
+differ after an offer is accepted, the receiver's local `apply` uses the
+offer's exact template ID and digests and the ordinary local binding check.
