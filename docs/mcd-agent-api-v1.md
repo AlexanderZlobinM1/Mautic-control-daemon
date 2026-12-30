@@ -296,6 +296,30 @@ replayed by the scheduler. The terminal API result nests the native receipt at
 `result.plugin_receipt`, using the operation ID and instance UID of the
 original request.
 
+### Instance settings in the registered state report
+
+An installed Advanced Permissions plugin can atomically replace
+`/var/lib/mcd/instance-settings/<project-root-sha256>/advanced-permissions.json`
+after committing a local settings change. The hash identifies the canonical
+Mautic project root containing `bin/console`. MCD provisions the private
+directory for the registered instance and its local runtime user. The producer
+uses a temporary file in that directory and renames it with mode `0600`.
+
+The file contains `schema: "mcd-instance-settings-snapshot-v1"`, `mode`, `sha256`
+and `snapshot`. A master snapshot is an opaque UTF-8 string of at most 131072
+bytes, with its exact SHA-256. Explicitly turning Master off writes
+`mode: "receiver"`, `sha256: null` and `snapshot: null`. MCD attaches a changed
+record as `instances[].settings_snapshots["advanced-permissions"]` in its normal
+registered `POST /api/v1/agent/state` report. The file rename wakes the regular
+state publisher immediately. The next normal report also retries pending data
+after a process restart.
+
+MCC acknowledges committed snapshots in `settings_snapshot_acks`, with the
+accepted state `sequence` and one `{instance_uid, type, mode, sha256}` per saved
+record. MCD stops retransmitting only when the UID, mode and digest match its
+sent observation. A missing file never disables a master. The snapshot is
+excluded from local telemetry archives and journal messages.
+
 ## Read endpoints
 
 All read endpoints require the scoped bearer credential.

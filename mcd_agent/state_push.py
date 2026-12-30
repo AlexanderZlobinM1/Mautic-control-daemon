@@ -2930,8 +2930,11 @@ class MCCStatePusher:
         self,
         payload: dict[str, Any],
         timeout_sec: int = _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
+        *,
+        settings_push=None,
+        runtime_users: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
-        from mcd_agent.api import APIReceiptStore, post_registration_message, registration_for_state
+        from mcd_agent.api import APIReceiptStore, _post_registration, post_registration_message, registration_for_state
 
         registered = registration_for_state(getattr(self.cfg, "state_db_path", None), next_sequence=True)
         if registered is None:
@@ -2940,9 +2943,20 @@ class MCCStatePusher:
             **payload,
             **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "sequence")},
         }
-        delivered, message = post_registration_message(
-            registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
-        )
+        if settings_push is not None:
+            bound_payload = settings_push.prepare(
+                self.cfg, bound_payload, registered, self.runtime_store, runtime_users or {},
+            )
+        if settings_push is not None and settings_push.sending:
+            delivered, message, reply = _post_registration(
+                registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec, read_result=True,
+            )
+            if delivered:
+                settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
+        else:
+            delivered, message = post_registration_message(
+                registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
+            )
         mark_state_snapshot_push_result_mysql(
             self.cfg, payload_hash=_hash_payload(payload), delivered=delivered, message=message,
         )
@@ -2985,6 +2999,7 @@ def push_state_now(
     profile_name: str | None = None,
     include_signals: bool = False,
     runtime_store: Any | None = None,
+    settings_push=None,
 ) -> tuple[bool, str]:
     owned_runtime_store = None
     if runtime_store is None:
@@ -3029,7 +3044,11 @@ def push_state_now(
             include_signals=include_signals,
             profile_event=profile_event,
         )
-        ok, msg = pusher.send(payload)
+        if settings_push is None:
+            ok, msg = pusher.send(payload)
+        else:
+            ok, msg = pusher.send(payload, settings_push=settings_push,
+                                  runtime_users={inst.root: inst.runtime_user for inst in installs if inst.runtime_user})
         if profile_event:
             clear_pending_profile_event(
                 cfg,
