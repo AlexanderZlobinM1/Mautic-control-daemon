@@ -111,6 +111,90 @@ def test_snapshot_enrichment_waits_for_exact_ack_and_remembers_it(fixture, monke
     }
 
 
+def test_missing_file_discovers_receiver_through_existing_state_and_deduplicates(fixture, monkeypatch):
+    source, directory, cfg, payload, registration, user = fixture
+    store = Store()
+    state_pusher = state_push.MCCStatePusher(cfg, runtime_store=store)
+    monkeypatch.setattr(api, "registration_for_state", lambda *_a, **_kw: registration)
+    monkeypatch.setattr(state_push, "mark_state_snapshot_push_result_mysql", lambda *_a, **_kw: None)
+    monkeypatch.setattr(state_push, "_ack_plugin_inventory_sync", lambda *_a: None)
+    probes = []
+    sent = []
+
+    def console(config, uid, root, **kwargs):
+        assert config is cfg and (uid, root) == ("demo.example", payload["instances"][0]["root"])
+        assert kwargs["command"] == "advanced-permissions:central-sync" and kwargs["timeout_sec"] == 5
+
+        def describe(body):
+            assert directory.is_dir() and not (directory / settings.FILENAME).exists()
+            assert body == {"schema": "advanced-permissions-local-sync-v1", "action": "describe"}
+            probes.append(uid)
+            return {"status": "ok", "mode": "receiver", "sha256": "private", "binding_sha256": "private"}
+
+        return describe
+
+    def post(_binding, path, body, *, timeout, read_result):
+        assert path == "/api/v1/agent/state" and read_result
+        sent.append(body["instances"][0]["settings_snapshots"][settings.KIND])
+        report = sent[-1]
+        ack = {"instance_uid": "demo.example", "type": settings.KIND,
+               "mode": report["mode"], "sha256": report["sha256"]}
+        return True, "http_200", {"sequence": registration["sequence"], "settings_snapshot_acks": [ack] if len(sent) > 1 else []}
+
+    def ordinary_post(_binding, path, body, *, timeout):
+        assert path == "/api/v1/agent/state" and "settings_snapshots" not in body["instances"][0]
+        return True, "http_200"
+
+    monkeypatch.setattr(settings, "plugin_console_client", console)
+    monkeypatch.setattr(api, "_post_registration", post)
+    monkeypatch.setattr(api, "post_registration_message", ordinary_post)
+    assert state_pusher.send(payload, settings_push=source) == (True, "http_200") and source.pending
+    assert state_pusher.send(payload, settings_push=source) == (True, "http_200") and not source.pending
+    assert state_pusher.send(payload, settings_push=source) == (True, "http_200")
+    assert probes == ["demo.example"]
+    receiver = {"schema": settings.SCHEMA, "mode": "receiver", "sha256": None, "snapshot": None}
+    assert sent == [receiver, receiver]
+    assert not (directory / settings.FILENAME).exists()
+    master = make_master('{"roles":[]}')
+    replace_snapshot(directory, master, user)
+    assert state_pusher.send(payload, settings_push=source) == (True, "http_200")
+    assert sent[-1] == master and probes == ["demo.example"]
+
+
+@pytest.mark.parametrize("reply", [{"status": "ok", "mode": "master"}, {"status": "error", "mode": "receiver"}])
+def test_initial_describe_does_not_infer_receiver(fixture, monkeypatch, reply):
+    source, directory, cfg, payload, registration, user = fixture
+    store = Store()
+    calls = []
+
+    def describe(body):
+        calls.append(body)
+        return reply
+
+    monkeypatch.setattr(settings, "plugin_console_client", lambda *_a, **_kw: describe)
+    assert source.prepare(cfg, payload, registration, store, {}) is payload
+    assert source.prepare(cfg, payload, registration, store, {}) is payload
+    assert len(calls) == 1
+    invalid = make_master('{"roles":[]}') | {"sha256": "0" * 64}
+    replace_snapshot(directory, invalid, user)
+    assert source.prepare(cfg, payload, {**registration, "generation": 3}, store, {}) is payload
+    assert len(calls) == 1
+
+
+def test_concurrent_save_takes_precedence_over_initial_describe(fixture, monkeypatch):
+    source, directory, cfg, payload, registration, user = fixture
+    master = make_master('{"roles":[]}')
+
+    def describe(body):
+        replace_snapshot(directory, master, user)
+        return {"status": "ok", "mode": "receiver"}
+
+    monkeypatch.setattr(settings, "plugin_console_client", lambda *_a, **_kw: describe)
+    assert source.prepare(cfg, payload, registration, Store(), {})["instances"][0]["settings_snapshots"] == {
+        settings.KIND: master,
+    }
+
+
 def test_symlink_invalid_digest_and_ambiguous_root_do_not_publish(fixture):
     source, directory, cfg, payload, registration, user = fixture
     store = Store()

@@ -17,7 +17,7 @@ _COMMAND = re.compile(r"[a-z][a-z0-9-]*:[a-z][a-z0-9-]*")
 _MAUTIC_TIMESTAMP = re.compile(rb"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ")
 
 
-def client(cfg, instance_uid: str, root: str, *, command: str, max_request_bytes: int):
+def client(cfg, instance_uid: str, root: str, *, command: str, max_request_bytes: int, timeout_sec: int = 60):
     """Use the registered instance's native launcher, without inheriting agent credentials."""
     if not _COMMAND.fullmatch(command):
         raise ValueError("plugin_console_command_invalid")
@@ -42,7 +42,7 @@ def client(cfg, instance_uid: str, root: str, *, command: str, max_request_bytes
         raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > max_request_bytes:
             raise ValueError("plugin_console_request_too_large")
-        policy = ExternalProcessPolicy(argv, timeout_sec=60)
+        policy = ExternalProcessPolicy(argv, timeout_sec=timeout_sec)
         result = policy._run_bounded(argv, raw, {"PATH": os.defpath, "LANG": "C.UTF-8"}, cwd=root)
         try:
             # Mautic applies its timestamp even to Symfony OUTPUT_RAW.

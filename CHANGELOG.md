@@ -1,3 +1,7 @@
+## 1.8.18
+
+- Discover available Advanced Permissions receivers through the plugin's local API when no settings file exists. Report the verified receiver in the ordinary registered state without a settings save.
+
 ## 1.8.17
 
 - Stream the selected instance queue and live operations on demand over the registered API. Keep task and process details out of periodic state reports.
