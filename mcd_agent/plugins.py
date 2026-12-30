@@ -1066,11 +1066,13 @@ def plugin_filesystem_component_preflight(
     config: AgentConfig,
     *,
     refresh: bool = True,
+    registered_catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return external_component_preflight(
         config,
         identity=_PLUGIN_FILESYSTEM_COMPONENT_IDENTITY,
         refresh=refresh,
+        registered_catalog=registered_catalog,
     )
 
 

@@ -735,7 +735,7 @@ class MCDAPIService:
             api_capabilities.setdefault("host_operations", []).extend(system_apt.OPERATIONS)
         else:
             operations_enabled = operations_enabled - system_apt.OPERATIONS.keys()
-        plugin_operations = api_plugin_queue.capabilities(self.cfg, registration, external)
+        plugin_operations = api_plugin_queue.capabilities(self.cfg, registration)
         api_capabilities["plugin_operations"] = plugin_operations
         operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
         if not api_capabilities["mautic_tasks"]:

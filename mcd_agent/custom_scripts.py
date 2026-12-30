@@ -1784,6 +1784,7 @@ def external_component_preflight(
     refresh: bool = True,
     repair_cache: bool = True,
     update_plugins: bool = False,
+    registered_catalog: dict[str, Any] | None = None,
     _manifest_refreshed: bool = False,
 ) -> dict[str, Any]:
     """Resolve one MCC-selected component without interpreting its operations."""
@@ -1798,11 +1799,14 @@ def external_component_preflight(
         )
 
     transport = None
-    if refresh and update_plugins:
-        from mcd_agent.api import registration_for_state
+    if refresh and (update_plugins or registered_catalog is not None):
         from mcd_agent.component_transport import RegisteredComponentTransport
 
-        registration = registration_for_state(getattr(config, "state_db_path", None))
+        registration = registered_catalog
+        if registration is None:
+            from mcd_agent.api import registration_for_state
+
+            registration = registration_for_state(getattr(config, "state_db_path", None))
         if registration is not None:
             try:
                 transport = RegisteredComponentTransport(registration, identity)
@@ -1838,14 +1842,19 @@ def external_component_preflight(
                 source="mcc-catalog",
             )
         except ExternalComponentCatalogUnavailable:
+            if registered_catalog is not None:
+                return _component_status(identity, status="unavailable",
+                                         reason="external_component_catalog_unavailable", source="mcc-catalog")
             catalog = None
         if catalog is not None:
             selected = catalog.get("selected")
             operation_descriptors = list(catalog.get("operations") or [])
             descriptor_metadata = dict(catalog.get("descriptor") or {})
-            if transport and descriptor_metadata.get("descriptor_schema") != "mcd-external-plugin-v1":
-                return _component_status(identity, status="unavailable",
-                                         reason="external_component_catalog_invalid", source="mcc-catalog")
+            if transport is not None:
+                descriptor_schema = "mcd-external-plugin-v1" if update_plugins else "mcc-selected-component-descriptor-v1"
+                if descriptor_metadata.get("descriptor_schema") != descriptor_schema:
+                    return _component_status(identity, status="unavailable",
+                                             reason="external_component_catalog_invalid", source="mcc-catalog")
             if descriptor_metadata.get("descriptor_schema") == "mcd-external-plugin-v1" and not update_plugins:
                 return external_component_preflight(config, identity=identity, refresh=False, repair_cache=False)
             operation_names = _component_operation_names(operation_descriptors)

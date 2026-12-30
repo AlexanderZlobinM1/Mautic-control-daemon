@@ -108,17 +108,14 @@ def _bound_install(cfg, instance_uid: str, root: str | None = None):
     return install
 
 
-def capabilities(cfg, registration: dict | None, projection: dict[str, Any]) -> list[str]:
+def capabilities(cfg, registration: dict | None) -> list[str]:
     from mcd_agent.plugins import _cluster_plugin_required
 
     if not registration:
         return []
     operations = {"plugin-status"}
     scopes = registration.get("capabilities", [])
-    if (set(MUTATIONS).intersection(scopes) and registration.get("catalog_credential")
-            and not _cluster_plugin_required(cfg)
-            and any(row.get("identity") == "plugin-filesystem-component" and row.get("status") == "ready"
-                    for row in projection.get("components", ()) if isinstance(row, dict))):
+    if registration.get("catalog_credential") and not _cluster_plugin_required(cfg):
         operations.update(MUTATIONS)
     return sorted(operations.intersection(scopes))
 
@@ -141,7 +138,7 @@ def local_status(cfg, instance_uid: str, inputs: dict[str, Any]) -> dict[str, An
 
 
 def enqueue(cfg, receipt: dict[str, Any], inputs: dict[str, Any], pins: Any, registration: dict | None) -> None:
-    from mcd_agent.plugins import _cluster_plugin_required, plugin_filesystem_component_preflight
+    from mcd_agent.plugins import _cluster_plugin_required
 
     operation = receipt["operation"]
     _validate(operation, inputs, pins)
@@ -155,8 +152,6 @@ def enqueue(cfg, receipt: dict[str, Any], inputs: dict[str, Any], pins: Any, reg
     install = _bound_install(cfg, receipt["instance_uid"])
     if instance_maintenance_paused(cfg, install.root):
         raise ValueError("instance_maintenance_admission_blocked")
-    if plugin_filesystem_component_preflight(cfg, refresh=False)["status"] != "ready":
-        raise ValueError("plugin_filesystem_component_unavailable")
     payload = {"operation": operation, "input": inputs, "pins": pins}
     encoded = json.dumps(payload, separators=(",", ":"))
     config = Path(str(cfg.config_file_path or ""))
@@ -371,7 +366,7 @@ def _archive_matches(path: Path, pin: dict) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     from mcd_agent.api import registration_for_state
-    from mcd_agent.plugins import run_plugins_machine
+    from mcd_agent.plugins import plugin_filesystem_component_preflight, run_plugins_machine
 
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("config", "root", "instance-uid", "operation-id"):
@@ -396,6 +391,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("plugin_operation_scope_revoked")
         if type(install.mautic_major) is not int or install.mautic_major < 1:
             raise ValueError("plugin_mautic_major_unavailable")
+        # Prepare the provider inside the durable job. API admission stays local
+        # and a verified installed provider needs no catalog round-trip.
+        component = plugin_filesystem_component_preflight(cfg, refresh=False)
+        if component["status"] != "ready":
+            component = plugin_filesystem_component_preflight(cfg, registered_catalog=registration)
+            if component["status"] != "ready":
+                raise ValueError(component.get("reason") or "plugin_filesystem_component_unavailable")
         with tempfile.TemporaryDirectory(prefix="mcd-registered-plugin-") as directory:
             publication = _read_publication(registration, cfg, install, manifest_digest, selections, Path(directory))
             active = registration_for_state(cfg.state_db_path, include_capabilities=True)

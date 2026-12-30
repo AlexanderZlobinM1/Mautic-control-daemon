@@ -9,6 +9,7 @@ import zipfile
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import URLError
 
 import pytest
 
@@ -17,6 +18,8 @@ from mcd_agent.api import APIError, MCDAPIService
 from mcd_agent.enrollment import EnrollmentResult
 from mcd_agent.models import MauticInstall
 from mcd_scheduler_core.store import SQLiteTaskStore
+from test_external_component_cache import OPERATIONS as FILESYSTEM_OPERATIONS
+from test_external_component_cache import _archive, _binding, _catalog, _row
 from test_mcd_api import _config
 
 
@@ -127,6 +130,8 @@ def test_registered_list_worker_prepares_every_archive_before_one_native_call(mo
         plugins_repo_fallback_ip: str | None = None
 
     config = Config(str(tmp_path / "state.db"), str(tmp_path / "cache"))
+    config.mcc_url = "https://legacy.example"
+    config.mcc_token = "must-not-be-sent"
     root = tmp_path / "mautic"
     root.mkdir()
     install = MauticInstall(
@@ -141,9 +146,35 @@ def test_registered_list_worker_prepares_every_archive_before_one_native_call(mo
     manifest, inputs, pins = _batch_publication()
     data = {"fixture-stable%3A7.2": b"published bytes", "other-stable%3A7.2": b"another archive"}
     downloads = []
+    component_paths = []
+    component_data = _archive("1.0.3")
+    component_row = _row("1.0.3", component_data)
+    component_catalog = _catalog(component_row)
+    component_manifest = {
+        "manifest_version": 1,
+        "items": [{"type": "script", **component_row}],
+        "operation_bindings": [
+            _binding(operation, component_row, include_size=True) for operation in FILESYSTEM_OPERATIONS
+        ],
+    }
+    component_base = "https://mcc.example/api/v1/agent/custom-components/plugin-filesystem-component/"
+    component_available = False
+    component_archive = component_data + b"unexpected"
 
     def open_request(req, *, timeout):
         assert req.get_header("Authorization") == "Bearer fixture-catalog"
+        assert req.full_url.startswith("https://mcc.example/")
+        if req.full_url.startswith(component_base):
+            resource = req.full_url.removeprefix(component_base)
+            component_paths.append(resource)
+            if not component_available:
+                raise URLError("offline")
+            if resource == "catalog":
+                return io.BytesIO(json.dumps(component_catalog).encode())
+            if resource == "manifest":
+                return io.BytesIO(json.dumps(component_manifest).encode())
+            assert resource == f"artifacts/{component_row['sha256']}"
+            return io.BytesIO(component_archive)
         downloads.append(req.get_method())
         if req.get_method() == "POST":
             assert json.loads(req.data)["manifest_sha256"] == inputs["manifest_sha256"]
@@ -157,10 +188,10 @@ def test_registered_list_worker_prepares_every_archive_before_one_native_call(mo
     monkeypatch.setattr("mcd_agent.api.registration_for_state", lambda *args, **kwargs: registration)
     monkeypatch.setattr(api_plugin_queue.request, "build_opener",
                         lambda policy: SimpleNamespace(open=open_request))
+    monkeypatch.setattr(api_plugin_queue.request, "urlopen", lambda *_a, **_kw: pytest.fail("Legacy provider refresh"))
 
     monkeypatch.setattr(plugins, "_select_install_with_db", lambda *_: install)
     monkeypatch.setattr(plugins, "_plugin_config_for_install_root", lambda cfg, _: cfg)
-    monkeypatch.setattr(plugins, "plugin_filesystem_component_preflight", lambda *a, **kw: {"status": "ready"})
     monkeypatch.setattr(plugins, "_resolve_plugins_dir", lambda *a, **kw: root / "plugins")
     monkeypatch.setattr(plugins, "_plugin_interaction_context", lambda *a, **kw: None)
     monkeypatch.setattr(plugins, "_registered_plugin_bundles", lambda *_: [])
@@ -198,15 +229,33 @@ def test_registered_list_worker_prepares_every_archive_before_one_native_call(mo
         "--operation-id", "fixture-batch", "--generation", "8",
         "--request", payload[:100], "--request", payload[100:],
     ]
+    assert api_plugin_queue.main(command) == 2
+    assert "MCD_REGISTERED_PLUGIN_ERROR=preflight:external_component_catalog_unavailable" in capsys.readouterr().out
+    assert component_paths == ["catalog"]
+    assert not calls and not downloads
+
+    component_paths.clear()
+    component_available = True
+    assert api_plugin_queue.main(command) == 2
+    assert "MCD_REGISTERED_PLUGIN_ERROR=preflight:external_component_activation_failed" in capsys.readouterr().out
+    expected_component_paths = ["catalog", "manifest", f"artifacts/{component_row['sha256']}"]
+    assert component_paths == expected_component_paths
+    assert not calls and not downloads
+
+    component_paths.clear()
+    component_archive = component_data
     data["other-stable%3A7.2"] = b"another archivE"
     assert api_plugin_queue.main(command) == 2
     assert "plugin_artifact_digest_mismatch" in capsys.readouterr().out
     assert calls == []
     assert downloads == ["POST", "GET", "GET"]
+    assert component_paths == expected_component_paths
     data["other-stable%3A7.2"] = b"another archive"
     downloads.clear()
+    component_paths.clear()
     assert api_plugin_queue.main(command) == 0
     assert downloads == ["GET"]
+    assert component_paths == []
     call, = calls
     assert call["install"].instance_uid == install.instance_uid
     assert call["operation_id"] == "fixture-batch"
@@ -335,11 +384,10 @@ def test_registered_plugin_mutation_replays_same_queue_and_reads_native_receipt(
     installs = {target.instance_uid: target for target in (install, neighbor)}
     monkeypatch.setattr(api_plugin_queue, "load_cached_install", lambda cfg, *, instance_uid, root=None: installs[instance_uid])
     monkeypatch.setattr(api_plugin_queue, "instance_maintenance_paused", lambda *a: False)
-    monkeypatch.setattr("mcd_agent.plugins.plugin_filesystem_component_preflight",
-                        lambda *a, **kw: {"status": "ready"})
-    monkeypatch.setattr("mcd_agent.api.external_component_capability_projection", lambda *a, **kw: {
-        "capabilities": [], "components": [{"identity": "plugin-filesystem-component", "status": "ready"}],
-    })
+    def no_provider_preflight(*_args, **_kwargs):
+        pytest.fail("API admission and capabilities must not prepare the filesystem component")
+
+    monkeypatch.setattr("mcd_agent.plugins.plugin_filesystem_component_preflight", no_provider_preflight)
     _, capabilities = service.request("GET", "/api/v1/agent/capabilities", headers=headers)
     assert capabilities["api_capabilities"]["plugin_operations"] == [
         "plugin-install", "plugin-reinstall", "plugin-remove", "plugin-status", "plugin-update",

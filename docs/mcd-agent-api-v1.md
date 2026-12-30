@@ -236,7 +236,7 @@ The instance-scoped operations are `plugin-install`, `plugin-update`,
 `plugin-reinstall`, `plugin-remove` and `plugin-status`. Each requires its
 own credential scope. The listener and registered state list applicable
 scopes in `api_capabilities.plugin_operations`, based on the active
-registration and locally ready filesystem component. To enable these scopes
+registration. Mutations also require a registration catalog credential. To enable these scopes
 on an existing full controller credential, the registered MCC controller
 explicitly calls `POST /api/v1/agent/plugin-access` with
 `{schema:"mcd-agent-plugin-access-request-v1",host_uid,agent_id,generation}`.
@@ -271,8 +271,17 @@ includes `plugin_uid`, the result reports whether an inventory-to-catalog
 binding is required to resolve it.
 
 MCD resolves the authoritative local UID and queues the native plugin
-transaction in the ordinary TaskStore. Before mutation the worker fetches
-the exact manifest using the registration catalog bearer on
+transaction in the ordinary TaskStore. The worker reuses a verified local
+`plugin-filesystem-component`. When the component is unavailable locally, it
+reads `catalog` and `manifest` under
+`GET /api/v1/agent/custom-components/plugin-filesystem-component/` and downloads
+the selected `artifacts/{sha256}` when matching bytes are unavailable. These
+requests use the registration catalog bearer and the registered HTTPS origin.
+The worker checks the selected bindings, artifact size and SHA-256 before
+activation. A provider preflight failure returns a terminal error before
+any Mautic filesystem change.
+
+Before mutation the worker obtains the exact plugin manifest using the registration catalog bearer on
 `POST /api/v1/agent/catalog/plugins` with
 `{schema:"mcd-plugin-catalog-request-v1",host_uid,agent_id,generation,mautic_major,manifest_sha256}`.
 The manifest SHA-256 covers canonical JSON with sorted keys, ASCII escaping,

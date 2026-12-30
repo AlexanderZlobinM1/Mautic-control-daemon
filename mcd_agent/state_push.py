@@ -2906,7 +2906,7 @@ class MCCStatePusher:
             payload["agent_capabilities"] = [CAPABILITY]
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
-                "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered, component_projection),
+                "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered),
             }
             if api_runtime_update.available(self.cfg, registered):
                 payload["api_capabilities"]["host_operations"] = [api_runtime_update.OPERATION]
