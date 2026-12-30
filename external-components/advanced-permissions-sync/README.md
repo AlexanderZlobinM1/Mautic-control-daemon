@@ -30,3 +30,26 @@ instance can receive a snapshot.
 The snapshot stays a UTF-8 string of at most 131072 bytes. The local bundle
 performs the transaction and verifies the applied digest. Running the exchange
 against a fixture does not register or alter a production instance.
+
+## Registered settings operation
+
+The component also exposes `reconcile-settings` on the same entrypoint and
+with the same installed-only contract. This binding adds one string-map input:
+
+| Field | Source | JSON fields |
+| --- | --- | --- |
+| `assignment_json` | `caller_operation_input` | `mode`, `template_id`, `sha256`, `bootstrap_sha256`, `bootstrap_enabled` |
+
+The agent advertises `registered-settings-sync-advanced-permissions-v1` after
+it validates this installed binding. MCC returns assignment references for the
+accepted instance UID, root and report sequence in `synchronization_desired`.
+An explicit null template clears the local offer. A missing sidecar leaves
+the current offer alone. The component fetches snapshot bytes and submits the
+application result through the registered synchronization endpoint.
+
+Advanced Permissions 1.5.0 and later can provide a role-name attachment,
+limited to 65536 UTF-8 bytes, for the digest already accepted in the master's
+state report. The component offers the attachment on assigned receivers. It
+applies a locally confirmed request only after fetching the exact snapshot and
+attachment digests again for the live assignment. Existing receivers continue
+to apply the snapshot through the same local command.

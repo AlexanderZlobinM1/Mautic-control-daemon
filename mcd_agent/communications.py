@@ -13,12 +13,14 @@ from time import monotonic
 from mcd_agent.api import registration_for_state
 from mcd_agent.config import load_config
 from mcd_agent.instance_settings_push import InstanceSettingsPush
+from mcd_agent.registered_settings_sync import RegisteredSettingsSync
 from mcd_agent.state_push import push_state_now
 
 
 def publish_registered_state(config_path: str, stop: Event) -> None:
     """Use local inventory and the scoped registration, without polling work."""
     settings = InstanceSettingsPush()
+    settings_sync = RegisteredSettingsSync()
     telemetry_due = 0.0
     component_updater = None
     component_refresh_due = 0.0
@@ -40,15 +42,20 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
                 registration = registration_for_state(cfg.state_db_path)
                 if registration and not stop.is_set():
                     step = "publish"
-                    delivered, _ = push_state_now(cfg, include_signals=periodic, settings_push=settings)
+                    delivered, _ = push_state_now(cfg, include_signals=periodic, settings_push=settings,
+                                                  settings_sync=settings_sync)
                     if not delivered:
                         logging.warning("MCD registered state was not acknowledged")
-                    elif (periodic and registration.get("catalog_credential") and getattr(cfg, "plugin_operations", None)
+                    elif (periodic and registration.get("catalog_credential")
+                          and (getattr(cfg, "plugin_operations", None) or settings_sync.needs_component)
                           and not stop.is_set() and now >= component_refresh_due and component_updater is None):
                         component_refresh_due = now + 300
                         step = "component_update"
+                        argv = [sys.executable, "-I", "-m", "mcd_agent.component_transport", "--config", config_path]
+                        if settings_sync.needs_component:
+                            argv.append("--advanced-permissions-settings")
                         component_updater = subprocess.Popen(
-                            [sys.executable, "-I", "-m", "mcd_agent.component_transport", "--config", config_path],
+                            argv,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
                         )
                 else:
@@ -70,4 +77,5 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
                 delay = min(delay, 5.0)
             settings.watch.wait(stop, delay)
     finally:
+        settings_sync.close()
         settings.watch.close()

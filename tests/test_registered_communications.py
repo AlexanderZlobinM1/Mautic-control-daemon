@@ -90,7 +90,7 @@ def test_snapshot_wakeup_sends_fast_state_and_keeps_regular_deadline(monkeypatch
     monkeypatch.setattr(communications, "load_config", lambda *_a, **_kw: cfg)
     monkeypatch.setattr(communications, "registration_for_state", lambda *_: {"generation": 3})
 
-    def send(cfg, *, include_signals, settings_push):
+    def send(cfg, *, include_signals, settings_push, settings_sync):
         assert settings_push is settings
         reports.append((now[0], include_signals))
         if len(reports) == 3:

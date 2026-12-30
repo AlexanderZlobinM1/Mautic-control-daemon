@@ -2942,6 +2942,7 @@ class MCCStatePusher:
         timeout_sec: int = _DEFAULT_STATE_PUSH_TIMEOUT_SEC,
         *,
         settings_push=None,
+        settings_sync=None,
         runtime_users: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
         from mcd_agent.api import APIReceiptStore, _post_registration, post_registration_message, registration_for_state
@@ -2957,12 +2958,22 @@ class MCCStatePusher:
             bound_payload = settings_push.prepare(
                 self.cfg, bound_payload, registered, self.runtime_store, runtime_users or {},
             )
-        if settings_push is not None and settings_push.sending:
+        reconcile_settings = settings_sync is not None and settings_sync.advertise(self.cfg, bound_payload)
+        if reconcile_settings:
+            from mcd_agent.registered_settings_sync import CAPABILITY
+
+            capabilities = bound_payload.get("agent_capabilities", ())
+            bound_payload = {**bound_payload, "agent_capabilities": [*capabilities, CAPABILITY]}
+        if reconcile_settings or (settings_push is not None and settings_push.sending):
             delivered, message, reply = _post_registration(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec, read_result=True,
+                **({"max_result_bytes": 512 * 1024} if reconcile_settings else {}),
             )
             if delivered:
-                settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
+                if settings_push is not None and settings_push.sending:
+                    settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
+                if reconcile_settings:
+                    settings_sync.accept(self.cfg, bound_payload, registered, reply, self.runtime_store)
         else:
             delivered, message = post_registration_message(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
@@ -3010,6 +3021,7 @@ def push_state_now(
     include_signals: bool = False,
     runtime_store: Any | None = None,
     settings_push=None,
+    settings_sync=None,
 ) -> tuple[bool, str]:
     owned_runtime_store = None
     if runtime_store is None:
@@ -3054,10 +3066,10 @@ def push_state_now(
             include_signals=include_signals,
             profile_event=profile_event,
         )
-        if settings_push is None:
+        if settings_push is None and settings_sync is None:
             ok, msg = pusher.send(payload)
         else:
-            ok, msg = pusher.send(payload, settings_push=settings_push,
+            ok, msg = pusher.send(payload, settings_push=settings_push, settings_sync=settings_sync,
                                   runtime_users={inst.root: inst.runtime_user for inst in installs if inst.runtime_user})
         if profile_event:
             clear_pending_profile_event(

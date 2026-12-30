@@ -58,9 +58,20 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="Refresh selected installed-plugin components")
     parser.add_argument("--config", required=True)
+    parser.add_argument("--advanced-permissions-settings", action="store_true")
     args = parser.parse_args()
     try:
-        refresh_installed_plugins(load_config(args.config, allow_recover_from_mcc=False))
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        refresh_installed_plugins(cfg)
+        if args.advanced_permissions_settings:
+            from mcd_agent.api import registration_for_state
+            from mcd_agent.custom_scripts import external_component_preflight
+            from mcd_agent.registered_settings_sync import IDENTITY, installed
+
+            registration = registration_for_state(cfg.state_db_path)
+            if registration and registration.get("catalog_credential") and not installed(cfg):
+                external_component_preflight(cfg, identity=IDENTITY, update_plugins=True,
+                                             registered_catalog=registration)
     except (OSError, ValueError, RuntimeError, SQLiteError) as exc:
         logging.warning("MCD external component refresh failed (%s)", type(exc).__name__)
         return 1

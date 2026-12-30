@@ -418,7 +418,7 @@ def post_registration_message(
 
 def _post_registration(
     registration: Mapping[str, Any], path: str, payload: Mapping[str, Any],
-    *, timeout: float, read_result: bool = False,
+    *, timeout: float, read_result: bool = False, max_result_bytes: int = 8192,
 ) -> tuple[bool, str, dict[str, Any]]:
     req = mcc_request(
         registration["mcc_origin"] + path, data=_canonical_json(payload).encode(),
@@ -430,8 +430,8 @@ def _post_registration(
         with http_request.build_opener(_NoRedirect()).open(req, timeout=timeout) as response:
             result = {}
             if read_result:
-                body = response.read(8193)
-                result = json.loads(body) if len(body) <= 8192 else None
+                body = response.read(max_result_bytes + 1)
+                result = json.loads(body) if len(body) <= max_result_bytes else None
                 if not isinstance(result, dict):
                     return False, "mcc_response_invalid", {}
             return 200 <= response.status < 300, f"http_{response.status}", result
