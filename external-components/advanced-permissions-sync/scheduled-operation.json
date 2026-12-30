@@ -1,0 +1,11 @@
+{
+  "id": "synchronize",
+  "title": "Synchronize Advanced Permissions",
+  "mode": "scheduled",
+  "fields": [
+    {"id": "enabled", "type": "boolean", "default": true},
+    {"id": "interval_seconds", "type": "integer", "default": 3600, "min": 1}
+  ],
+  "schedule": {"type": "interval", "enabled_field": "enabled", "interval_field": "interval_seconds"},
+  "command": {"runner": "external_plugin", "identity": "advanced-permissions-sync-component", "name": "synchronize"}
+}

@@ -2901,7 +2901,9 @@ class MCCStatePusher:
         )
         if registered is not None:
             from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+            from mcd_agent.scheduled_external_plugin import CAPABILITY
 
+            payload["agent_capabilities"] = [CAPABILITY]
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
                 "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered, component_projection),

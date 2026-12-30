@@ -7739,6 +7739,17 @@ _PLUGIN_APPLY_RESULT_REQUIRED_FIELDS = {
 }
 
 
+def _scheduled_plugin_operation_args(config, inst, root, item, values, task, command) -> list[str]:
+    from mcd_agent.scheduled_external_plugin import RUNNER, command_args
+
+    if command.get("runner") == RUNNER:
+        return command_args(config, inst, root, command)
+    template = plugin_operation_command_template(item, values, task=task, command=command)
+    return render_mautic_command(
+        php_bin=config.php_bin, run_as_user=config.mautic_run_as_user, root=root, template=template,
+    )
+
+
 def _plugin_operation_resource_key(operation_key: str, task: dict[str, Any]) -> str:
     explicit = str(task.get("resource_key", "") or "").strip()
     task_id = str(task.get("id", "operation") or "operation").strip()
@@ -21208,17 +21219,8 @@ def scheduler_ticks(
                                 selected_command = bootstrap.get("command") if isinstance(bootstrap.get("command"), dict) else selected_command
                                 task_type = f"job:plugin_operation_bootstrap:{digest}"
                         task_type = f"{task_type}:{_resource_digest}"
-                        template = plugin_operation_command_template(
-                            _item,
-                            _values,
-                            task=_task,
-                            command=selected_command,
-                        )
-                        args = render_mautic_command(
-                            php_bin=config.php_bin,
-                            run_as_user=config.mautic_run_as_user,
-                            root=_root,
-                            template=template,
+                        args = _scheduled_plugin_operation_args(
+                            config, _inst, _root, _item, _values, _task, selected_command,
                         )
                         task_key = _task_key(_root, task_type, None)
                         if task_key in running or store.has_running_task_key(task_key):
@@ -26852,17 +26854,8 @@ def scheduler_ticks(
                                     )
                                     task_type = f"job:plugin_operation_bootstrap:{digest}"
                             task_type = f"{task_type}:{resource_digest}"
-                            template = plugin_operation_command_template(
-                                plugin_item,
-                                values,
-                                task=plugin_task,
-                                command=selected_command,
-                            )
-                            args = render_mautic_command(
-                                php_bin=config.php_bin,
-                                run_as_user=config.mautic_run_as_user,
-                                root=root,
-                                template=template,
+                            args = _scheduled_plugin_operation_args(
+                                config, inst, root, plugin_item, values, plugin_task, selected_command,
                             )
                             next_run_at = plugin_operation_next_run_epoch(
                                 plugin_item,
