@@ -155,3 +155,24 @@ def test_master_adds_attachment_to_committed_snapshot_only():
 
     assert publish_bootstrap(local, mcc, TARGET) == "in_sync"
     assert events == ["bootstrap_export", "inspect", "bootstrap_publish"]
+
+
+def test_bootstrap_preserves_linked_role_matrices_in_creation_cycle():
+    ref = {"template_id": TEMPLATE, "sha256": TARGET, "bootstrap_sha256": ATTACHMENT}
+
+    def local(value):
+        action = value["action"]
+        if action == "describe":
+            return _local(mode="receiver", sha256=CURRENT, binding_sha256=BINDING)
+        if action == "bootstrap_pending":
+            return _local(pending={"request_id": "c" * 32, **ref})
+        if action == "bootstrap_apply":
+            return _local(created=1)
+        assert action == "bootstrap_offer"
+        return _local(accepted=True)
+
+    def mcc(value):
+        assert value["action"] in {"bootstrap_fetch", "inspect"}
+        return _mcc("changed", bootstrap_sha256=ATTACHMENT, snapshot=SNAPSHOT, bootstrap=BOOTSTRAP)
+
+    assert reconcile_receiver(local, mcc, ref, bootstrap_enabled=True) == "bootstrap_completed"

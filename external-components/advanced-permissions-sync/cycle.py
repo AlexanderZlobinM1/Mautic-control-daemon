@@ -214,4 +214,8 @@ def reconcile_receiver(local, mcc, assignment: dict, *, bootstrap_enabled: bool)
         if created:
             _check_mcc(mcc, "result", **ref, applied_sha256=digest)
         return "in_sync"
+    if created:
+        # Creating missing roles preserves existing role matrices. The next
+        # ordinary settings exchange applies any remaining differences.
+        return "bootstrap_completed"
     return _fetch_and_apply(local, mcc, ref, local_sha, _digest(description.get("binding_sha256")), offered=offered)

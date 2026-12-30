@@ -1,3 +1,8 @@
+## 1.8.19
+
+- Reconcile Advanced Permissions assignments during the ordinary registered settings exchange.
+- After local administrator confirmation, create missing roles using the published role-name attachment. Recheck the current assignment and both digests before applying it.
+
 ## 1.8.18
 
 - Discover available Advanced Permissions receivers through the plugin's local API when no settings file exists. Report the verified receiver in the ordinary registered state without a settings save.
