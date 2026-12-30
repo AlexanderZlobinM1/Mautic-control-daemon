@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import logging
+from sqlite3 import Error as SQLiteError
 from urllib import request
 from urllib.parse import quote, urlsplit
 
@@ -47,3 +50,22 @@ class RegisteredComponentTransport:
                     break
                 destination.write(chunk)
                 remaining -= len(chunk)
+
+
+def main() -> int:
+    from mcd_agent.config import load_config
+    from mcd_agent.scheduled_external_plugin import refresh_installed_plugins
+
+    parser = argparse.ArgumentParser(description="Refresh selected installed-plugin components")
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    try:
+        refresh_installed_plugins(load_config(args.config, allow_recover_from_mcc=False))
+    except (OSError, ValueError, RuntimeError, SQLiteError) as exc:
+        logging.warning("MCD external component refresh failed (%s)", type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

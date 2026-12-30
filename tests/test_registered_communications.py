@@ -40,3 +40,33 @@ def test_registered_communications_logs_sqlite_location_without_sql(monkeypatch,
     communications.publish_registered_state("mcd.toml", stop)
     assert "stage=publish sqlite=SQLITE_ERROR source=test_registered_communications.py:" in caplog.text
     assert "private_fixture_table" not in caplog.text
+
+
+def test_component_update_uses_separate_process_and_keeps_reporting(monkeypatch):
+    cfg = SimpleNamespace(state_db_path="fixture.db", mcc_push_interval_sec=60, plugin_operations={"fixture": []})
+    monkeypatch.setattr(communications, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(communications, "registration_for_state", lambda *_: {"catalog_credential": "fixture"})
+    times = iter((0, 0, 60, 360))
+    monkeypatch.setattr(communications, "monotonic", lambda: next(times))
+    updates = []
+    reports = []
+    stop = Event()
+
+    def start(args, **options):
+        updates.append((args, options))
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(communications.subprocess, "Popen", start)
+
+    def publish(config, **options):
+        reports.append(config)
+        if len(reports) == 3:
+            stop.set()
+        return True, "ok"
+
+    monkeypatch.setattr(communications, "push_state_now", publish)
+    monkeypatch.setattr(stop, "wait", lambda *_: None)
+    communications.publish_registered_state("mcd.toml", stop)
+    assert reports == [cfg] * 3
+    assert len(updates) == 1
+    assert updates[0][0][1:] == ["-I", "-m", "mcd_agent.component_transport", "--config", "mcd.toml"]

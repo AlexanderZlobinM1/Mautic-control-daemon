@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from threading import Event, Thread
+import subprocess
+import sys
+from threading import Event
 from time import monotonic
 
 from mcd_agent.api import registration_for_state
 from mcd_agent.config import load_config
 from mcd_agent.state_push import push_state_now
-from mcd_agent.scheduled_external_plugin import refresh_installed_plugins
 
 
 def publish_registered_state(config_path: str, stop: Event) -> None:
@@ -19,6 +20,8 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
     component_updater = None
     component_refresh_due = 0.0
     while not stop.is_set():
+        if component_updater is not None and component_updater.poll() is not None:
+            component_updater = None
         interval = 60
         step = "config"
         try:
@@ -33,11 +36,13 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
                     logging.warning("MCD registered state was not acknowledged")
                 elif (registration.get("catalog_credential") and getattr(cfg, "plugin_operations", None)
                       and not stop.is_set() and monotonic() >= component_refresh_due
-                      and (component_updater is None or not component_updater.is_alive())):
+                      and component_updater is None):
                     component_refresh_due = monotonic() + 300
-                    component_updater = Thread(target=refresh_installed_plugins, args=(cfg,),
-                                               name="mcd-external-component-sync", daemon=True)
-                    component_updater.start()
+                    step = "component_update"
+                    component_updater = subprocess.Popen(
+                        [sys.executable, "-I", "-m", "mcd_agent.component_transport", "--config", config_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,
+                    )
         except SQLiteError as exc:
             location = exc.__traceback__
             while location is not None and location.tb_next is not None:
