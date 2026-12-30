@@ -1,6 +1,7 @@
 ## 1.8.17
 
 - Stream the selected instance queue and live operations on demand over the registered API. Keep task and process details out of periodic state reports.
+- Send Advanced Permissions master settings on the regular registered state path immediately after an atomic local save. Retry until MCC acknowledges the exact instance and snapshot digest.
 
 ## 1.8.0
 
