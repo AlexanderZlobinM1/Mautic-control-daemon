@@ -5,15 +5,19 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from threading import Event
+from threading import Event, Thread
+from time import monotonic
 
 from mcd_agent.api import registration_for_state
 from mcd_agent.config import load_config
 from mcd_agent.state_push import push_state_now
+from mcd_agent.scheduled_external_plugin import refresh_installed_plugins
 
 
 def publish_registered_state(config_path: str, stop: Event) -> None:
     """Use local inventory and the scoped registration, without polling work."""
+    component_updater = None
+    component_refresh_due = 0.0
     while not stop.is_set():
         interval = 60
         step = "config"
@@ -21,11 +25,19 @@ def publish_registered_state(config_path: str, stop: Event) -> None:
             cfg = load_config(config_path, allow_recover_from_mcc=False)
             interval = max(15, int(cfg.mcc_push_interval_sec or 60))
             step = "registration"
-            if registration_for_state(cfg.state_db_path) and not stop.is_set():
+            registration = registration_for_state(cfg.state_db_path)
+            if registration and not stop.is_set():
                 step = "publish"
                 delivered, _ = push_state_now(cfg, include_signals=True)
                 if not delivered:
                     logging.warning("MCD registered state was not acknowledged")
+                elif (registration.get("catalog_credential") and getattr(cfg, "plugin_operations", None)
+                      and not stop.is_set() and monotonic() >= component_refresh_due
+                      and (component_updater is None or not component_updater.is_alive())):
+                    component_refresh_due = monotonic() + 300
+                    component_updater = Thread(target=refresh_installed_plugins, args=(cfg,),
+                                               name="mcd-external-component-sync", daemon=True)
+                    component_updater.start()
         except SQLiteError as exc:
             location = exc.__traceback__
             while location is not None and location.tb_next is not None:

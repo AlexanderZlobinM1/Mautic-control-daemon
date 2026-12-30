@@ -531,3 +531,61 @@ def test_installed_plugin_uses_active_revision_without_network_or_cache_writes(t
     new = _row("1.0.3", _archive("1.0.3"))
     with pytest.raises(custom.CustomSelectedTaskError, match="external_plugin_activation_changed"):
         custom._fetch_script_to_cache(config, new, offline_only=True, installed_only=True)
+
+
+def test_registered_component_sync_checks_all_coordinates_and_keeps_other_components(tmp_path, monkeypatch):
+    from urllib.parse import urlsplit
+
+    from mcd_agent import api, component_transport
+
+    cfg = _config(tmp_path)
+    cfg.state_db_path = str(tmp_path / "state.db")
+    identity = "plugin-filesystem-component"
+    raw = _archive("1.0.2")
+    row = _row("1.0.2", raw)
+    staged = {"manifest_version": 1, "items": [{"type": "script", **row}],
+              "operation_bindings": [_binding(operation, row, include_size=True) for operation in OPERATIONS]}
+    catalog = {**_catalog(row), "descriptor_schema": "mcd-external-plugin-v1"}
+    original = {"manifest_version": 1, "items": [{"type": "script", "key": "different-task", "file": "existing.sh",
+                                                   "sha256": "a" * 64}], "operation_bindings": []}
+    custom._merge_cached_manifest(cfg, original)
+    monkeypatch.setattr(api, "registration_for_state", lambda path: {
+        "mcc_origin": "https://registered.example", "catalog_credential": "catalog-fixture",
+        "state_credential": "state-must-not-be-used",
+    })
+    calls = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            target = urlsplit(request.full_url)
+            assert target.netloc == "registered.example" and target.scheme == "https"
+            assert request.headers["Authorization"] == "Bearer catalog-fixture"
+            parts = target.path.split("/")
+            assert parts[:6] == ["", "api", "v1", "agent", "custom-components", identity]
+            calls.append(parts[6])
+            if parts[6] == "catalog":
+                return BytesIO(json.dumps(catalog).encode())
+            if parts[6] == "manifest":
+                return BytesIO(json.dumps(staged).encode())
+            assert parts[6:] == ["artifacts", row["sha256"]]
+            return BytesIO(raw)
+
+    monkeypatch.setattr(component_transport.request, "build_opener", lambda *handlers: Opener())
+    staged["operation_bindings"][0]["artifact"]["sha256"] = "b" * 64
+    assert custom.external_component_preflight(cfg, identity=identity, update_plugins=True)["status"] == "unavailable"
+    assert calls == ["catalog", "manifest"]
+    calls.clear()
+    staged["operation_bindings"][0]["artifact"]["sha256"] = row["sha256"]
+    installed = custom.external_component_preflight(cfg, identity=identity, update_plugins=True)
+    assert installed["status"] == "ready", installed
+    assert installed["selected"]["sha256"] == row["sha256"]
+    assert calls == ["catalog", "manifest", "artifacts"]
+    calls.clear()
+    assert custom.external_component_preflight(cfg, identity=identity, update_plugins=True)["status"] == "ready"
+    assert calls == ["catalog", "manifest"]
+    merged = custom._merge_cached_manifest(cfg, original)
+    assert {item["key"] for item in merged["items"]} == {"different-task", row["key"]}
+    assert custom.external_component_preflight(cfg, identity=identity, refresh=False)["status"] == "ready"
+    monkeypatch.setattr(custom, "_run_capture_result", lambda *_a, **_kw: (0, '{"status":"ok"}'))
+    assert custom.run_external_component_operation(cfg, identity=identity, operation=OPERATIONS[0],
+                                                   operation_input={}, installed_only=True) == (0, '{"status":"ok"}')

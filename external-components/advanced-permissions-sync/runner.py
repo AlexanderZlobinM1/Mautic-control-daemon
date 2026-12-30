@@ -8,6 +8,9 @@ import re
 import struct
 import sys
 
+# The installed component tree is digest-verified before each invocation.
+sys.dont_write_bytecode = True
+
 from cycle import SyncError, synchronize
 from mcc_client import client as mcc_client
 from mcd_agent.config import load_config

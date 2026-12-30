@@ -598,8 +598,34 @@ def cached_selected_task(config: AgentConfig, *, component: str, operation: str,
     return found[0]
 
 
+def _copy_registered_component(document: dict, source: dict, identity: str) -> dict:
+    def belongs(row, *, binding=False):
+        if not isinstance(row, dict):
+            return False
+        key = (row.get("artifact") or {}).get("key") if binding and isinstance(row.get("artifact"), dict) else row.get("key")
+        coordinates = _component_coordinates(str(key or ""))
+        return row.get("component_identity") == identity or bool(coordinates and coordinates[0] == identity)
+
+    merged = dict(document)
+    for key, binding in (("items", False), ("operation_bindings", True)):
+        rows = document.get(key)
+        selected = source.get(key)
+        merged[key] = [row for row in rows if not belongs(row, binding=binding)] if isinstance(rows, list) else []
+        if isinstance(selected, list):
+            merged[key].extend(row for row in selected if belongs(row, binding=binding))
+    current = document.get("component_selection")
+    selection = source.get("component_selection")
+    selected = selection.get(identity) if isinstance(selection, dict) else None
+    if not isinstance(selected, dict):
+        raise RuntimeError("registered_component_selection_missing")
+    merged["component_selection"] = {**(current if isinstance(current, dict) else {}),
+                                     identity: {**selected, "transport": "registered"}}
+    return merged
+
+
 def _merge_cached_manifest(config: AgentConfig, payload: dict[str, Any], *,
-                           selected: dict[str, Any] | None = None) -> dict[str, Any]:
+                           selected: dict[str, Any] | None = None,
+                           registered_identity: str | None = None) -> dict[str, Any]:
     """Serialize updates on the existing cache directory, then replace atomically.
 
     Remote catalogs contribute items, never host-local selected-task authority.
@@ -615,6 +641,16 @@ def _merge_cached_manifest(config: AgentConfig, payload: dict[str, Any], *,
             previous = json.loads(path.read_text())
         except (OSError, ValueError):
             previous = {}
+        if registered_identity is not None:
+            if not isinstance(previous, dict):
+                previous = {}
+            payload = _copy_registered_component({"manifest_version": 1, **previous}, payload, registered_identity)
+        elif selected is None and isinstance(previous, dict):
+            selections = previous.get("component_selection")
+            if isinstance(selections, dict):
+                for identity, entry in selections.items():
+                    if isinstance(entry, dict) and entry.get("transport") == "registered":
+                        payload = _copy_registered_component(payload, previous, identity)
         old = previous.get("selected_tasks", {}) if isinstance(previous, dict) else {}
         if selected is not None:
             payload = previous
@@ -999,18 +1035,21 @@ def _component_descriptor_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     return metadata
 
 
-def fetch_external_component_catalog(config: AgentConfig, identity: str) -> dict[str, Any]:
+def fetch_external_component_catalog(config: AgentConfig, identity: str, *, transport=None) -> dict[str, Any]:
     """Fetch one authenticated component selection without using the public manifest."""
 
-    url = _component_catalog_url(config, identity)
     try:
-        from mcd_agent.mcc_instance_operations import enrolled_download_headers, open_enrolled_request
+        if transport is not None:
+            payload = transport.metadata("catalog")
+        else:
+            from mcd_agent.mcc_instance_operations import enrolled_download_headers, open_enrolled_request
 
-        scoped = enrolled_download_headers(config, url)
-        req = mcc_request(url, headers={**_headers(config), **scoped})
-        opener = open_enrolled_request if scoped else urllib.request.urlopen
-        with opener(req, timeout=12) as response:
-            payload = json.loads((response.read() or b"").decode("utf-8"))
+            url = _component_catalog_url(config, identity)
+            scoped = enrolled_download_headers(config, url)
+            req = mcc_request(url, headers={**_headers(config), **scoped})
+            opener = open_enrolled_request if scoped else urllib.request.urlopen
+            with opener(req, timeout=12) as response:
+                payload = json.loads((response.read() or b"").decode("utf-8"))
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ExternalComponentCatalogUnavailable("external_component_catalog_unavailable") from exc
     except (UnicodeError, ValueError, TypeError) as exc:
@@ -1337,7 +1376,7 @@ def _activate_versioned_component(
 
 def _fetch_script_to_cache(config: AgentConfig, script: dict[str, Any], *, offline_only: bool = False,
                            data_only: bool = False, preseed_bytes: bytes | None = None,
-                           installed_only: bool = False) -> Path:
+                           installed_only: bool = False, component_transport=None) -> Path:
     file_rel = str(script.get("file", "")).strip()
     if not file_rel:
         raise RuntimeError("custom script entry has empty file field")
@@ -1426,6 +1465,8 @@ def _fetch_script_to_cache(config: AgentConfig, script: dict[str, Any], *, offli
             staged = Path(temporary.name)
             if preseed_bytes is not None:
                 temporary.write(preseed_bytes)
+            elif component_transport is not None:
+                component_transport.download(expected_sha, expected_size, temporary)
             else:
                 base = _manifest_url(config).rsplit("/", 1)[0] + "/"
                 url = urllib.parse.urljoin(base, file_rel)
@@ -1716,6 +1757,26 @@ def _component_manifest_for_selection(
     return patched
 
 
+def _registered_component_manifest(transport, identity: str, selected: dict, operation_names: tuple) -> dict:
+    document = transport.metadata("manifest")
+    if document.get("manifest_version") != 1 or not isinstance(document.get("items"), list):
+        raise RuntimeError("registered_component_manifest_invalid")
+    items = _parse_manifest(document, deduplicate=False)
+    if len(items) != 1 or any(items[0].get(key) != selected.get(selected_key) for key, selected_key in (
+        ("key", "key"), ("file", "artifact_file"), ("sha256", "sha256"),
+        ("entrypoint", "entrypoint"), ("size_bytes", "size_bytes"),
+    )):
+        raise RuntimeError("external_component_binding_selection_mismatch")
+    templates = _component_binding_templates(document, identity=identity, operations=operation_names)
+    if len(document["operation_bindings"]) != len(templates) or any(
+            binding.get("component_identity") != identity
+            or any(binding["artifact"].get(key) != selected.get(key)
+                   for key in ("key", "sha256", "entrypoint", "size_bytes"))
+            for binding in templates.values()):
+        raise RuntimeError("external_component_binding_selection_mismatch")
+    return {"manifest_version": 1, "items": document["items"], "operation_bindings": list(templates.values())}
+
+
 def external_component_preflight(
     config: AgentConfig,
     *,
@@ -1736,7 +1797,20 @@ def external_component_preflight(
             source="none",
         )
 
-    if refresh and not _manifest_refreshed:
+    transport = None
+    if refresh and update_plugins:
+        from mcd_agent.api import registration_for_state
+        from mcd_agent.component_transport import RegisteredComponentTransport
+
+        registration = registration_for_state(getattr(config, "state_db_path", None))
+        if registration is not None:
+            try:
+                transport = RegisteredComponentTransport(registration, identity)
+            except (KeyError, ValueError):
+                return _component_status(identity, status="unavailable",
+                                         reason="registered_component_transport_unavailable", source="none")
+
+    if refresh and not _manifest_refreshed and transport is None:
         try:
             fetch_custom_manifest(config, use_cache_on_error=True)
         except Exception as exc:
@@ -1744,7 +1818,7 @@ def external_component_preflight(
 
     if refresh:
         try:
-            catalog = fetch_external_component_catalog(config, identity)
+            catalog = fetch_external_component_catalog(config, identity, **({"transport": transport} if transport else {}))
         except ExternalComponentCatalogInvalid as exc:
             try:
                 _write_component_selection(
@@ -1769,6 +1843,9 @@ def external_component_preflight(
             selected = catalog.get("selected")
             operation_descriptors = list(catalog.get("operations") or [])
             descriptor_metadata = dict(catalog.get("descriptor") or {})
+            if transport and descriptor_metadata.get("descriptor_schema") != "mcd-external-plugin-v1":
+                return _component_status(identity, status="unavailable",
+                                         reason="external_component_catalog_invalid", source="mcc-catalog")
             if descriptor_metadata.get("descriptor_schema") == "mcd-external-plugin-v1" and not update_plugins:
                 return external_component_preflight(config, identity=identity, refresh=False, repair_cache=False)
             operation_names = _component_operation_names(operation_descriptors)
@@ -1806,7 +1883,8 @@ def external_component_preflight(
                     selected=selected,
                 )
             try:
-                document = _cached_component_manifest(config)
+                document = (_registered_component_manifest(transport, identity, selected, operation_names)
+                            if transport else _cached_component_manifest(config))
                 templates = _component_binding_templates(
                     document,
                     identity=identity,
@@ -1837,16 +1915,16 @@ def external_component_preflight(
                     "run_mode": "direct",
                     "interactive": False,
                 }
-                _fetch_script_to_cache(config, row)
+                _fetch_script_to_cache(config, row, **({"component_transport": transport} if transport else {}))
                 patched = _component_manifest_for_selection(
                     config,
                     document=document,
                     identity=identity,
                     operation_descriptors=operation_descriptors,
                     selected=selected,
-                    require_existing_coordinates=False,
+                    require_existing_coordinates=bool(transport),
                 )
-                _merge_cached_manifest(config, patched)
+                _merge_cached_manifest(config, patched, **({"registered_identity": identity} if transport else {}))
                 installed = _installed_external_component(config, identity)
                 if installed is None or not _component_record_matches(installed, selected):
                     raise RuntimeError("external_component_activation_unverified")

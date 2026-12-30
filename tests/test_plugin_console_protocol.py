@@ -23,7 +23,7 @@ def test_local_plugin_command_uses_bound_runtime_and_passes_json_privately(monke
 
     def bounded(self, argv, stdin, env, cwd):
         calls.append((argv, json.loads(stdin), env, cwd))
-        return CompletedProcess(argv, 0, b'{"schema":"plugin-api-v1","status":"ok"}', b'ignored')
+        return CompletedProcess(argv, 0, b'[2026-12-30 01:55:00] {"schema":"plugin-api-v1","status":"ok"}\n', b'ignored')
 
     monkeypatch.setattr(protocol.ExternalProcessPolicy, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(protocol.ExternalProcessPolicy, "_run_bounded", bounded)

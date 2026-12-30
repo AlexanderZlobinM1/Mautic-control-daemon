@@ -63,6 +63,32 @@ def invoke(config, *, identity: str, action: str, instance_uid: str, root: str) 
         )}
 
 
+def refresh_installed_plugins(cfg) -> None:
+    """Refresh selected components for declared schedules with an installed bundle."""
+    from mcd_agent.custom_scripts import external_component_preflight
+    from mcd_agent.inventory import InstanceInventory
+    from mcd_agent.plugin_operations import effective_values, operations_for_instance, scheduled_tasks
+
+    identities = set()
+    with InstanceInventory(cfg.state_db_path, read_only=True) as inventory:
+        for inst in inventory.list_instances():
+            for item in operations_for_instance(cfg, inst):
+                if item["operation"].get("mode") != "scheduled":
+                    continue
+                values = effective_values(cfg, inst, item)
+                for task in scheduled_tasks(item):
+                    schedule = task.get("schedule") or item["operation"].get("schedule") or {}
+                    if not values.get(schedule.get("enabled_field", "enabled"), True):
+                        continue
+                    command = task.get("command")
+                    if isinstance(command, dict) and command.get("runner") == RUNNER:
+                        identity = command.get("identity")
+                        if isinstance(identity, str) and _IDENTITY.fullmatch(identity):
+                            identities.add(identity)
+    for identity in sorted(identities):
+        external_component_preflight(cfg, identity=identity, update_plugins=True)
+
+
 def main() -> int:
     from mcd_agent.config import load_config
 
