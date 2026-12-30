@@ -1,3 +1,7 @@
+## 1.8.17
+
+- Stream the selected instance queue and live operations on demand over the registered API. Keep task and process details out of periodic state reports.
+
 ## 1.8.0
 
 - Run the local scheduler, registered HTTPS API and autonomous updater as separate services.

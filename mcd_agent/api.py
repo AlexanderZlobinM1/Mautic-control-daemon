@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import sqlite3
 import ssl
 import threading
@@ -26,7 +27,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
@@ -43,6 +44,7 @@ API_SCHEMA = "mcd-agent-api-v1"
 ENROLLMENT_SCHEMA = "mcd-agent-enrollment-request-v1"
 RECEIPT_SCHEMA = "mcd-agent-receipt-v1"
 API_PREFIX = "/api/v1/agent"
+MONITORING_PATH = API_PREFIX + "/monitoring/stream"
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 18780
 DEFAULT_MAX_BODY_BYTES = 1_048_576
@@ -1093,6 +1095,22 @@ class MCDAPIService:
                 "agent_id": agent_id, "generation": auth["generation"],
                 "operations": sorted(api_plugin_queue.OPERATIONS), "catalog_credential_sha256": digest}
 
+    def monitoring_frame(self, uid: str, headers: Mapping[str, str]) -> dict[str, Any]:
+        from mcd_agent.mautic_local_context import load_cached_install
+        from mcd_agent.signals import collect_instance_monitor_signals
+
+        auth = self._auth(headers, "identity")
+        if not self._is_registered_controller(auth):
+            raise APIError("registered_controller_required", status=403)
+        try:
+            install = load_cached_install(self.cfg, instance_uid=uid)
+        except ValueError as exc:
+            raise APIError("instance_not_found", status=404) from exc
+        signals = collect_instance_monitor_signals(self.cfg, install.root)
+        return {"schema": "mcd-instance-monitoring-v1", "host_uid": auth["host_uid"],
+                "generation": auth["generation"], "instance_uid": install.instance_uid,
+                "root": install.root, "signals": signals}
+
     def request(self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: Any = None) -> tuple[int, dict[str, Any]]:
         headers = headers or {}
         parsed = urlsplit(path)
@@ -1160,8 +1178,53 @@ class _APIHandler(BaseHTTPRequestHandler):
             raise APIError("invalid_json") from None
         return _object(value, field="body")
 
+    def _monitoring_stream(self, query: str) -> None:
+        try:
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+        except ValueError as exc:
+            raise APIError("invalid_monitoring_scope") from exc
+        values = params.get("instance_uid", [])
+        if len(values) != 1:
+            raise APIError("invalid_monitoring_scope")
+        uid = _as_text(values[0], field="instance_uid")
+        frame = self.server.service.monitoring_frame(uid, self.headers)
+        self.close_connection = True
+        self.connection.settimeout(8)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        previous = None
+        binding = (frame["instance_uid"], frame["root"], frame["generation"])
+        try:
+            while True:
+                # Elapsed time alone is not a task transition.
+                signals = frame["signals"]
+                details = signals["details"]
+                comparable = (details["scheduler"], [(row["pid"], row["args"])
+                                                     for row in details["php_console_recent"]])
+                if comparable != previous:
+                    self.wfile.write(("data: " + _canonical_json(frame) + "\n\n").encode())
+                    previous = comparable
+                else:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                # A proxy can close the upstream socket between frames.
+                if select.select([self.connection], [], [], 2)[0]:
+                    return
+                frame = self.server.service.monitoring_frame(uid, self.headers)
+                if (frame["instance_uid"], frame["root"], frame["generation"]) != binding:
+                    return
+        except (OSError, APIError, sqlite3.Error, ValueError):
+            return
+
     def _handle(self) -> None:
         try:
+            path = urlsplit(self.path)
+            if self.command == "GET" and path.path == MONITORING_PATH:
+                self._monitoring_stream(path.query)
+                return
             body = self._body() if self.command.upper() == "POST" else None
             status, payload = self.server.service.request(self.command, self.path, headers=self.headers, body=body)
         except APIError as exc:

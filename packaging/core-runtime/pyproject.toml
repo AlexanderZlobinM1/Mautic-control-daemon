@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcd-agent"
-version = "1.8.16"
+version = "1.8.17"
 description = "MCD local scheduler core and task lifecycle"
 requires-python = ">=3.10"
 

@@ -2433,6 +2433,16 @@ class MCCStatePusher:
     def _signals_payload(self) -> dict[str, Any]:
         base = self.latest_signals if isinstance(self.latest_signals, dict) else {}
         out = dict(base)
+        details_raw = out.get("details")
+        details = dict(details_raw) if isinstance(details_raw, dict) else {}
+        details.pop("php_console_recent", None)
+        scheduler = details.get("scheduler")
+        if isinstance(scheduler, dict):
+            details["scheduler"] = {
+                key: value for key, value in scheduler.items()
+                if key in {"tracked_total", "drift", "duplicate_task_keys", "by_type"}
+            }
+        out["details"] = details
         totals_raw = out.get("totals")
         totals = dict(totals_raw) if isinstance(totals_raw, dict) else {}
         pending = int(self._fs_permissions_fix_pending or 0)

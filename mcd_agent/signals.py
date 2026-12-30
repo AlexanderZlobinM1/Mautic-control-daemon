@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 import shutil
@@ -12,6 +13,7 @@ from typing import Any
 
 from mcd_agent.config import AgentConfig
 from mcd_agent.state_db import connect_state_db
+from mcd_scheduler_core.process import is_pid_alive
 
 
 _SCHEDULER_MONITOR_PLAN_PREFIX = "scheduler_monitor_plan:"
@@ -166,9 +168,12 @@ def _scheduler_task_identity(root: object, task_type: object, entity_id: object)
     return normalized_root, normalized_type, normalized_entity
 
 
+_CONSOLE_ROOT = re.compile(r"(?P<root>[^\s]+)/(?:bin|app)/console\b")
+
+
 def _console_task_identity(args: object) -> tuple[str, str, int | None] | None:
     command = str(args or "").strip()
-    root_match = re.search(r"(?P<root>[^\s]+)/(?:(?:bin)|(?:app))/console\b", command)
+    root_match = _CONSOLE_ROOT.search(command)
     if not root_match:
         return None
     lower = command.lower()
@@ -191,6 +196,7 @@ def _shadow_running_tasks(
     cfg: AgentConfig | None,
     *,
     live_console_rows: list[dict[str, Any]] | None = None,
+    root: str | None = None,
 ) -> dict[str, Any]:
     if cfg is None:
         return _empty_scheduler_shadow()
@@ -201,14 +207,16 @@ def _shadow_running_tasks(
     if not path.exists():
         return _empty_scheduler_shadow()
     try:
-        conn = connect_state_db(str(path), timeout=2, row_factory=sqlite3.Row)
+        conn = connect_state_db(path.resolve().as_uri() + "?mode=ro", timeout=2, row_factory=sqlite3.Row,
+                                read_only=True, uri=True)
         rows = conn.execute(
             """
             SELECT id, root, task_key, task_type, entity_id, pid, command_str, started_at
             FROM tasks
-            WHERE state='running'
+            WHERE state='running' AND (? IS NULL OR root=?)
             ORDER BY id ASC
-            """
+            """,
+            (root, root),
         ).fetchall()
         recent_cutoff = time.time() - 600
         recent_rows = conn.execute(
@@ -217,46 +225,54 @@ def _shadow_running_tasks(
             FROM tasks
             WHERE state IN ('done', 'failed', 'timeout')
               AND finished_at IS NOT NULL
-              AND finished_at >= ?
+              AND finished_at >= ? AND (? IS NULL OR root=?)
             ORDER BY finished_at DESC, id DESC
             LIMIT 40
             """,
-            (recent_cutoff,),
+            (recent_cutoff, root, root),
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
+        if "conn" in locals():
+            conn.close()
+        if root is not None:
+            raise
         return _empty_scheduler_shadow()
     planned_rows: list[sqlite3.Row] = []
     fairness: dict[str, Any] = {}
     recurring_priority: list[dict[str, Any]] = []
     try:
-        planned_rows = conn.execute(
-            """
-            SELECT payload_json, updated_at
-            FROM runtime_sync
-            WHERE key LIKE ?
-            ORDER BY updated_at DESC
-            LIMIT 200
-            """,
-            (_SCHEDULER_MONITOR_PLAN_PREFIX + "%",),
-        ).fetchall()
-        fairness_row = conn.execute(
-            "SELECT payload_json FROM runtime_sync WHERE key=? LIMIT 1",
-            (_SCHEDULER_FAIRNESS_KEY,),
-        ).fetchone()
-        if fairness_row:
-            raw_fairness = str(fairness_row["payload_json"] or "").strip()
-            parsed_fairness = json.loads(raw_fairness) if raw_fairness else {}
-            if isinstance(parsed_fairness, dict):
-                fairness = parsed_fairness
-        recurring_rows = conn.execute(
-            "SELECT payload_json FROM runtime_sync WHERE key LIKE ? ORDER BY key ASC",
-            (_SEGMENT_RECURRING_PRIORITY_PREFIX + "%",),
-        ).fetchall()
-        for recurring_row in recurring_rows:
-            raw_recurring = str(recurring_row["payload_json"] or "").strip()
-            parsed_recurring = json.loads(raw_recurring) if raw_recurring else {}
-            if isinstance(parsed_recurring, dict) and parsed_recurring.get("schema") == "mcd-segment-recurring-priority-v1":
-                recurring_priority.append(parsed_recurring)
+        if root is not None:
+            plan_key = _SCHEDULER_MONITOR_PLAN_PREFIX + hashlib.sha1(root.encode()).hexdigest()
+            planned_rows = conn.execute("SELECT payload_json, updated_at FROM runtime_sync WHERE key=?", (plan_key,)).fetchall()
+        else:
+            planned_rows = conn.execute(
+                """
+                SELECT payload_json, updated_at
+                FROM runtime_sync
+                WHERE key LIKE ?
+                ORDER BY updated_at DESC
+                LIMIT 200
+                """,
+                (_SCHEDULER_MONITOR_PLAN_PREFIX + "%",),
+            ).fetchall()
+            fairness_row = conn.execute(
+                "SELECT payload_json FROM runtime_sync WHERE key=? LIMIT 1",
+                (_SCHEDULER_FAIRNESS_KEY,),
+            ).fetchone()
+            if fairness_row:
+                raw_fairness = str(fairness_row["payload_json"] or "").strip()
+                parsed_fairness = json.loads(raw_fairness) if raw_fairness else {}
+                if isinstance(parsed_fairness, dict):
+                    fairness = parsed_fairness
+            recurring_rows = conn.execute(
+                "SELECT payload_json FROM runtime_sync WHERE key LIKE ? ORDER BY key ASC",
+                (_SEGMENT_RECURRING_PRIORITY_PREFIX + "%",),
+            ).fetchall()
+            for recurring_row in recurring_rows:
+                raw_recurring = str(recurring_row["payload_json"] or "").strip()
+                parsed_recurring = json.loads(raw_recurring) if raw_recurring else {}
+                if isinstance(parsed_recurring, dict) and parsed_recurring.get("schema") == "mcd-segment-recurring-priority-v1":
+                    recurring_priority.append(parsed_recurring)
     except Exception:
         planned_rows = []
         fairness = {}
@@ -279,7 +295,10 @@ def _shadow_running_tasks(
     for row in rows:
         task_type = str(row["task_type"] or "").strip() or "unknown"
         live_row: dict[str, Any] | None = None
-        if live_console_rows is not None:
+        if root is not None:
+            if not row["pid"] or not is_pid_alive(int(row["pid"])):
+                continue
+        elif live_console_rows is not None:
             live_row = live_by_identity.get(_scheduler_task_identity(row["root"], task_type, row["entity_id"]))
             if live_row is None:
                 # State DB rows may survive until the daemon's next loop. A
@@ -690,6 +709,19 @@ def collect_signals(window_min: int = 15, cfg: AgentConfig | None = None) -> dic
         "filesystems": fs_state.get("filesystems", {}),
     }
     return payload
+
+
+def collect_instance_monitor_signals(cfg: AgentConfig, root: str) -> dict[str, object]:
+    shadow = _shadow_running_tasks(cfg, root=root)
+    console_rows = [item for item in _ps_console_processes()
+                    if (match := _CONSOLE_ROOT.search(item["args"])) and match.group("root") == root]
+    return {
+        "details": {
+            "scheduler": {"tracked_total": shadow["tracked_total"],
+                          **{key: shadow.get(key, []) for key in ("sample", "recent", "planned")}},
+            "php_console_recent": console_rows[:20],
+        },
+    }
 
 
 def collect_monitor_signals(
