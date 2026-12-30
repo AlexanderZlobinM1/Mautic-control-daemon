@@ -88,6 +88,13 @@ def test_snapshot_enrichment_waits_for_exact_ack_and_remembers_it(fixture, monke
     assert sent[1]["instances"][0]["settings_snapshots"] == {settings.KIND: snapshot}
     assert "settings_snapshots" not in payload["instances"][0]
     assert snapshot["snapshot"] not in json.dumps(store.data, ensure_ascii=False)
+    def ordinary_post(_binding, path, body, *, timeout):
+        assert path == "/api/v1/agent/state" and "settings_snapshots" not in body["instances"][0]
+        return True, "http_200"
+
+    monkeypatch.setattr(api, "post_registration_message", ordinary_post)
+    assert state_pusher.send(payload, settings_push=source) == (True, "http_200")
+    assert len(sent) == 2
 
     restarted = settings.InstanceSettingsPush(source.root)
     try:
@@ -132,10 +139,15 @@ def test_linux_watcher_wakes_for_atomic_save(tmp_path):
     try:
         if watcher.fd < 0:
             pytest.skip("Linux inotify is unavailable")
-        watcher.update({tmp_path})
-        pending = tmp_path / ".save.tmp"
+        directory = tmp_path / "instance"
+        directory.mkdir()
+        watcher.update({directory})
+        directory.rename(tmp_path / "old-instance")
+        directory.mkdir()
+        watcher.update({directory})
+        pending = directory / ".save.tmp"
         pending.touch()
-        pending.replace(tmp_path / settings.FILENAME)
+        pending.replace(directory / settings.FILENAME)
         started = monotonic()
         watcher.wait(Event(), 8)
         assert monotonic() - started < 2

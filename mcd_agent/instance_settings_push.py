@@ -138,12 +138,15 @@ class SnapshotWatch:
 
     def __init__(self) -> None:
         self.fd = -1
-        self._watched: dict[Path, int] = {}
+        self._watched: dict[Path, tuple[int, tuple[int, int]]] = {}
         self._libc = None
         if sys.platform == "linux":
-            libc = ctypes.CDLL(None, use_errno=True)
-            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-            self.fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+                self.fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            except (OSError, AttributeError):
+                pass
             if self.fd >= 0:
                 self._libc = libc
             else:
@@ -152,13 +155,22 @@ class SnapshotWatch:
     def update(self, directories: set[Path]) -> None:
         if self._libc is None:
             return
-        for directory in self._watched.keys() - directories:
-            self._libc.inotify_rm_watch(self.fd, self._watched.pop(directory))
-        for directory in directories - self._watched.keys():
+        desired = {}
+        for directory in directories:
+            try:
+                info = directory.stat(follow_symlinks=False)
+                desired[directory] = (info.st_dev, info.st_ino)
+            except OSError:
+                continue
+        for directory, (watch, identity) in list(self._watched.items()):
+            if desired.get(directory) != identity:
+                self._libc.inotify_rm_watch(self.fd, watch)
+                del self._watched[directory]
+        for directory in desired.keys() - self._watched.keys():
             mask = _MOVED_TO | _ONLYDIR | _DONT_FOLLOW
             watch = self._libc.inotify_add_watch(self.fd, os.fsencode(directory), mask)
             if watch >= 0:
-                self._watched[directory] = watch
+                self._watched[directory] = (watch, desired[directory])
 
     def wait(self, stop, timeout: float) -> None:
         if not self._watched:
@@ -169,10 +181,16 @@ class SnapshotWatch:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return
-            readable, _, _ = select.select([self.fd], [], [], min(1.0, remaining))
-            if not readable:
-                continue
-            events = os.read(self.fd, 65536)
+            try:
+                readable, _, _ = select.select([self.fd], [], [], min(1.0, remaining))
+                if not readable:
+                    continue
+                events = os.read(self.fd, 65536)
+            except OSError:
+                logging.warning("MCD instance settings filesystem notifications failed")
+                self.close()
+                stop.wait(remaining)
+                return
             position = 0
             changed = False
             while position < len(events):
@@ -183,7 +201,7 @@ class SnapshotWatch:
                 if mask & _QUEUE_OVERFLOW or (mask & _MOVED_TO and name == FILENAME.encode()):
                     changed = True
                 if mask & _IGNORED:
-                    self._watched = {path: wd for path, wd in self._watched.items() if wd != watch}
+                    self._watched = {path: record for path, record in self._watched.items() if record[0] != watch}
             if changed:
                 return
 
@@ -191,6 +209,8 @@ class SnapshotWatch:
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1
+        self._libc = None
+        self._watched.clear()
 
 
 class InstanceSettingsPush:
@@ -211,9 +231,8 @@ class InstanceSettingsPush:
         self.pending = False
         self._binding = {name: registration.get(name) for name in ("registration_id", "host_uid", "agent_id", "generation")}
         previous = runtime_store.get_runtime_sync(ACK_KEY)
-        self._accepted = dict(previous.get("instances") or {}) if (
-            isinstance(previous, dict) and previous.get("binding") == self._binding
-        ) else {}
+        cached = previous.get("instances") if isinstance(previous, dict) and previous.get("binding") == self._binding else None
+        self._accepted = dict(cached) if isinstance(cached, dict) else {}
         installs: list[tuple[dict, str, int]] = []
         owners: dict[str, tuple[str, int, int]] = {}
         ambiguous: set[str] = set()
