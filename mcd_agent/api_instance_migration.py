@@ -47,7 +47,8 @@ def available(cfg, registration) -> bool:
     """The selected provider must support the complete MCC migration sequence."""
     if not registration or not registration.get("catalog_credential"):
         return False
-    return {"target-staging-cleanup", *migration_database.DB_OPERATIONS} <= scenario_sync.migration_provider_operations(cfg)
+    required = {"target-issue-certificate", "target-staging-cleanup", *migration_database.DB_OPERATIONS}
+    return required <= scenario_sync.migration_provider_operations(cfg)
 
 
 def accepts_identity_adoption(operation: str, inputs: dict) -> bool:

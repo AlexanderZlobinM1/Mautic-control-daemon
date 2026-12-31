@@ -14,6 +14,7 @@ def test_source_probe_uses_normal_registered_queue_and_scoped_receipt(monkeypatc
     fixture_root = str(Path(cfg.state_db_path).parent / "app")
     monkeypatch.setattr(scenario_sync, "migration_provider_operations", lambda _cfg: {
         "source-database", "target-import-preflight", "target-import-database", "target-staging-cleanup",
+        "target-issue-certificate",
     })
     monkeypatch.setattr(migration_participant, "load_cached_install", lambda _cfg, *, instance_uid:
                         SimpleNamespace(instance_uid=instance_uid, root=fixture_root, primary_domain=DOMAIN))
@@ -37,9 +38,11 @@ def test_source_probe_uses_normal_registered_queue_and_scoped_receipt(monkeypatc
     assert observed == [DOMAIN]
 
 
-def test_migration_with_missing_cleanup_provider_does_not_enqueue(monkeypatch, bound_controller):
+def test_migration_with_database_support_but_no_certificate_provider_does_not_enqueue(monkeypatch, bound_controller):
     service, _cfg, headers = bound_controller
-    monkeypatch.setattr(scenario_sync, "migration_provider_operations", lambda _cfg: {"source-database"})
+    monkeypatch.setattr(scenario_sync, "migration_provider_operations", lambda _cfg: {
+        "source-database", "target-import-preflight", "target-import-database", "target-staging-cleanup",
+    })
     migration = str(uuid4())
     body = _body(api_instance_migration.OPERATION, "fixture-probe", migration_id=migration,
                  role="source", phase="source-probe")
