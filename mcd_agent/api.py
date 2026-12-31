@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import admin_user, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+from mcd_agent import admin_user, api_instance_scenarios, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
@@ -64,11 +64,12 @@ _BASE_OPERATIONS = {
     "operation-support",
 }
 _CONTROLLER_OPERATIONS = {api_runtime_update.OPERATION} | system_apt.OPERATIONS.keys()
-_CONTROLLER_INSTANCE_OPERATIONS = {admin_user.RESET_OPERATION}
+_CONTROLLER_INSTANCE_OPERATIONS = {admin_user.RESET_OPERATION} | api_instance_scenarios.FIELDS.keys()
 _CONTROLLER_ONLY_OPERATIONS = _CONTROLLER_OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS
 _INSTANCE_OPERATIONS = {"mautic-task"} | api_plugin_queue.OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS
 _SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | _CONTROLLER_ONLY_OPERATIONS
-_QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"} | _CONTROLLER_OPERATIONS
+_QUEUED_OPERATIONS = (api_plugin_queue.MUTATIONS.keys() | {"mautic-task"} | _CONTROLLER_OPERATIONS
+                      | api_instance_scenarios.FIELDS.keys())
 
 
 class APIError(ValueError):
@@ -548,7 +549,7 @@ class APIReceiptStore:
         status = row["status"]
         observed = dict(receipt)
         queue_result = {"queue_status": status}
-        if operation == "mautic-task":
+        if operation == "mautic-task" or operation in api_instance_scenarios.FIELDS:
             queue_result.update(queue_request_id=row["id"], task_type=row["task_type"], entity_id=row["entity_id"])
             observed["result"] = queue_result
             if row["launched_at"] is not None:
@@ -608,6 +609,20 @@ class APIReceiptStore:
                     result["status"] = terminal = "failed"
             if terminal == "failed":
                 result["error_code"] = (outcome or {}).get("reason", "apt_operation_failed")
+        if operation in api_instance_scenarios.FIELDS:
+            outcome = api_instance_scenarios.result(self.cfg, receipt)
+            if outcome:
+                result["result"]["instance_scenario"] = outcome
+                if outcome["status"] in {"succeeded", "no_update_available"} and status in {"done", "lost"}:
+                    result["status"] = terminal = "succeeded"
+                elif outcome["status"] == "blocked" or outcome.get("terminal_receipt", {}).get("status") == "blocked":
+                    result["status"] = terminal = "blocked"
+                else:
+                    result["status"] = terminal = "failed"
+            elif terminal == "succeeded":
+                result["status"] = terminal = "failed"
+            if terminal != "succeeded":
+                result["error_code"] = (outcome or {}).get("reason", "instance_scenario_failed")
         if terminal != "succeeded" and "error_code" not in result:
             result["error_code"] = {
                 "skipped": "mautic_task_admission_rejected", "lost": "mautic_task_process_lost",
@@ -743,8 +758,10 @@ class MCDAPIService:
         plugin_operations = api_plugin_queue.capabilities(self.cfg, registration)
         api_capabilities["plugin_operations"] = plugin_operations
         operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
+        operations_enabled = (operations_enabled - api_instance_scenarios.FIELDS.keys()
+                              | set(api_instance_scenarios.available_operations(self.cfg, registration)))
         if not registration:
-            operations_enabled = operations_enabled - _CONTROLLER_INSTANCE_OPERATIONS
+            operations_enabled = operations_enabled - {admin_user.RESET_OPERATION}
         if not api_capabilities["mautic_tasks"]:
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
@@ -940,7 +957,8 @@ class MCDAPIService:
             error_code = {
                 api_runtime_update.OPERATION: "runtime_update_requires_registered_controller",
                 admin_user.RESET_OPERATION: "admin_reset_requires_registered_controller",
-            }.get(operation, "apt_operation_requires_registered_controller")
+            }.get(operation, "instance_scenario_requires_registered_controller"
+                  if operation in api_instance_scenarios.FIELDS else "apt_operation_requires_registered_controller")
             if local:
                 raise APIError(error_code, status=403)
             auth = self._auth(headers)
@@ -988,6 +1006,7 @@ class MCDAPIService:
             "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
             "mautic-task": {"task", "arguments"},
             admin_user.RESET_OPERATION: admin_user.RESET_FIELDS,
+            **api_instance_scenarios.FIELDS,
             "external-plugin": {"identity", "action", "arguments"},
             "plugin-status": {"plugin_uid"},
             **{name: {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version", "selections"}
@@ -1074,6 +1093,8 @@ class MCDAPIService:
             elif receipt["operation"] in system_apt.OPERATIONS:
                 system_apt.enqueue(self.cfg, receipt, api_mautic_queue.request_key(receipt),
                                    self.credentials.registration())
+            elif receipt["operation"] in api_instance_scenarios.FIELDS:
+                api_instance_scenarios.enqueue(self.cfg, receipt, value, self.credentials.registration())
             else:
                 registered = registration_for_state(self.cfg.state_db_path, include_capabilities=True)
                 api_plugin_queue.enqueue(self.cfg, receipt, value, pins, registered)

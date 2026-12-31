@@ -5157,8 +5157,19 @@ def backup_instance_run(
     root: str | None = None,
     *,
     remote_root_dir: str | None = None,
+    expected_profile_sha256: str | None = None,
 ) -> BackupResult:
-    cfg = _effective_cfg(replace(config, backup_method="mydumper"))
+    if expected_profile_sha256 is not None:
+        cfg, profile = _effective_backup_profile(config)
+        if backup_profile_sync_hash(profile) != expected_profile_sha256:
+            raise ValueError("predelete_backup_profile_changed")
+        # A registered caller binds the profile itself, including the storage
+        # root. The instance-level backup always uses the native MyDumper path.
+        if remote_root_dir is not None:
+            raise ValueError("predelete_backup_profile_override_invalid")
+        cfg = replace(cfg, backup_method="mydumper")
+    else:
+        cfg = _effective_cfg(replace(config, backup_method="mydumper"))
     state_path = _state_path(cfg)
     state = _json_read(state_path)
     start_monotonic = time.monotonic()
@@ -6291,18 +6302,22 @@ def backup_state_for_push(config: AgentConfig) -> dict[str, Any]:
 
 
 def backup_profile_for_push(config: AgentConfig) -> dict[str, Any]:
-    cfg = _effective_cfg(config)
+    return _effective_backup_profile(config)[1]
+
+
+def _effective_backup_profile(config: AgentConfig) -> tuple[AgentConfig, dict[str, Any]]:
     profile = backup_profile_get(config)
+    cfg = _cfg_with_profile_payload(config, canonical_backup_profile(profile)) if profile else config
     requested = canonical_backup_profile({key: value for key, value in profile.items() if not key.startswith("_")})
     if requested:
-        return _backup_profile_readback(
+        return cfg, _backup_profile_readback(
             requested,
             _backup_profile_effective_values(cfg, source=profile.get("source", "profile_db")),
             preserve_unknown=True,
         )
     if not cfg.backup_enabled:
-        return {"enabled": False}
-    return _backup_profile_effective_values(cfg, source=profile.get("source", "profile_db" if profile else "config"))
+        return cfg, {"enabled": False}
+    return cfg, _backup_profile_effective_values(cfg, source=profile.get("source", "profile_db" if profile else "config"))
 
 
 def _backup_profile_effective_values(cfg: AgentConfig, *, source: str = "profile_db") -> dict[str, Any]:

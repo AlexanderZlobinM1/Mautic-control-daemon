@@ -128,3 +128,27 @@ def test_explicit_empty_auth_is_applied_while_omitted_fields_are_preserved(tmp_p
     assert receipt['status'] == 'ok'
     assert cfg.backup_ssh_password == cfg.backup_ssh_key_file == cfg.backup_mysql_password == ''
     assert cfg.backup_local_path == str(tmp_path / 'storage')
+
+
+def test_instance_backup_binds_storage_from_the_registered_profile_report(tmp_path):
+    import pytest
+
+    cfg = replace(config(tmp_path), backup_lock_dir=str(tmp_path / "locks"))
+    root = str(tmp_path / "disposable_root")
+    profile = {"enabled": True, "remote_root_dir": "deleted-instances",
+               "storage": {"kind": "local", "local_path": str(tmp_path / "storage"), "require_mount": False}}
+    with patch.object(backup, "_validate_cfg"):
+        candidate, applied = backup.backup_profile_apply_sync(cfg, envelope(profile))
+    digest = backup.backup_profile_sync_payload(candidate)["profile_sha256"]
+    assert applied["effective_sha256"] == digest
+    with patch.object(backup, "_state_path", return_value=tmp_path / "backup-state.json") as state, patch.object(
+            backup, "_validate_cfg", side_effect=RuntimeError("stop before storage")) as validate:
+        with pytest.raises(ValueError, match="predelete_backup_profile_changed"):
+            backup.backup_instance_run(candidate, root, expected_profile_sha256="0" * 64)
+        state.assert_not_called()
+        validate.assert_not_called()
+        result = backup.backup_instance_run(candidate, root, expected_profile_sha256=digest)
+    assert not result.ok
+    actual = validate.call_args.args[0]
+    assert actual.backup_local_path == profile["storage"]["local_path"]
+    assert actual.backup_remote_root_dir == profile["remote_root_dir"]

@@ -17531,10 +17531,10 @@ def _dispatch_host_manual_requests(
 ) -> None:
     """Dispatch explicit host operations without requiring a Mautic instance.
 
-    Both OS APT and registered runtime updates use the durable host FIFO.
+    OS, runtime and instance lifecycle operations use the durable host FIFO.
     """
 
-    from mcd_agent import api_runtime_update, system_apt
+    from mcd_agent import api_instance_scenarios, api_runtime_update, system_apt
     from mcd_agent.apt_jobs import (
         host_task_root as apt_job_host_task_root,
         output_paths as apt_job_output_paths,
@@ -17562,13 +17562,20 @@ def _dispatch_host_manual_requests(
                 if (generation < 1 or system_apt.OPERATIONS.get(operation) != task_type
                         or args != system_apt.command(config, operation, operation_id, generation)):
                     raise ValueError("invalid APT payload")
+            elif task_type == api_instance_scenarios.TASK_TYPE:
+                generation = int(args[args.index("--registration-generation") + 1])
+                if generation < 1 or args != api_instance_scenarios.command(config, operation_id, generation):
+                    raise ValueError("invalid instance scenario payload")
             elif task_type != "apt_upgrade" or "apt-upgrade" not in args:
                 raise ValueError("invalid host request payload")
         except (ValueError, IndexError):
-            store.finish_manual_request(req_id, "failed", "apt_operation_id_missing")
+            reason = "instance_scenario_request_invalid" if task_type == api_instance_scenarios.TASK_TYPE else "apt_operation_id_missing"
+            store.finish_manual_request(req_id, "failed", reason)
             continue
-        stdout_path, stderr_path = apt_job_output_paths(config.state_db_path, operation_id)
-        Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
+        stdout_path = stderr_path = None
+        if task_type != api_instance_scenarios.TASK_TYPE:
+            stdout_path, stderr_path = apt_job_output_paths(config.state_db_path, operation_id)
+            Path(stdout_path).parent.mkdir(parents=True, exist_ok=True)
         launched = _submit_if_slot(
             config=config,
             store=store,

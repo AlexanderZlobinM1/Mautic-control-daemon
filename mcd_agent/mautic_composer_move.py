@@ -14,6 +14,7 @@ from typing import Any
 from mcd_agent.config import AgentConfig
 from mcd_agent.mautic_image_install import _artifact_url, _download, _run, _safe_extract
 from mcd_agent.mode import _read_crontab, _write_crontab
+from mcd_agent.models import MauticInstall
 from mcd_agent.nginx_external import write_switched_vhost as _external_write_switched_vhost
 
 _write_switched_vhost = _external_write_switched_vhost
@@ -137,12 +138,12 @@ def _set_composer_target_state(target_root: Path, state: str) -> None:
     marker.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _archive_source_root(source_root: Path) -> Path:
+def _archive_source_root(source_root: Path, *, archive_parent: bool = True) -> Path:
     """Archive the migrated source without touching any unrelated sibling."""
     if not source_root.exists() or not source_root.is_dir():
         raise RuntimeError(f"source root disappeared before archive: {source_root}")
     parent = source_root.parent
-    if parent.parent.resolve() == COMPOSER_ROOT.resolve() and parent != COMPOSER_ROOT:
+    if archive_parent and parent.parent.resolve() == COMPOSER_ROOT.resolve() and parent != COMPOSER_ROOT:
         archive_parent = _utc_archive_path(parent)
         parent.rename(archive_parent)
         return archive_parent / source_root.name
@@ -499,17 +500,47 @@ def move_zip_to_composer(
     domain: str,
     mautic_major: int,
     yes: bool = False,
+    skeleton_archive: Path | None = None,
+    registered_install: MauticInstall | None = None,
 ) -> dict[str, Any]:
     if not yes:
         raise RuntimeError("--yes is required")
-    if not str(cfg.mcc_token or "").strip():
+    if skeleton_archive is None and not str(cfg.mcc_token or "").strip():
         raise RuntimeError("mcc.token is not configured")
     source_root = Path(root).resolve()
+    if skeleton_archive is not None and (source_root != Path(root) or not source_root.is_dir()):
+        raise RuntimeError("composer_move_source_binding_changed")
     d = _domain(domain)
     image_ref = _image_ref_for_major(int(mautic_major or 0))
     php_version = _php_version_for_major(int(mautic_major or 0))
     target_root = _target_root(d)
     site_available, site_enabled = _find_site(d, source_root)
+    instance_state = None
+    if registered_install is not None:
+        from mcd_agent.discovery import _parse_nginx_vhosts
+        from mcd_agent.instance_identity import read_instance_identity, read_instance_state, validate_instance_code
+        from mcd_agent.instance_uid import build_domain_uid
+
+        canonical_target = target_root.resolve()
+        if canonical_target.is_relative_to(source_root) or source_root.is_relative_to(canonical_target):
+            raise RuntimeError("composer_move_source_and_target_overlap")
+        if (registered_install.root != str(source_root) or registered_install.primary_domain != d
+                or registered_install.mautic_major != mautic_major or registered_install.install_type != "zip"):
+            raise RuntimeError("composer_move_source_binding_changed")
+        instance_state = read_instance_state(source_root)
+        identity = read_instance_identity(source_root)
+        uid, code = registered_install.instance_uid, registered_install.instance_code
+        if code:
+            validate_instance_code(code)
+        elif uid != build_domain_uid(domain=d, root=str(target_root), name=registered_install.name):
+            raise RuntimeError("composer_move_instance_identity_unavailable")
+        if (identity and (identity["instance_uid"] != uid or identity["instance_code"] != code)
+                or instance_state and (instance_state["instance_uid"] != uid or instance_state["instance_code"] != (code or "")
+                                       or instance_state["primary_domain"] != d)):
+            raise RuntimeError("composer_move_source_binding_changed")
+        observed = _parse_nginx_vhosts(site_available)
+        if not any(path == str(source_root) and d in domains for path, domains in observed):
+            raise RuntimeError("composer_move_vhost_binding_changed")
     plan = ComposerMovePlan(
         source_root=source_root,
         target_root=target_root,
@@ -535,9 +566,11 @@ def move_zip_to_composer(
     staging_parent: Path | None = None
     download_tmp = Path(tempfile.mkdtemp(prefix="mcd-composer-move-"))
     try:
-        files_tgz = download_tmp / "files.tar.gz"
-        print("Downloading composer skeleton")
-        _download(_artifact_url(cfg, image_ref, "files"), str(cfg.mcc_token), files_tgz)
+        files_tgz = skeleton_archive
+        if files_tgz is None:
+            files_tgz = download_tmp / "files.tar.gz"
+            print("Downloading composer skeleton")
+            _download(_artifact_url(cfg, image_ref, "files"), str(cfg.mcc_token), files_tgz)
         print("Extracting composer skeleton")
         target_archive = _archive_existing_composer_target(plan.target_root)
         plan.target_root.parent.mkdir(parents=True, exist_ok=True)
@@ -560,6 +593,18 @@ def move_zip_to_composer(
             staging_root.rename(plan.target_root)
             path_patched = _patch_paths_in_local_php(plan.target_root, plan.source_root)
             _run(["chown", "-R", "www-data:www-data", str(plan.target_root)], timeout_sec=600)
+            if registered_install is not None:
+                from mcd_agent.instance_identity import write_instance_identity, write_instance_state
+
+                if registered_install.instance_code:
+                    write_instance_identity(plan.target_root, instance_uid=registered_install.instance_uid,
+                                            instance_code=registered_install.instance_code, primary_domain=d)
+                if instance_state is not None:
+                    write_instance_state(plan.target_root, profile=instance_state["profile"],
+                                         instance_uid=registered_install.instance_uid,
+                                         instance_code=registered_install.instance_code, primary_domain=d,
+                                         ownership_confirmed=instance_state["ownership_confirmed"],
+                                         cluster_id=instance_state["cluster_id"])
             print("Checking Composer target health")
             healthcheck = _composer_target_healthcheck(plan)
             print("Migrating crontabs to Composer root")
@@ -569,7 +614,7 @@ def move_zip_to_composer(
             _set_composer_target_state(plan.target_root, "committed")
             print("Archiving migrated source")
             source_retired_marker = _mark_source_root_retired(plan)
-            source_archive = _archive_source_root(plan.source_root)
+            source_archive = _archive_source_root(plan.source_root, archive_parent=registered_install is None)
             (plan.target_root / COMPOSER_TARGET_MARKER).unlink(missing_ok=True)
         except Exception:
             if cron_migration:
@@ -586,6 +631,10 @@ def move_zip_to_composer(
     inv = InstanceInventory(cfg.state_db_path)
     try:
         count = inv.rescan(cfg)
+        if registered_install is not None and not any(
+                install.instance_uid == registered_install.instance_uid and install.root == str(plan.target_root)
+                for install in inv.list_instances()):
+            raise RuntimeError("composer_move_target_inventory_pending")
     finally:
         close = getattr(inv, "close", None)
         if callable(close):

@@ -165,6 +165,15 @@ class ComposerMoveHelpersTest(unittest.TestCase):
             self.assertTrue(archived.parent.name.endswith("-legacy"))
 
     def test_zip_to_composer_uses_staging_and_archives_source_after_switch(self) -> None:
+        self._assert_zip_to_composer()
+
+    def test_registered_composer_preserves_the_uid_and_leaves_siblings_in_place(self) -> None:
+        self._assert_zip_to_composer(registered=True)
+
+    def _assert_zip_to_composer(self, registered: bool = False) -> None:
+        from mcd_agent.instance_identity import read_instance_identity, read_instance_state, write_instance_identity, write_instance_state
+        from mcd_agent.models import MauticInstall
+
         class FakeInventory:
             def __init__(self, _path: str) -> None:
                 pass
@@ -172,14 +181,31 @@ class ComposerMoveHelpersTest(unittest.TestCase):
             def rescan(self, _config):
                 return 1
 
+            def list_instances(self):
+                return [MauticInstall(name="shop", instance_uid=uid, root=str(target), console_path="")]
+
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td) / "www"
+            base = Path(td).resolve() / "www"
+            domain = "example-shop.sales-snap.com"
+            target = base / domain / "public_html"
             source = base / "legacy" / "public_html"
+            uid, code = "stable-fixture-shop", "00001"
             (source / "config").mkdir(parents=True)
             (source / "config" / "local.php").write_text(
                 "<?php return ['tmp_path' => '" + str(source / "var" / "tmp") + "'];\n",
                 encoding="utf-8",
             )
+            sibling = source.parent / "other"
+            options = {}
+            if registered:
+                sibling.write_text("outside selected installation")
+                write_instance_identity(source, instance_uid=uid, instance_code=code, primary_domain=domain)
+                write_instance_state(source, profile="active", instance_uid=uid, instance_code=code,
+                                     primary_domain=domain, ownership_confirmed=True)
+                options["registered_install"] = MauticInstall(
+                    name="shop", instance_uid=uid, root=str(source), instance_code=code, console_path="",
+                    primary_domain=domain, mautic_major=7, install_type="zip",
+                )
             skeleton = Path(td) / "skeleton"
             (skeleton / "bin").mkdir(parents=True)
             (skeleton / "bin" / "console").write_text("#!/usr/bin/env php\n", encoding="utf-8")
@@ -189,6 +215,9 @@ class ComposerMoveHelpersTest(unittest.TestCase):
             with tarfile.open(archive, "w:gz") as tf:
                 tf.add(skeleton / "bin" / "console", arcname="bin/console")
                 tf.add(skeleton / "config" / "local.php", arcname="config/local.php")
+
+            if registered:
+                options["skeleton_archive"] = archive
 
             def fake_download(_url, _token, output):
                 Path(output).write_bytes(archive.read_bytes())
@@ -201,6 +230,7 @@ class ComposerMoveHelpersTest(unittest.TestCase):
                 patch.object(mautic_composer_move, "COMPOSER_ROOT", base),
                 patch.object(mautic_composer_move, "_find_site", return_value=(base / "site.conf", None)),
                 patch.object(mautic_composer_move, "_preflight", return_value=[]),
+                patch("mcd_agent.discovery._parse_nginx_vhosts", return_value=[(str(source), [domain])]),
                 patch.object(mautic_composer_move, "_artifact_url", return_value="https://example.test/skeleton"),
                 patch.object(mautic_composer_move, "_download", side_effect=fake_download),
                 patch.object(mautic_composer_move, "_run", return_value=(0, "Mautic 7")),
@@ -219,12 +249,18 @@ class ComposerMoveHelpersTest(unittest.TestCase):
                     domain="Example-Shop.sales-snap.com",
                     mautic_major=7,
                     yes=True,
+                    **options,
                 )
 
-            target = base / "example-shop.sales-snap.com" / "public_html"
             self.assertEqual(result["target_root"], str(target))
             self.assertTrue(target.exists())
-            self.assertTrue(result["source_archive_root"].endswith("/public_html"))
+            self.assertTrue(Path(result["source_archive_root"]).is_dir())
+            if registered:
+                self.assertEqual(read_instance_identity(target)["instance_uid"], uid)
+                self.assertEqual(read_instance_state(target)["root"], str(target))
+                self.assertEqual(sibling.read_text(), "outside selected installation")
+            else:
+                self.assertTrue(result["source_archive_root"].endswith("/public_html"))
             self.assertFalse(source.exists())
             self.assertEqual(result["healthcheck_tail"], ["Mautic 7"])
 

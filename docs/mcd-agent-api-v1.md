@@ -250,6 +250,121 @@ different input with the same operation ID is rejected. If username and
 email select different users, the operation returns
 `admin_reset_identity_collision` before modifying either account.
 
+### Registered upgrade, Composer conversion and deletion
+
+These controller operations use the existing operation envelope with
+`scope.host_uid`, `scope.instance_uid` and an empty `artifact_pins` list.
+Every `input` includes the inventory values `expected_root` and
+`expected_domain`. The current controller registration, selected placement
+and executable closure are checked again by the worker before execution.
+HTTP 202 means the operation entered the existing durable scheduler.
+The terminal API receipt carries the native result at
+`result.instance_scenario`. The same operation ID returns its stored receipt.
+
+| Operation | Additional input | Native execution |
+|---|---|---|
+| `mautic-upgrade` | `target_version`, `scenario_catalog_sha256` | Current pinned `mautic-upgrade apply` rules with the envelope run ID. The native scenario performs its own preflight and resolves patch authorization. |
+| `composer-move` | `target_version`, `php_minor`, `skeleton_sha256`, `skeleton_size_bytes`, `confirm: true` | Existing ZIP conversion with an archive verified against the exact published same-version Composer skeleton. |
+| `instance-delete-plan` | `scenario_catalog_sha256`, `delete_files`, `delete_vhost`, `delete_db`, `backup_contract_sha256`, `backup_profile_sha256`, `backup_enabled`, `backup_required` | `mautic-delete` preflight returns the native resource plan and `delete_plan_sha256`. At least one resource flag is required. |
+| `instance-delete` | Same as plan plus `plan_operation_id`, `delete_plan_sha256`, `confirm: true` | Uses the same catalog, selection, registration, placement and backup policy. The provider checks the confirmed hash against its current native plan before mutating. |
+
+The delete provider owns the plan digest. Version 1.0.15 includes the exact
+scope, flags, resource plan and MCC-owned backup policy digest in canonical
+`mcc-mautic-delete-plan-v1` JSON. The agent stores the provider's digest
+and sends it back as `expected_delete_plan_sha256` for apply. The selected
+resources are rendered as comma-separated `files,vhost,db` in that order.
+The effective backup profile SHA is produced by the ordinary registered
+backup profile report. The native backup checks the same effective profile
+immediately before starting. Required backup needs a verified receipt.
+Optional backup with an unavailable profile reports `skipped`; it does not
+write to an alternate storage destination.
+
+Upgrade release selection and transition checks use the registration
+catalog credential on the existing MCC release endpoints. The Composer
+worker uses the same scoped credential for the existing exact-version
+skeleton manifest and immutable artifact GET. A verified cached archive
+can be reused immediately. The worker rechecks the digest and size on
+download before it invokes the native converter.
+
+Ordinary state includes the applicable capabilities
+`registered-mautic-upgrade-v1`, `registered-composer-move-v1`,
+`registered-instance-delete-plan-v1` and `registered-instance-delete-v1`.
+The locally installed, verified scenario rules determine which upgrade and
+delete capabilities are available.
+
+### Registered instance migration proposal
+
+`instance-migration` uses the ordinary operation envelope.
+`scope.host_uid` selects the participant's registration and
+`scope.instance_uid` identifies the same instance throughout the migration.
+The source resolves this UID against its active inventory. The target resolves
+it against the reservation created by its preflight for the same migration.
+
+The immutable identity of a migration is `input.migration_id`. Each
+participant and phase uses its own operation ID. The common input fields are
+`migration_id`, `role` (`source` or `target`), `phase`, `expected_root`
+and `expected_domain`. The two planned participants are recorded by MCC at
+creation. The target preflight adds the requested runtime, install type,
+PHP minor and expected database name. The target owns the database user
+and credentials. Paths are interpreted locally and matched to the
+selected source placement or reserved target.
+
+| Phase | Participant | Result |
+|---|---|---|
+| `preflight` | source or target | Validate local identity, compatible layout and resources. Record exact scope and return readiness or a typed blocker. |
+| `export` | source | Create the immutable manifest for each files/database stream and offer its pinned blocks. |
+| `relay-receive` | target | Receive and verify the missing blocks, then confirm durably stored blocks. |
+| `prepare-files` | target | Stage verified files under the reserved root. |
+| `import-database` | target | Import the verified database stream through the local MCD executor. |
+| `activate`, `verify` | target | Activate once after files and database checks, verify the expected UID and return placement evidence. |
+| `finalize` | source or target | Finalize the matching participant after MCC accepts verified target identity, DNS and application health. |
+| `resume`, `abort` | source or target | Continue from the participant's recorded boundary or stop at that boundary. |
+
+Use the ordinary durable status and callback. Terminal
+`result.migration` uses `mcd-instance-migration-phase-receipt-v1` with
+`migration_id`, `instance_uid`, `role`, `phase`, `status`, optional
+`error_code`, `mutation_state`, `resume_boundary` and per-stream
+confirmed bytes/block counts/digest. A replay reads the same receipt.
+Source finalization is conditional on the corresponding verified target
+receipt. Source certificate material is excluded from the streams.
+
+The agent opens the following HTTPS relay routes on the registered MCC
+origin. The registration grants source upload or target download for the
+exact migration and stream. MCC stores the manifest and acknowledgement
+metadata. A block flows through the relay when requested by the target.
+
+```text
+POST /api/v1/migrations/{migration_id}/streams/{stream}/manifest
+GET  /api/v1/migrations/{migration_id}/streams/{stream}/blocks
+PUT  /api/v1/migrations/{migration_id}/streams/{stream}/blocks/{number}
+GET  /api/v1/migrations/{migration_id}/streams/{stream}/blocks/{number}
+POST /api/v1/migrations/{migration_id}/streams/{stream}/complete
+```
+
+`stream` is `files` or `database`. The `mcd-migration-stream-manifest-v1`
+contains the migration ID, stream, total bytes, whole-stream SHA-256 and
+ordered blocks `{number, size_bytes, sha256}`. Blocks start at zero and
+are capped at 8 MiB, with up to 8192 blocks. An empty stream has zero
+blocks and the SHA-256 of empty bytes. The manifest digest is SHA-256 of
+sorted compact ASCII-escaped JSON with no trailing newline.
+
+The index GET returns the manifest and at most one wanted block from a
+paired target request. It returns 404 before the source publishes its
+first manifest. The block PUT includes `X-MCD-Block-SHA256` and
+`Content-Length`. A successful PUT returns 204 and the paired GET
+returns 200 with the exact bytes as `application/octet-stream`.
+The same pin can be retried after temporary 503 or 504. A conflicting
+pin returns 409. The target resumes from private local staging by
+verifying each already received block and requesting only missing or
+corrupt blocks.
+
+The target posts a `mcd-migration-stream-complete-v1` record with
+`migration_id`, `stream`, `manifest_sha256`, `sha256`, `total_bytes`
+and `confirmed_blocks` after durably verifying the full stream. The
+source waits for that completion. The client and relay may be tested
+independently of the four-instance-operation rollout. The migration
+action requires the full native phase and transport qualification.
+
 ### Registered Mautic plugin operations
 
 The instance-scoped operations are `plugin-install`, `plugin-update`,

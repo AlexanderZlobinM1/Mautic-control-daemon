@@ -50,9 +50,19 @@ def _https_url(value: object) -> bool:
 
 def _mcc_json(config: Any, suffix: str, *, payload: dict[str, Any] | None = None,
               scenario: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    base = str(getattr(config, "mcc_url", "") or "").strip().rstrip("/")
-    token = str(getattr(config, "mcc_token", "") or "").strip()
-    if base.startswith("http://"):
+    from mcd_agent.api import registration_for_state
+
+    state_path = getattr(config, "state_db_path", None)
+    registration = registration_for_state(state_path) if state_path else None
+    if registration:
+        base = registration["mcc_origin"]
+        token = registration.get("catalog_credential")
+        if not _https_url(base) or urlsplit(base).path or urlsplit(base).query or not token:
+            raise ScenarioRulesError("upgrade_registered_catalog_unavailable")
+    else:
+        base = str(getattr(config, "mcc_url", "") or "").strip().rstrip("/")
+        token = str(getattr(config, "mcc_token", "") or "").strip()
+    if not registration and base.startswith("http://"):
         # Older installations still use a private HTTP control URL. Their
         # existing state sync separately identifies the HTTPS publication API.
         from mcd_agent.scenario_sync import published_api_origin
