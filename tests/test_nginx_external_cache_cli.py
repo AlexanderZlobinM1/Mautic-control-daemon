@@ -200,3 +200,49 @@ def test_available_transport_repairs_only_selected_pinned_artifact_then_stays_of
     for _ in range(2):
         assert nginx_external.write_nginx_vhost(root=Path(parameters['root']),domains=parameters['domains'],php_version=parameters['php_version'],cfg=cfg)==expected['site']
     assert len(calls)==1 and artifact.read_bytes()==data
+
+
+def test_registered_vhost_cold_cache_uses_exact_scoped_offer_then_runs_offline(manual_cache, tmp_path, monkeypatch):
+    from mcd_agent import nginx_external, service_profiles
+
+    root, archive = manual_cache
+    cfg = SimpleNamespace(custom_cache_dir=str(root), mcc_url="", mcc_token=None)
+    operation = "write_switched_vhost"
+    parameters = {"source_root": str(tmp_path / "old"), "nginx_root": str(tmp_path / "new/docroot"),
+                  "php_version": "8.5", "site_available": str(tmp_path / "site.conf"), "site_enabled": None}
+    expected = {"active": str(tmp_path / "site.conf"), "backup": str(tmp_path / "backup.conf")}
+    select_vhost(root, operation, parameters, expected)
+    response = custom.cached_selected_task(cfg, component="nginx", operation=operation, operation_input=parameters)
+    data = archive.read_bytes()
+    archive.unlink()
+    manifest = root / "manifest.json"
+    manifest.write_text(json.dumps({"items": [{"key": "other", "file": "other.sh"}]}))
+    response["external_handler"]["artifact"]["size_bytes"] = len(data)
+    artifact_digest = response["external_handler"]["artifact"]["sha256"]
+    origin = "https://mcc.fixture.test"
+    post = origin + "/api/v1/agent/service-profile/nginx"
+    url = post + "/artifacts/" + artifact_digest + "?offer=fixture%2Bimmutable"
+    response["external_handler_download_url"] = url
+    registration = {"mcc_origin": origin, "catalog_credential": "fixture-catalog"}
+    monkeypatch.setattr(service_profiles, "resolve_agent_identity", lambda _cfg: {})
+    monkeypatch.setattr("mcd_agent.service_profile_observations.request_context", lambda *_args, **_kw: {})
+    calls = []
+
+    def open_url(req, timeout):
+        assert req.get_header("Authorization") == "Bearer fixture-catalog"
+        calls.append(req.full_url)
+        if req.full_url == post:
+            assert json.loads(req.data)["operation_input"] == parameters
+            return BytesIO(json.dumps(response).encode())
+        assert req.full_url == url
+        return BytesIO(data)
+
+    monkeypatch.setattr(service_profiles.request, "build_opener", lambda *_args: SimpleNamespace(open=open_url))
+    nginx_external.prepare_registered_vhost(cfg, operation, parameters, registration)
+    assert calls == [post, url]
+    assert nginx_external.nginx_vhost_operation(operation, parameters, cfg=cfg, offline_only=True) == expected
+    nginx_external.prepare_registered_vhost(cfg, operation, parameters, registration)
+    assert calls == [post, url]
+    manifest_bytes = manifest.read_text()
+    assert "fixture%2Bimmutable" not in manifest_bytes and "fixture-catalog" not in manifest_bytes
+    assert {row["key"] for row in json.loads(manifest_bytes)["items"]} == {"other", "wire-fixture"}

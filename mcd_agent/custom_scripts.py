@@ -625,6 +625,7 @@ def _copy_registered_component(document: dict, source: dict, identity: str) -> d
 
 def _merge_cached_manifest(config: AgentConfig, payload: dict[str, Any], *,
                            selected: dict[str, Any] | None = None,
+                           selected_item: dict[str, Any] | None = None,
                            registered_identity: str | None = None) -> dict[str, Any]:
     """Serialize updates on the existing cache directory, then replace atomically.
 
@@ -656,6 +657,11 @@ def _merge_cached_manifest(config: AgentConfig, payload: dict[str, Any], *,
             payload = previous
             if not isinstance(payload, dict):
                 raise CustomSelectedTaskError("custom_selected_task_invalid")
+            if selected_item is not None:
+                rows = _parse_manifest({"items": payload.get("items", [])}, deduplicate=False)
+                if not any(all(row.get(field) == selected_item.get(field)
+                               for field in ("key", "file", "sha256", "size_bytes", "entrypoint")) for row in rows):
+                    payload = {**payload, "items": [*payload.get("items", []), selected_item]}
         rows = _parse_manifest(payload, deduplicate=False)
         # Remote latest is not revocation of an already selected local task.
         # Retain its exact earlier item coordinates, including older revisions

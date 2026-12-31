@@ -374,7 +374,7 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                 record = _check_input(cfg, job, value)
                 moved = move_zip_to_composer(cfg, root=record.root, domain=record.primary_domain,
                                              mautic_major=record.mautic_major, yes=True, skeleton_archive=archive,
-                                             registered_install=record)
+                                             registered_install=record, registration=current)
                 outcome.update(status="succeeded", composer_move={
                     "source_root": moved["source_root"], "target_root": moved["target_root"],
                     "skeleton_sha256": value["skeleton_sha256"], "mautic_version": value["target_version"],

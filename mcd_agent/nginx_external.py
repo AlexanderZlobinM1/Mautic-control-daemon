@@ -33,7 +33,7 @@ class ManagedNginxVhostError(RuntimeError):
 
 def _invoke(operation: str, operation_input: dict[str, Any], *,
             profile: Any = _PROFILE_NOT_SUPPLIED, cfg: Any = None,
-            cache_dir: str | None = None) -> dict[str, Any]:
+            cache_dir: str | None = None, offline_only: bool = False) -> dict[str, Any]:
     from mcd_agent.nginx_baseline import _ipv6_listen_forbidden
     config = cfg if cfg is not None else standalone_custom_cache_config(cache_dir)
     directory = getattr(config, "custom_cache_dir", None)
@@ -45,7 +45,7 @@ def _invoke(operation: str, operation_input: dict[str, Any], *,
     try:
         fetched = cached_selected_task(config, **options)
     except CustomSelectedTaskError:
-        if cfg is None or not getattr(cfg, "mcc_url", None):
+        if offline_only or cfg is None or not getattr(cfg, "mcc_url", None):
             raise
         from mcd_agent.service_profiles import fetch_service_profile
         request = dict(operation=operation, operation_input=operation_input)
@@ -61,7 +61,7 @@ def _invoke(operation: str, operation_input: dict[str, Any], *,
         except CustomSelectedTaskError as error:
             transport = cfg is not None and any(getattr(config, key, None) for key in
                 ("custom_repo_base_url", "plugins_repo_base_url", "mcc_url"))
-            if str(error) != "custom_selected_task_artifact_missing_or_corrupt" or not transport:
+            if offline_only or str(error) != "custom_selected_task_artifact_missing_or_corrupt" or not transport:
                 raise
             # Admission already succeeded; repair only these selected pins,
             # never query latest or retry an operation that started mutating.
@@ -115,12 +115,12 @@ def nginx_baseline_satisfied(*, cfg: Any = None, cache_dir: str | None = None) -
 
 
 def nginx_vhost_operation(operation: str, parameters: dict[str, Any], *,
-                          cfg: Any = None, cache_dir: str | None = None) -> dict[str, Any]:
+                          cfg: Any = None, cache_dir: str | None = None, offline_only: bool = False) -> dict[str, Any]:
     if operation not in {'write_nginx_vhost', 'write_switched_vhost'} or not nginx_operation_input_valid(operation, parameters):
         raise CustomSelectedTaskError('nginx_operation_input_invalid')
     if operation == 'write_nginx_vhost' and not parameters['domains']:
         raise RuntimeError('at least one domain is required for nginx vhost')
-    result = _invoke(operation, parameters, profile=None, cfg=cfg, cache_dir=cache_dir)
+    result = _invoke(operation, parameters, profile=None, cfg=cfg, cache_dir=cache_dir, offline_only=offline_only)
     if isinstance(result.get('error'), str):
         raise RuntimeError(result['error'])
     expected = {'site'} if operation == 'write_nginx_vhost' else {'active', 'backup'}
@@ -223,13 +223,47 @@ def cleanup_managed_vhost(*, operation_id: str, domain: str,
     return result
 
 
+def prepare_registered_vhost(cfg: Any, operation: str, parameters: dict[str, Any], registration: dict) -> None:
+    from mcd_agent.custom_scripts import run_custom_script_by_key
+    from mcd_agent.nginx_baseline import _ipv6_listen_forbidden
+    from mcd_agent.service_profiles import fetch_service_profile
+
+    if operation not in {"write_nginx_vhost", "write_switched_vhost"} or not nginx_operation_input_valid(operation, parameters):
+        raise CustomSelectedTaskError("nginx_operation_input_invalid")
+    context = {"ipv6_listen_forbidden": _ipv6_listen_forbidden()}
+    try:
+        selected = cached_selected_task(cfg, component="nginx", operation=operation,
+                                        operation_input=parameters, runtime_context=context, profile=None)
+    except CustomSelectedTaskError:
+        selected = None
+    if selected is not None:
+        artifact = selected["external_handler"]["artifact"]
+        code, _ = run_custom_script_by_key(
+            cfg, script_key=artifact["key"], expected_sha256=artifact["sha256"],
+            expected_entrypoint=artifact["entrypoint"], fetch_only=True, offline_only=True,
+        )
+        if code == 0:
+            return
+    selected = fetch_service_profile(cfg, "nginx", operation=operation, operation_input=parameters,
+                                     registration=registration)
+    handler = selected.get("external_handler", {})
+    if selected.get("status") != "ok" or handler.get("active") is not True:
+        raise CustomSelectedTaskError("nginx_registered_selected_task_unavailable")
+
+
 def write_nginx_vhost(*, root: Path, domains: list[str], php_version: str, cfg: Any = None,
-                       cache_dir: str | None = None) -> str:
+                       cache_dir: str | None = None, offline_only: bool = False) -> str:
     return nginx_vhost_operation('write_nginx_vhost', {'root': str(root), 'domains': domains,
-        'php_version': php_version}, cfg=cfg, cache_dir=cache_dir)['site']
+        'php_version': php_version}, cfg=cfg, cache_dir=cache_dir, offline_only=offline_only)['site']
 
 
-def write_switched_vhost(plan: Any, *, cfg: Any = None, cache_dir: str | None = None) -> dict[str, str]:
+def switched_vhost_parameters(plan: Any) -> dict[str, Any]:
     parameters = {key: str(getattr(plan, key)) for key in ('source_root', 'nginx_root', 'php_version', 'site_available')}
     parameters['site_enabled'] = str(plan.site_enabled) if plan.site_enabled is not None else None
-    return nginx_vhost_operation('write_switched_vhost', parameters, cfg=cfg, cache_dir=cache_dir)
+    return parameters
+
+
+def write_switched_vhost(plan: Any, *, cfg: Any = None, cache_dir: str | None = None,
+                         offline_only: bool = False) -> dict[str, str]:
+    return nginx_vhost_operation('write_switched_vhost', switched_vhost_parameters(plan), cfg=cfg,
+                                 cache_dir=cache_dir, offline_only=offline_only)

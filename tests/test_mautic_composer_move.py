@@ -170,7 +170,10 @@ class ComposerMoveHelpersTest(unittest.TestCase):
     def test_registered_composer_preserves_the_uid_and_leaves_siblings_in_place(self) -> None:
         self._assert_zip_to_composer(registered=True)
 
-    def _assert_zip_to_composer(self, registered: bool = False) -> None:
+    def test_registered_composer_stops_before_mutation_if_the_nginx_task_is_unavailable(self) -> None:
+        self._assert_zip_to_composer(registered=True, nginx_unavailable=True)
+
+    def _assert_zip_to_composer(self, registered: bool = False, nginx_unavailable: bool = False) -> None:
         from mcd_agent.instance_identity import read_instance_identity, read_instance_state, write_instance_identity, write_instance_state
         from mcd_agent.models import MauticInstall
 
@@ -231,6 +234,8 @@ class ComposerMoveHelpersTest(unittest.TestCase):
                 patch.object(mautic_composer_move, "_find_site", return_value=(base / "site.conf", None)),
                 patch.object(mautic_composer_move, "_preflight", return_value=[]),
                 patch("mcd_agent.discovery._parse_nginx_vhosts", return_value=[(str(source), [domain])]),
+                patch("mcd_agent.nginx_external.prepare_registered_vhost",
+                      side_effect=RuntimeError("nginx_registered_selected_task_unavailable") if nginx_unavailable else None),
                 patch.object(mautic_composer_move, "_artifact_url", return_value="https://example.test/skeleton"),
                 patch.object(mautic_composer_move, "_download", side_effect=fake_download),
                 patch.object(mautic_composer_move, "_run", return_value=(0, "Mautic 7")),
@@ -243,14 +248,19 @@ class ComposerMoveHelpersTest(unittest.TestCase):
                 patch("mcd_agent.inventory.InstanceInventory", FakeInventory),
                 patch.object(mautic_composer_move.os, "geteuid", return_value=0),
             ):
-                result = mautic_composer_move.move_zip_to_composer(
-                    Config(),
-                    root=str(source),
-                    domain="Example-Shop.sales-snap.com",
-                    mautic_major=7,
-                    yes=True,
-                    **options,
-                )
+                def move():
+                    return mautic_composer_move.move_zip_to_composer(
+                        Config(), root=str(source), domain="Example-Shop.sales-snap.com", mautic_major=7, yes=True, **options,
+                    )
+
+                if nginx_unavailable:
+                    with self.assertRaisesRegex(RuntimeError, "nginx_registered_selected_task_unavailable"):
+                        move()
+                    self.assertTrue(source.is_dir())
+                    self.assertFalse(target.exists())
+                    self.assertEqual(sibling.read_text(), "outside selected installation")
+                    return
+                result = move()
 
             self.assertEqual(result["target_root"], str(target))
             self.assertTrue(target.exists())

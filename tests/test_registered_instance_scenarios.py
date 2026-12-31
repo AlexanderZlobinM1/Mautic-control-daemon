@@ -187,9 +187,10 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
         reads.append(req.full_url)
         return BytesIO(json.dumps(metadata).encode() if req.full_url == base else contents)
 
-    def convert(config, *, root, domain, mautic_major, yes, skeleton_archive, registered_install):
+    def convert(config, *, root, domain, mautic_major, yes, skeleton_archive, registered_install, registration):
         assert config is cfg and (root, domain, mautic_major, yes) == (ROOT, DOMAIN, 7, True)
         assert registered_install.instance_uid == DOMAIN
+        assert registration["catalog_credential"] == "fixture-catalog"
         assert skeleton_archive.read_bytes() == contents
         return {"source_root": root, "target_root": "/var/www/disposable-composer/public_html"}
 

@@ -3,10 +3,14 @@ from __future__ import annotations
 from mcd_agent.mcc_transport import mcc_request
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib import request
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+from mcd_agent.enrollment import _NoRedirect
 
 from mcd_agent import __version__
 from mcd_agent.config import AgentConfig
@@ -26,14 +30,21 @@ _MYSQL_GALERA_MARKERS = (
     "wsrep_cluster_name",
 )
 
-def _post_json(url: str, payload: dict[str, Any], token: str | None, timeout_sec: int = 12) -> dict[str, Any]:
+def _post_json(url: str, payload: dict[str, Any], token: str | None, timeout_sec: int = 12,
+               *, registered: bool = False) -> dict[str, Any]:
     data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
     req = mcc_request(url=url, data=data, method="POST", headers={"Content-Type": "application/json"})
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    with request.urlopen(req, timeout=timeout_sec) as resp:
-        body = (resp.read() or b"").decode("utf-8", errors="replace")
-    raw = json.loads(body or "{}")
+    opener = request.build_opener(_NoRedirect()).open if registered else request.urlopen
+    with opener(req, timeout=timeout_sec) as resp:
+        if registered:
+            data = resp.read(512 * 1024 + 1)
+            if len(data) > 512 * 1024:
+                raise ValueError("nginx_registered_profile_too_large")
+        else:
+            data = resp.read()
+    raw = json.loads(data or b"{}")
     return raw if isinstance(raw, dict) else {}
 
 
@@ -46,11 +57,19 @@ def _api_base(cfg: AgentConfig) -> str | None:
 def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_input: bool = False,
                           operation: str | None = None, operation_input: dict[str, Any] | None = None,
                           profile_present: bool | None = None,
-                          cache_operation: str | None = None, runtime_store: Any = None) -> dict[str, Any]:
+                          cache_operation: str | None = None, runtime_store: Any = None,
+                          registration: dict | None = None) -> dict[str, Any]:
     comp = (component or "").strip().lower().replace("-", "_")
     if comp not in {"php_fpm", "mysql", "docker", "apt", "wazuh", "nginx", "mautic_db_indexes", "db_indexes"}:
         return {"status": "error", "reason": f"unsupported component: {component}"}
     base = _api_base(cfg)
+    if registration is not None:
+        base = registration.get("mcc_origin", "")
+        origin = urlsplit(base)
+        if (comp != "nginx" or operation not in {"write_nginx_vhost", "write_switched_vhost"}
+                or origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+                or origin.path or origin.query or origin.fragment or not registration.get("catalog_credential")):
+            return {"status": "error", "reason": "nginx_registered_profile_transport_unavailable"}
     if not base:
         if cache_operation:
             try:
@@ -110,7 +129,10 @@ def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_i
         payload.update(request_context(cfg, comp, runtime_store))
     url = base + f"/api/v1/agent/service-profile/{comp.replace('_', '-')}"
     try:
-        out = _post_json(url, payload, cfg.mcc_token, timeout_sec=12)
+        if registration is None:
+            out = _post_json(url, payload, cfg.mcc_token, timeout_sec=12)
+        else:
+            out = _post_json(url, payload, registration["catalog_credential"], timeout_sec=12, registered=True)
         out.setdefault("status", "error")
         if comp == "nginx" and out["status"] == "ok":
             if (out.get("operation") != operation or json.dumps(out.get("operation_input"), sort_keys=True) != json.dumps(operation_input, sort_keys=True)
@@ -122,11 +144,14 @@ def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_i
                 validate_external_service_profile(cfg, out, component="nginx")
                 from mcd_agent.custom_scripts import cache_selected_task, run_custom_script_by_key
                 artifact = handler["artifact"]
-                code, _output = run_custom_script_by_key(cfg, script_key=artifact["key"],
-                    expected_sha256=artifact["sha256"], expected_entrypoint=artifact["entrypoint"], fetch_only=True)
-                if code != 0:
-                    raise ValueError("nginx_selected_task_prefetch_failed")
-                cache_selected_task(cfg, out)
+                if registration is not None:
+                    _cache_registered_nginx_task(cfg, out, registration)
+                else:
+                    code, _output = run_custom_script_by_key(cfg, script_key=artifact["key"],
+                        expected_sha256=artifact["sha256"], expected_entrypoint=artifact["entrypoint"], fetch_only=True)
+                    if code != 0:
+                        raise ValueError("nginx_selected_task_prefetch_failed")
+                    cache_selected_task(cfg, out)
         return out if include_runtime_input else public_service_profile_response(out)
     except HTTPError as e:
         return {"status": "error", "reason": f"http_{e.code}"}
@@ -134,6 +159,52 @@ def fetch_service_profile(cfg: AgentConfig, component: str, *, include_runtime_i
         return {"status": "error", "reason": f"urlerror:{e.reason}"}
     except Exception as e:
         return {"status": "error", "reason": str(e)}
+
+
+class _RegisteredNginxArtifact:
+    def __init__(self, registration: dict, url: str, digest: str):
+        expected = urlsplit(registration["mcc_origin"] + "/api/v1/agent/service-profile/nginx/artifacts/" + digest)
+        if not isinstance(url, str):
+            raise ValueError("nginx_registered_artifact_scope_invalid")
+        actual = urlsplit(url)
+        query = parse_qs(actual.query, keep_blank_values=True, max_num_fields=1)
+        if (actual.scheme, actual.netloc, actual.path, actual.fragment) != (
+                expected.scheme, expected.netloc, expected.path, "") or set(query) != {"offer"} or not query["offer"][0]:
+            raise ValueError("nginx_registered_artifact_scope_invalid")
+        self.url = url
+        self.digest = digest
+        self.headers = {"Authorization": f"Bearer {registration['catalog_credential']}"}
+
+    def download(self, digest: str, size: int, destination) -> None:
+        if digest != self.digest:
+            raise ValueError("nginx_registered_artifact_scope_invalid")
+        opener = request.build_opener(_NoRedirect())
+        with opener.open(mcc_request(self.url, headers=self.headers), timeout=120) as response:
+            remainder = size
+            while remainder:
+                chunk = response.read(min(remainder, 64 * 1024))
+                if not chunk:
+                    raise ValueError("nginx_registered_artifact_size_mismatch")
+                destination.write(chunk)
+                remainder -= len(chunk)
+            if response.read(1):
+                raise ValueError("nginx_registered_artifact_size_mismatch")
+
+
+def _cache_registered_nginx_task(cfg, response, registration) -> None:
+    from mcd_agent.custom_scripts import _fetch_script_to_cache, _merge_cached_manifest
+
+    artifact = response["external_handler"]["artifact"]
+    key, digest, size = (artifact[name] for name in ("key", "sha256", "size_bytes"))
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", key) or type(size) is not int or size <= 0:
+        raise ValueError("nginx_registered_artifact_pin_invalid")
+    transport = _RegisteredNginxArtifact(registration, response.pop("external_handler_download_url", None), digest)
+    item = {**{field: artifact[field] for field in ("key", "file", "sha256", "size_bytes", "entrypoint")},
+            "type": "script", "run_mode": "direct", "interactive": False}
+    _fetch_script_to_cache(cfg, item, component_transport=transport)
+    selected = {"schema": "mcd-custom-selected-task-v1", "component": "nginx",
+                "operation": response["operation"], "operation_input": response["operation_input"], "response": response}
+    _merge_cached_manifest(cfg, {}, selected=selected, selected_item=item)
 
 
 def public_service_profile_response(fetched: dict[str, Any]) -> dict[str, Any]:

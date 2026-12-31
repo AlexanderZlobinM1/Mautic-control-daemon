@@ -502,6 +502,7 @@ def move_zip_to_composer(
     yes: bool = False,
     skeleton_archive: Path | None = None,
     registered_install: MauticInstall | None = None,
+    registration: dict | None = None,
 ) -> dict[str, Any]:
     if not yes:
         raise RuntimeError("--yes is required")
@@ -558,6 +559,11 @@ def move_zip_to_composer(
             print(f"preflight_error: {p}")
         raise RuntimeError("preflight failed")
 
+    if registered_install is not None:
+        from mcd_agent.nginx_external import prepare_registered_vhost, switched_vhost_parameters
+
+        prepare_registered_vhost(cfg, "write_switched_vhost", switched_vhost_parameters(plan), registration or {})
+
     target_archive: Path | None = None
     source_archive: Path | None = None
     source_retired_marker = ""
@@ -610,7 +616,9 @@ def move_zip_to_composer(
             print("Migrating crontabs to Composer root")
             cron_migration = _migrate_composer_move_crontabs(plan, int(mautic_major or 0))
             print("Switching nginx vhost")
-            vhost = _external_write_switched_vhost(plan, cfg=cfg)
+            vhost = _external_write_switched_vhost(
+                plan, cfg=cfg, **({"offline_only": True} if registered_install is not None else {}),
+            )
             _set_composer_target_state(plan.target_root, "committed")
             print("Archiving migrated source")
             source_retired_marker = _mark_source_root_retired(plan)
