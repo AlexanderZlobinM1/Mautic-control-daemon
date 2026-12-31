@@ -1245,6 +1245,7 @@ def finalize_target_relay(
     install_type: str | None = None,
     instance_uid: str | None = None,
     instance_code: str | None = None,
+    registered_nginx_prepared: bool = False,
 ) -> dict[str, Any]:
     if not Path(target_root).is_absolute():
         raise RuntimeError("target root must be absolute")
@@ -1296,7 +1297,10 @@ def finalize_target_relay(
     print("progress: 88 target web config")
     _patch_local_php_db(target, target_db)
     _patch_local_php_instance_paths(target)
-    site = _external_write_nginx_vhost(root=target, domains=domains, php_version=php_version or "", cfg=config)
+    site = _external_write_nginx_vhost(
+        root=target, domains=domains, php_version=php_version or "", cfg=config,
+        **({"offline_only": True} if registered_nginx_prepared else {}),
+    )
     _run_checked(["chown", "-R", "www-data:www-data", str(target)], timeout_sec=1800)
     print("progress: 94 target healthcheck")
     health = _target_healthcheck(target)

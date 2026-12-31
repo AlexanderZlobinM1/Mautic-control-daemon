@@ -305,6 +305,78 @@ digest is reported as `scenario_runtime.publication_manifest_sha256`.
 including retained selections. The runtime verifies the exact requested
 scenario before executing an operation.
 
+### Registered instance migration
+
+`instance-migration` uses the ordinary operation envelope with
+`run_id = input.migration_id` (canonical UUID) and a distinct operation
+ID per participant and phase. Common input fields are `migration_id`,
+`role`, `phase`, `expected_root` and `expected_domain`. The source has
+an active scoped inventory entry. The target's exact placement is
+reserved by its preflight for the same migration. The controller orders
+the existing phases and continues to own the DNS cutover and recovery.
+
+| Participant | Native phases |
+|---|---|
+| Source | `source-probe`, `source-bind-identity`, `source-maintenance-status`, `source-maintenance-pause`, `source-drain`, `source-quiesce`, `source-files`, `source-database`, `source-finalize`, `source-restore`, `source-maintenance-restore`, `source-write-fallback`, `source-rescan` |
+| Target | `target-preflight`, `target-import-preflight`, `target-receive-files`, `target-import-database`, `target-prepare`, `target-issue-certificate`, `target-write-fallback`, `target-rescan`, `target-cleanup`, `target-staging-cleanup`, `target-archive-cleanup` |
+
+`source-bind-identity` supplies the canonical `instance_uid`,
+`instance_code` and `os_catalog_sha256`; the envelope is scoped to the
+currently inventoried source UID. Subsequent source phases use the
+canonical UID. `target-preflight` supplies `domains`, `instance_code`,
+`runtime`, `runtime_adapter`, `install_type`, `image_ref`, `php_minor`,
+`target_db_name`, `target_db_user` and the same `os_catalog_sha256`.
+Target credentials are generated and sealed by the target's existing
+inventory secret store. The fallback phases take the migration completion
+reference from the controller. Transfer phases run paired across source
+and target. The migration capability requires the published exact local
+OS provider contract for the full database transfer and cleanup.
+
+Use the ordinary durable status and callback. Terminal
+`result.migration` uses `mcd-instance-migration-phase-receipt-v1` with
+`migration_id`, `instance_uid`, `role`, `phase`, `status`, optional
+`error_code`, `mutation_state`, `resume_boundary` and per-stream
+confirmed bytes/block counts/digest. A replay reads the same receipt.
+Source finalization is conditional on the corresponding verified target
+receipt. Source certificate material is excluded from the streams.
+
+The agent opens the following HTTPS relay routes on the registered MCC
+origin. The registration grants source upload or target download for the
+exact migration and stream. MCC stores the manifest and acknowledgement
+metadata. A block flows through the relay when requested by the target.
+
+```text
+POST /api/v1/migrations/{migration_id}/streams/{stream}/manifest
+GET  /api/v1/migrations/{migration_id}/streams/{stream}/blocks
+PUT  /api/v1/migrations/{migration_id}/streams/{stream}/blocks/{number}
+GET  /api/v1/migrations/{migration_id}/streams/{stream}/blocks/{number}
+POST /api/v1/migrations/{migration_id}/streams/{stream}/complete
+```
+
+`stream` is `files` or `database`. The `mcd-migration-stream-manifest-v1`
+contains the migration ID, stream, total bytes, whole-stream SHA-256 and
+ordered blocks `{number, size_bytes, sha256}`. Blocks start at zero and
+are capped at 8 MiB, with up to 8192 blocks. An empty stream has zero
+blocks and the SHA-256 of empty bytes. The manifest digest is SHA-256 of
+sorted compact ASCII-escaped JSON with no trailing newline.
+
+The index GET returns the manifest and at most one wanted block from a
+paired target request. It returns 404 before the source publishes its
+first manifest. The block PUT includes `X-MCD-Block-SHA256` and
+`Content-Length`. A successful PUT returns 204 and the paired GET
+returns 200 with the exact bytes as `application/octet-stream`.
+The same pin can be retried after temporary 503 or 504. A conflicting
+pin returns 409. The target resumes from private local staging by
+verifying each already received block and requesting only missing or
+corrupt blocks.
+
+The target posts a `mcd-migration-stream-complete-v1` record with
+`migration_id`, `stream`, `manifest_sha256`, `sha256`, `total_bytes`
+and `confirmed_blocks` after durably verifying the full stream. The
+source waits for that completion. The client and relay may be tested
+independently of the four-instance-operation rollout. The migration
+action requires the full native phase and transport qualification.
+
 ### Registered Mautic plugin operations
 
 The instance-scoped operations are `plugin-install`, `plugin-update`,

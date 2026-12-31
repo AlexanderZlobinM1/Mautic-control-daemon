@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import admin_user, api_instance_scenarios, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+from mcd_agent import admin_user, api_instance_migration, api_instance_scenarios, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
@@ -612,7 +612,11 @@ class APIReceiptStore:
         if operation in api_instance_scenarios.FIELDS:
             outcome = api_instance_scenarios.result(self.cfg, receipt)
             if outcome:
-                result["result"]["instance_scenario"] = outcome
+                if operation == api_instance_migration.OPERATION:
+                    if "migration" in outcome:
+                        result["result"]["migration"] = outcome["migration"]
+                else:
+                    result["result"]["instance_scenario"] = outcome
                 if outcome["status"] in {"succeeded", "no_update_available"} and status in {"done", "lost"}:
                     result["status"] = terminal = "succeeded"
                 elif outcome["status"] == "blocked" or outcome.get("terminal_receipt", {}).get("status") == "blocked":
@@ -1019,7 +1023,8 @@ class MCDAPIService:
             if operation not in ({"operation-support"} | _INSTANCE_OPERATIONS):
                 raise APIError("operation_schema_invalid")
             instance_uid = _as_text(scope["instance_uid"], field="scope.instance_uid")
-            if value.get("instance_uid", instance_uid) != instance_uid:
+            if (value.get("instance_uid", instance_uid) != instance_uid
+                    and not api_instance_migration.accepts_identity_adoption(operation, value)):
                 raise APIError("instance_binding_mismatch", status=403)
             if operation == "operation-support":
                 value["instance_uid"] = instance_uid

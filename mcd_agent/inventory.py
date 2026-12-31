@@ -461,7 +461,8 @@ class InstanceInventory:
             and str(getattr(inst, "runtime_user", "") or "").strip()
         )
 
-    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False, activate_verified_migrations: bool = False) -> int:
+    def rescan(self, config: AgentConfig, *, preserve_manual: bool = False, activate_verified_migrations: bool = False,
+               verified_migration_root: str | None = None) -> int:
         previous_rows = self.list_all_instances()
         retired = self.list_retired_instances()
         registered_manual = [
@@ -489,7 +490,10 @@ class InstanceInventory:
             config.custom_instances,
             **({"include_verified_migrations": True} if activate_verified_migrations else {}),
         )
-        installs = [inst for inst in installs if discoverable_migration_target(inst.root, include_verified=activate_verified_migrations)]
+        installs = [inst for inst in installs if discoverable_migration_target(
+            inst.root, include_verified=activate_verified_migrations
+            and (verified_migration_root is None or inst.root == verified_migration_root),
+        )]
         activation_markers = {inst.root: verified_migration_target(inst.root) for inst in installs if pending_migration_target(inst.root)}
 
         installs = [inst for inst in installs if self._local_state_profile(inst.root) not in {"artifact", "unknown"}]

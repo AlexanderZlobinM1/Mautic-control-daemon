@@ -2911,7 +2911,7 @@ class MCCStatePusher:
             transport_capabilities={"plugin": plugin_job_capability()},
         )
         if registered is not None:
-            from mcd_agent import admin_user, api_instance_scenarios, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+            from mcd_agent import admin_user, api_instance_migration, api_instance_scenarios, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
             from mcd_agent.scheduled_external_plugin import CAPABILITY
 
             payload["agent_capabilities"] = [CAPABILITY, admin_user.RESET_CAPABILITY,
@@ -2926,6 +2926,8 @@ class MCCStatePusher:
                 payload["api_capabilities"]["host_operations"] = [api_runtime_update.OPERATION]
             if system_apt.available(registered):
                 payload["api_capabilities"].setdefault("host_operations", []).extend(system_apt.OPERATIONS)
+            if api_instance_migration.CAPABILITY in payload["agent_capabilities"]:
+                payload["api_capabilities"].setdefault("host_operations", []).append(api_instance_migration.OPERATION)
         _advertise_image_compatibility(payload)
         runtime_dir = Path(str(getattr(self.cfg, "mcd_install_dir", "/opt/mcd") or "/opt/mcd")) / "runtime"
         if runtime_dir.is_dir():

@@ -335,12 +335,15 @@ def read_runtime(config: Any, *, verify_objects: bool = True) -> dict[str, Any]:
 
 
 def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
-    runtime = read_runtime(config)
+    runtime = read_runtime(config, verify_objects=False)
     for row in runtime.get("scenarios", []):
         if row.get("id") != scenario_id:
             continue
         root = runtime_root(config)
         path = _package_path(root, row)
+        if (not _package_matches(path, row)
+                or row.get("scenario_catalog_integrity") and not _closure_matches(root, row)):
+            return None
         package = row["package"]
         media_type = "application/x-sh" if str(package["file"]).lower().endswith((".sh", ".bash")) else "application/x-elf"
         digest = "sha256:" + _raw_sha(package["sha256"])
@@ -370,6 +373,28 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
             },
         }
     return None
+
+
+def migration_provider_operations(config: Any) -> set[str]:
+    selected = local_scenario(config, MIGRATION_SCENARIO)
+    if selected is None:
+        return set()
+    directory = Path(selected["path"]).parent / "bundle"
+    contract = directory / "contract-v3.json"
+    try:
+        standalone = directory / "standalone-manifest.json"
+        files = _closure_files(standalone)
+        pin = next((item for item in files if item["path"] == contract.name), None)
+        if pin is None or not _package_matches(contract, {"package": pin}):
+            return set()
+        value = json.loads(contract.read_bytes())
+        operations = value.get("registered_migration_operations", [])
+        if (value.get("scenario_id") != MIGRATION_SCENARIO or value.get("scenario_revision") != selected["version"]
+                or not isinstance(operations, list) or not all(isinstance(item, str) for item in operations)):
+            return set()
+        return set(operations)
+    except (OSError, ValueError, TypeError, KeyError):
+        return set()
 
 
 def _download(config: Any, row: Mapping[str, Any], destination: Path, *, registration=None) -> None:

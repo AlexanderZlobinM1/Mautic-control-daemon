@@ -17,6 +17,7 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib import request
 
+from mcd_agent import api_instance_migration
 from mcd_agent.api_mautic_queue import request_key
 from mcd_agent.apt_jobs import host_task_root, validate_operation_id
 from mcd_agent.mautic_local_context import cached_local_context, load_cached_install
@@ -38,6 +39,7 @@ CAPABILITIES = {
     COMPOSER: "registered-composer-move-v1",
     DELETE_PLAN: "registered-instance-delete-plan-v1",
     DELETE: "registered-instance-delete-v1",
+    api_instance_migration.OPERATION: api_instance_migration.CAPABILITY,
 }
 _PLACEMENT = {"expected_root", "expected_domain"}
 _BINDING = _PLACEMENT | {"scenario_catalog_sha256"}
@@ -48,6 +50,7 @@ FIELDS = {
     COMPOSER: _PLACEMENT | {"target_version", "php_minor", "skeleton_sha256", "skeleton_size_bytes", "confirm"},
     DELETE_PLAN: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP,
     DELETE: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP | {"plan_operation_id", "delete_plan_sha256", "confirm"},
+    api_instance_migration.OPERATION: api_instance_migration.INPUT_FIELDS,
 }
 _SHA = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -95,6 +98,8 @@ def available_operations(cfg, registration) -> list[str]:
         operations.append(COMPOSER)
     elif UPGRADE in operations:
         operations.remove(UPGRADE)
+    if api_instance_migration.available(cfg, registration):
+        operations.append(api_instance_migration.OPERATION)
     return operations
 
 
@@ -125,6 +130,11 @@ def _write(path: Path, value) -> None:
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -280,7 +290,10 @@ def enqueue(cfg, receipt, value, registration) -> None:
         raise ValueError("instance_scenario_registration_changed")
     if receipt["operation"] in {UPGRADE, COMPOSER} and not registration.get("catalog_credential"):
         raise ValueError("instance_scenario_catalog_credential_unavailable")
-    _check_input(cfg, receipt, value)
+    if receipt["operation"] == api_instance_migration.OPERATION:
+        api_instance_migration.validate(cfg, receipt, value, registration)
+    else:
+        _check_input(cfg, receipt, value)
     operation_id = receipt["operation_id"]
     path = _path(cfg, operation_id, "input")
     bound = {key: receipt[key] for key in ("operation_id", "operation", "run_id", "host_uid", "generation", "instance_uid")}
@@ -306,7 +319,7 @@ def result(cfg, receipt) -> dict | None:
         return None
     return {key: outcome[key] for key in ("status", "reason", "scenario", "terminal_receipt", "reconciliation",
                                          "delete_plan_sha256", "composer_move", "predelete_backup",
-                                         "current_version", "requested_target", "resolved_target")
+                                         "current_version", "requested_target", "resolved_target", "migration")
             if key in outcome}
 
 
@@ -360,6 +373,14 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                     or job["generation"] != generation or job["host_uid"] != registration["host_uid"]
                     or job["operation_id"] != operation_id):
                 raise ValueError("instance_scenario_registration_changed")
+            if operation == api_instance_migration.OPERATION:
+                api_instance_migration.validate(cfg, job, value, registration)
+                migration = api_instance_migration.execute(cfg, job, value, registration)
+                outcome.update(status=migration["status"], migration=migration)
+                if "error_code" in migration:
+                    outcome["reason"] = migration["error_code"]
+                _write(_path(cfg, operation_id, "result"), outcome)
+                return outcome
             record = _check_input(cfg, job, value)
             if operation == COMPOSER:
                 from mcd_agent.api import registration_for_state
