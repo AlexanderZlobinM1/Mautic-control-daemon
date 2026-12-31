@@ -118,7 +118,7 @@ def _set_runtime_owner_tree(directory: Path, owner_uid: int, owner_gid: int) -> 
 
 
 def fallback_path(application_root: str | Path) -> Path:
-    """Return the fixed sibling state path for an application root.
+    """Return the fixed sibling state path for the registered instance root.
 
     For ``.../public_html`` this is exactly
     ``.../.mcd/instance-state.json``.  We do not derive a domain or any other
@@ -212,7 +212,7 @@ def write_fallback(
         migration_receipt_digest=migration_receipt_digest,
     )
     raw = _canonical_bytes(payload) + b"\n"
-    path = fallback_path(application_root)
+    path = fallback_path(payload["local"]["root"])
     directory = path.parent
     if directory.exists() and (directory.is_symlink() or not directory.is_dir()):
         raise InstanceFallbackError("instance_fallback_directory_invalid")

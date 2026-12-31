@@ -7,11 +7,19 @@ from types import SimpleNamespace
 import pytest
 
 from mcd_agent.instance_fallback import InstanceFallbackError, fallback_path, read_fallback, write_fallback
+from mcd_agent.mautic_patch_stage import application_root
 
 
-def _write(tmp_path, monkeypatch, *, role: str = "active", prepare_system: bool = True):
+def _write(tmp_path, monkeypatch, *, role: str = "active", prepare_system: bool = True, nested: bool = False):
     app = tmp_path / "example.sales-snap.ru" / "public_html"
     app.mkdir(parents=True)
+    physical_root = app
+    if nested:
+        (app / "docroot/app").mkdir(parents=True)
+        (app / "docroot/plugins").mkdir()
+        (app / "bin").mkdir()
+        (app / "bin/console").touch()
+        physical_root = application_root(app)
     if prepare_system:
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
@@ -21,7 +29,7 @@ def _write(tmp_path, monkeypatch, *, role: str = "active", prepare_system: bool 
         canonical_domain="example.sales-snap.ru",
         instance_uid="mcd-example",
         instance_code=None,
-        application_root=str(app),
+        application_root=str(physical_root),
         install_type="composer",
         local_host="source.example",
         local_root=str(app),
@@ -54,6 +62,15 @@ def test_writes_atomic_static_fallback_only_with_allowed_fields(tmp_path, monkey
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert read_fallback(app) == payload
+
+
+def test_nested_composer_fallback_keeps_the_registered_root_sibling(tmp_path, monkeypatch):
+    root, receipt = _write(tmp_path, monkeypatch, role="migration_artifact", nested=True)
+
+    assert receipt["path"] == str(fallback_path(root))
+    assert receipt["local"]["root"] == str(root)
+    assert read_fallback(root)["application_root"] == str(root / "docroot")
+    assert not fallback_path(root / "docroot").exists()
 
 
 def test_roles_and_root_privilege_are_fail_closed(tmp_path, monkeypatch):
