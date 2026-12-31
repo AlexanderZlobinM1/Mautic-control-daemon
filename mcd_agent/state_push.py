@@ -68,6 +68,7 @@ from mcd_agent.maintenance_mode import collect_maintenance_state, collect_instan
 from mcd_agent.mautic_version_cache import collect_mautic_version
 from mcd_agent.message_queue import collect_message_queue_snapshot
 from mcd_agent.runtime_overrides import local_runtime_overrides
+from mcd_agent import scenario_sync
 from mcd_agent.scenario_sync import read_runtime as read_scenario_runtime
 from mcd_agent.operation_support import collect_operation_support
 from mcd_agent.mcc_instance_operations import reported_support
@@ -2915,6 +2916,8 @@ class MCCStatePusher:
 
             payload["agent_capabilities"] = [CAPABILITY, admin_user.RESET_CAPABILITY,
                                              *api_instance_scenarios.capabilities(self.cfg, registered)]
+            if registered.get("catalog_credential"):
+                payload["agent_capabilities"].append(scenario_sync.REGISTERED_CAPABILITY)
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
                 "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered),
@@ -2965,16 +2968,22 @@ class MCCStatePusher:
 
             capabilities = bound_payload.get("agent_capabilities", ())
             bound_payload = {**bound_payload, "agent_capabilities": [*capabilities, CAPABILITY]}
-        if reconcile_settings or (settings_push is not None and settings_push.sending):
+        receive_scenarios = scenario_sync.REGISTERED_CAPABILITY in bound_payload.get("agent_capabilities", ())
+        if reconcile_settings or receive_scenarios or (settings_push is not None and settings_push.sending):
             delivered, message, reply = _post_registration(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec, read_result=True,
-                **({"max_result_bytes": 512 * 1024} if reconcile_settings else {}),
+                **({"max_result_bytes": 512 * 1024} if reconcile_settings or receive_scenarios else {}),
             )
             if delivered:
                 if settings_push is not None and settings_push.sending:
                     settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
                 if reconcile_settings:
                     settings_sync.accept(self.cfg, bound_payload, registered, reply, self.runtime_store)
+                if receive_scenarios:
+                    try:
+                        scenario_sync.accept_registered_reply(self.cfg, registered, reply)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        logging.warning("MCD registered scenario delivery failed (%s)", type(exc).__name__)
         else:
             delivered, message = post_registration_message(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,

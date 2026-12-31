@@ -292,6 +292,19 @@ Ordinary state includes the applicable capabilities
 The locally installed, verified scenario rules determine which upgrade and
 delete capabilities are available.
 
+Registration-scoped scenario delivery uses the ordinary state response.
+An agent with the catalog credential advertises
+`registered-instance-scenario-sync-v1`. The response to its accepted
+sequence may include an exact `mcc-mcd-scenario-sync-v1` offer under
+`scenario_sync`. The agent gets required missing bytes from the existing
+`/api/v1/agent/scenarios/debian/{id}/{revision}/artifact` and
+`/api/v1/agent/scenarios/debian/{id}/{revision}/catalog/{path}` routes on
+the registered origin with the catalog credential. The verified offer
+digest is reported as `scenario_runtime.publication_manifest_sha256`.
+`scenario_runtime.manifest_sha256` hashes the effective local catalog,
+including retained selections. The runtime verifies the exact requested
+scenario before executing an operation.
+
 ### Registered instance migration proposal
 
 `instance-migration` uses the ordinary operation envelope.

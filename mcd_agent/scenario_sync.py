@@ -7,6 +7,8 @@ handles the durable runtime catalog; it never executes a scenario.
 
 from __future__ import annotations
 
+import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -29,6 +31,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from mcd_agent.mcc_transport import mcc_request
 
 
+REGISTERED_CAPABILITY = "registered-instance-scenario-sync-v1"
+MIGRATION_SCENARIO = "mcc-instance-migration-os-wrapper"
+_REGISTERED_SCENARIOS = {"mautic-upgrade", "mautic-delete", MIGRATION_SCENARIO}
 SYNC_SCHEMA = "mcc-mcd-scenario-sync-v1"
 RUNTIME_SCHEMA = "mcc-mcd-scenario-runtime-v1"
 CONTRACT_VERSION = "1.0"
@@ -367,12 +372,15 @@ def local_scenario(config: Any, scenario_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _download(config: Any, row: Mapping[str, Any], destination: Path) -> None:
+def _download(config: Any, row: Mapping[str, Any], destination: Path, *, registration=None) -> None:
     url = str(row["download_url"])
     from mcd_agent.mcc_instance_operations import local_enrollment, open_enrolled_request
-    enrolled = local_enrollment(config)
+    enrolled = local_enrollment(config) if registration is None else None
     headers = {"Accept": "application/octet-stream"}
-    if enrolled:
+    if registration is not None:
+        _require_enrolled_origin(url, registration["mcc_origin"])
+        headers["Authorization"] = f"Bearer {registration['catalog_credential']}"
+    elif enrolled:
         _require_enrolled_origin(url, enrolled["origin"])
         headers.update({
             "X-MCD-Enrollment-Token": enrolled["token"],
@@ -383,7 +391,7 @@ def _download(config: Any, row: Mapping[str, Any], destination: Path) -> None:
     else:
         headers["Authorization"] = f"Bearer {getattr(config, 'mcc_token', '')}"
     req = mcc_request(url, headers=headers)
-    opener = open_enrolled_request if enrolled else request.urlopen
+    opener = open_enrolled_request if enrolled or registration is not None else request.urlopen
     try:
         with opener(req, timeout=60) as response:
             content = response.read(MAX_PACKAGE_BYTES + 1)
@@ -484,10 +492,12 @@ def _closure_matches(root: Path, row: Mapping[str, Any]) -> bool:
         return False
 
 
-def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path) -> None:
+def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path, *, registration=None) -> None:
     from mcd_agent.scenario_rules import load_local_command_rules
     directory, relative, base_url = _closure_location(stage, row)
     available = [_package_path(stage, row)]
+    download = partial(_download, registration=registration) if registration is not None else _download
+
     def obtain(relative: str, pin: Mapping[str, Any]) -> None:
         target = directory / relative
         normalized = {"package": {**pin, "sha256": _raw_sha(pin["sha256"])}, "download_url": base_url + quote(relative, safe="/")}
@@ -500,7 +510,7 @@ def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path) -> None:
                 shutil.copyfile(cached, target)
                 target.chmod(0o600)
             else:
-                _download(config, normalized, target)
+                download(config, normalized, target)
     obtain(relative, row["scenario_catalog_integrity"])
     files = _closure_files(directory / relative)
     available.extend(directory / item["path"] for item in files)
@@ -508,6 +518,18 @@ def _sync_closure(config: Any, row: Mapping[str, Any], stage: Path) -> None:
         if item["path"] == relative:
             raise ScenarioSyncError("scenario_sync_catalog_self_reference")
         obtain(item["path"], item)
+    if registration is not None and row["id"] == MIGRATION_SCENARIO:
+        standalone = json.loads((directory / relative).read_bytes())
+        entrypoint = standalone.get("entrypoint") or {}
+        same = (standalone.get("scenario_id") == row["id"] and entrypoint.get("executable") is True
+                and row["entrypoint"] == row["package"]["file"]
+                and type(entrypoint.get("size")) is int and entrypoint["size"] == row["package"]["size"]
+                and _raw_sha(entrypoint["sha256"]) == _raw_sha(row["package"]["sha256"])
+                and any(item["path"] == entrypoint.get("path") and item["size"] == entrypoint["size"]
+                        and _raw_sha(item["sha256"]) == _raw_sha(entrypoint["sha256"]) for item in files))
+        if not same:
+            raise ScenarioSyncError("scenario_sync_executable_binding_invalid")
+        return
     records = load_local_command_rules(config, catalog_root=stage, active_rows=[row])
     if not any(Path(record["catalog_path"]) == directory / relative for record in records):
         raise ScenarioSyncError("scenario_sync_catalog_rules_invalid")
@@ -550,14 +572,57 @@ def _update_holds(config: Any) -> list[str]:
     return sorted(set(values))
 
 
-def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_registered_offer(family: str, rows: list[dict], registration: dict) -> None:
+    origin = registration.get("mcc_origin", "")
+    if family != "debian" or not registration.get("catalog_credential"):
+        raise ScenarioSyncError("scenario_sync_registration_unavailable")
+    if len({row["id"] for row in rows}) != len(rows):
+        raise ScenarioSyncError("scenario_sync_duplicate_scenario")
+    for row in rows:
+        if (row["id"] not in _REGISTERED_SCENARIOS or not row.get("scenario_catalog_integrity")
+                or any(name.endswith("_cache") for name in row)):
+            raise ScenarioSyncError("scenario_sync_registered_selection_invalid")
+        for name in ("download_url", "scenario_catalog", "patch_catalog", "zip_artifact_catalog"):
+            if name in row:
+                _require_enrolled_origin(row[name], origin)
+
+
+def accept_registered_reply(config: Any, registration: dict, reply: dict) -> dict | None:
+    """Apply one authenticated offer from the accepted ordinary state response."""
+    from mcd_agent.api import registration_for_state
+    from mcd_agent.source_operation import source_operation_lease
+
+    offer = reply.get("scenario_sync") if isinstance(reply, dict) else None
+    if not isinstance(offer, dict) or reply.get("sequence") != registration["sequence"] or reply.get("duplicate"):
+        return None
+    lock_path = _state_dir(config) / "scenario-sync.lock"
+    with source_operation_lease(config), os.fdopen(os.open(
+            lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as lock:
+        metadata = os.fstat(lock.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise ScenarioSyncError("scenario_sync_lock_invalid")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        current = registration_for_state(config.state_db_path)
+        if not current or any(current.get(key) != registration.get(key)
+                              for key in ("host_uid", "agent_id", "generation", "mcc_origin", "catalog_credential")):
+            return None
+        return apply_sync(config, offer, registration=current)
+
+
+def apply_sync(config: Any, value: Mapping[str, Any], *, registration=None) -> dict[str, Any]:
     """Validate, fetch and atomically activate one MCC runtime catalog."""
     from mcd_agent.mcc_instance_operations import local_enrollment
     try:
-        enrolled = local_enrollment(config)
+        enrolled = local_enrollment(config) if registration is None else None
         if enrolled:
             _verify_publisher_offer(config, value, enrolled)
         family, manifest_sha, rows = _validate_sync(config, value)
+        if registration is not None:
+            _validate_registered_offer(family, rows, registration)
+        download = partial(_download, registration=registration) if registration is not None else _download
         holds = _update_holds(config)
         current = read_runtime(config)
         policy = {"default": "auto", "held": holds}
@@ -606,10 +671,10 @@ def apply_sync(config: Any, value: Mapping[str, Any]) -> dict[str, Any]:
                     shutil.copyfile(current_path, destination)
                     cached.append(f"{row['id']}@{row['version']}")
                 else:
-                    _download(config, row, destination)
+                    download(config, row, destination)
                     downloaded.append(f"{row['id']}@{row['version']}")
                 if row.get("scenario_catalog_integrity"):
-                    _sync_closure(config, row, stage)
+                    _sync_closure(config, row, stage, registration=registration)
             manifest = {**effective_manifest, "manifest_sha256": effective_sha,
                         "publication_manifest_sha256": manifest_sha, "update_policy": policy}
             manifest_path = stage / "manifest.json"

@@ -463,3 +463,61 @@ def test_enrolled_agent_refuses_unsigned_or_modified_signed_publications(tmp_pat
     assert "authorization" not in headers
     assert scenario_sync.apply_sync(config, signed)["status"] == "already_current"
     assert scenario_sync.local_scenario(config, "mautic-upgrade")["version"] == "7.2.3"
+
+
+def test_registered_state_scenario_sync_uses_scoped_credentials_and_preserves_unmentioned_rows(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    cfg = _config(tmp_path)
+    root = scenario_sync.runtime_root(cfg)
+    old = _payload(b"unrelated installed runtime")
+    old_row = old["scenarios"][0]
+    existing = scenario_sync._package_path(root, old_row)
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"unrelated installed runtime")
+    prior = scenario_sync._manifest_projection(family="debian", rows=[old_row])
+    (root / "manifest.json").write_text(json.dumps({**prior, "manifest_sha256": old["manifest_sha256"]}))
+
+    registration = {"sequence": 7, "generation": 2, "host_uid": "fixture-host", "agent_id": "fixture-agent",
+                    "mcc_origin": "https://mcc.example", "catalog_credential": "fixture-catalog"}
+    monkeypatch.setattr("mcd_agent.api.registration_for_state", lambda *_args, **_kw: registration)
+    Path(cfg.state_db_path).parent.mkdir(parents=True, exist_ok=True)
+    pin = lambda byte_string: {"sha256": hashlib.sha256(byte_string).hexdigest(), "size": len(byte_string)}
+    artifact = b"#!/bin/sh\nexit 0\n"
+    scenario_name = scenario_sync.MIGRATION_SCENARIO
+    file_name = f"{scenario_name}-1.0.12.sh"
+    base = f"https://mcc.example/api/v1/agent/scenarios/debian/{scenario_name}/1.0.12"
+    item = {"path": "scenarios/migration-os.sh", **pin(artifact)}
+    catalog = json.dumps({
+        "schema": "mcc-standalone-scenario-manifest-v1", "scenario_id": scenario_name,
+        "publication": {"status": "published"}, "files": [item],
+        "entrypoint": {**item, "executable": True},
+    }).encode()
+    row = {"id": scenario_name, "version": "1.0.12", "entrypoint": file_name, "dependencies": [],
+           "package": {"file": file_name, **pin(artifact)}, "download_url": base + "/artifact",
+           "execution_contract": "standalone-cli-v1", "scenario_catalog_integrity": pin(catalog),
+           "scenario_catalog": base + "/catalog/standalone-manifest.json"}
+    rows = scenario_sync._runtime_rows({"scenarios": [row]})
+    projection = scenario_sync._manifest_projection(family="debian", rows=rows)
+    offer = {**old, "scenarios": [row], "manifest_sha256":
+             "sha256:" + hashlib.sha256(scenario_sync._canonical(projection)).hexdigest()}
+    calls = []
+
+    def download(req, *, timeout):
+        assert req.get_header("Authorization") == "Bearer fixture-catalog"
+        assert req.get_header("X-mcd-enrollment-token") is None
+        calls.append(req.full_url)
+        return BytesIO({row["download_url"]: artifact, row["scenario_catalog"]: catalog}[req.full_url])
+
+    monkeypatch.setattr("mcd_agent.mcc_instance_operations.open_enrolled_request", download)
+    assert scenario_sync.accept_registered_reply(cfg, registration, {"sequence": 6, "scenario_sync": offer}) is None
+    assert calls == []
+    reply = {"sequence": 7, "scenario_sync": offer}
+    accepted = scenario_sync.accept_registered_reply(cfg, registration, reply)
+    assert accepted["status"] == "activated"
+    assert len(calls) == 2  # The identical standalone executable reuses the already pinned package.
+    assert scenario_sync.read_runtime(cfg)["publication_manifest_sha256"] == offer["manifest_sha256"]
+    assert existing.read_bytes() == b"unrelated installed runtime"
+    assert scenario_sync.local_scenario(cfg, scenario_name)["version"] == "1.0.12"
+    assert scenario_sync.accept_registered_reply(cfg, registration, reply)["status"] == "already_current"
+    assert len(calls) == 2
