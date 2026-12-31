@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 from time import monotonic, sleep
 from urllib import error, request
 from urllib.parse import urlsplit
@@ -81,6 +82,21 @@ def _private_file(path: Path, flags: int, mode: str):
     except BaseException:
         os.close(fd)
         raise
+
+
+def _check_private_staging(directory: Path) -> None:
+    entry = directory.lstat()
+    if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid()
+            or stat.S_IMODE(entry.st_mode) != 0o700):
+        raise MigrationRelayError("migration_stream_staging_untrusted")
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _whole_hash(file) -> str:
@@ -243,9 +259,7 @@ class MigrationRelay:
         manifest, pin, _ = self._poll(lambda: self._blocks(wait_manifest=True))
         total = manifest["total_bytes"]
         parent = archive.parent
-        entry = parent.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or stat.S_IMODE(entry.st_mode) != 0o700:
-            raise MigrationRelayError("migration_stream_staging_untrusted")
+        _check_private_staging(parent)
         try:
             with _private_file(archive, os.O_RDONLY, "rb") as ready:
                 valid = os.fstat(ready.fileno()).st_size == total and _whole_hash(ready) == manifest["sha256"]
@@ -271,11 +285,7 @@ class MigrationRelay:
                     raise MigrationRelayError("migration_relay_stream_sha256_mismatch")
                 os.fsync(output.fileno())
             os.replace(partial, archive)
-            directory = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(parent)
         completion = {"schema": COMPLETE_SCHEMA, "migration_id": self.migration_id, "stream": self.stream,
                       "manifest_sha256": pin, "sha256": manifest["sha256"], "total_bytes": total,
                       "confirmed_blocks": len(manifest["blocks"])}
@@ -284,6 +294,53 @@ class MigrationRelay:
                 or reply.get("manifest_sha256") != pin or reply.get("sha256") != manifest["sha256"]):
             raise MigrationRelayError("migration_relay_completion_unconfirmed")
         return self._result(manifest, pin)
+
+    def publish_instance_files(self, config, staging: Path, *, instance_uid: str,
+                               expected_root: str, expected_domain: str) -> dict:
+        from mcd_agent.instance_migrate import stream_source_files
+        from mcd_agent.mautic_local_context import load_cached_install
+
+        install = load_cached_install(config, instance_uid=instance_uid)
+        if (self.stream != "files" or install.instance_uid != instance_uid or install.root != expected_root
+                or install.primary_domain != expected_domain):
+            raise MigrationRelayError("migration_source_binding_changed")
+        _check_private_staging(staging)
+        archive = staging / f"{self.migration_id}.source-files.tar.gz"
+        try:
+            with _private_file(archive, os.O_RDONLY, "rb"):
+                pass
+        except FileNotFoundError:
+            fd, temporary = tempfile.mkstemp(prefix=".source-files-", dir=staging)
+            try:
+                with os.fdopen(fd, "wb") as spool:
+                    stream_source_files(config, selector=instance_uid, output=spool)
+                    spool.flush()
+                    os.fsync(spool.fileno())
+                # A replay may publish the sealed spool but never replace it.
+                try:
+                    os.link(temporary, archive)
+                except FileExistsError:
+                    pass
+                _sync_directory(staging)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        return self.publish(archive)
+
+    def receive_instance_files(self, staging: Path, target_binding: dict) -> tuple[dict, dict]:
+        from mcd_agent.instance_migrate import receive_target_files
+
+        if self.stream != "files" or target_binding["operation_id"] != self.migration_id:
+            raise MigrationRelayError("migration_target_binding_changed")
+        archive = staging / f"{self.migration_id}.target-files.tar.gz"
+        stream = self.receive(archive)
+        with _private_file(archive, os.O_RDONLY, "rb") as staged:
+            native = receive_target_files(
+                target_root=target_binding["target_root"], input_stream=staged,
+                domains_json=json.dumps(target_binding["domains"]), instance_uid=target_binding["instance_uid"],
+                instance_code=target_binding["instance_code"], operation_id=self.migration_id,
+                target_db_name=target_binding["target_db_name"], target_db_user=target_binding["target_db_user"],
+            )
+        return stream, native
 
     @staticmethod
     def _result(manifest: dict, pin: str) -> dict:
