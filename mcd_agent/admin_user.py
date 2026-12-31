@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -12,6 +13,15 @@ from mcd_agent.db import MauticDB
 from mcd_agent.install_type import plugin_dir_candidates
 from mcd_agent.inventory import InstanceInventory, ensure_seeded
 from mcd_agent.models import MauticInstall
+
+RESET_OPERATION = "admin-password-reset"
+RESET_CAPABILITY = "registered-admin-password-reset-v1"
+RESET_FIELDS = frozenset({"username", "email", "first_name", "last_name", "password_hash"})
+_BCRYPT_HASH = re.compile(r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}")
+
+
+class AdminResetRejected(ValueError):
+    """A redacted, typed failure of the registered reset."""
 
 
 def _select_instance(cfg: AgentConfig, root: str | None) -> MauticInstall:
@@ -40,8 +50,21 @@ def reset_admin_password(
     first_name: str,
     last_name: str,
     password_hash: str,
+    instance_uid: str | None = None,
 ) -> dict[str, Any]:
-    inst = _select_instance(cfg, root)
+    if instance_uid is None:
+        inst = _select_instance(cfg, root)
+    else:
+        from mcd_agent.mautic_local_context import load_cached_install
+
+        try:
+            inst = load_cached_install(cfg, instance_uid=instance_uid)
+        except ValueError:
+            raise AdminResetRejected("admin_reset_instance_not_current") from None
+        if inst.instance_uid != instance_uid or inst.db is None:
+            raise AdminResetRejected("admin_reset_instance_not_current")
+        if not _BCRYPT_HASH.fullmatch(password_hash):
+            raise AdminResetRejected("admin_reset_password_hash_invalid")
     if inst.db is None:
         raise RuntimeError(f"Database credentials not found for instance: {inst.root}")
 
@@ -58,11 +81,15 @@ def reset_admin_password(
         raise RuntimeError("password_hash is required")
 
     prefix = str(inst.db.table_prefix or "")
+    if instance_uid is not None and not re.fullmatch(r"[A-Za-z0-9_]{0,64}", prefix):
+        raise AdminResetRejected("admin_reset_instance_db_invalid")
     users_table = f"`{prefix}users`"
     roles_table = f"`{prefix}roles`"
     db = MauticDB(inst.db)
 
     with db._connect() as conn:
+        if instance_uid is not None:
+            conn.begin()
         with conn.cursor() as cur:
             cur.execute(f"SELECT `id` FROM {roles_table} WHERE `is_admin`=1 ORDER BY `id` ASC LIMIT 1")
             role_row = cur.fetchone() or {}
@@ -74,7 +101,7 @@ def reset_admin_password(
                 f"SELECT `id`,`timezone`,`locale`,`date_added` "
                 f"FROM {users_table} "
                 f"WHERE `username`=%s OR `email`=%s "
-                f"ORDER BY `id` ASC",
+                "ORDER BY `id` ASC" + (" FOR UPDATE" if instance_uid is not None else ""),
                 (username_clean, email_clean),
             )
             matches = list(cur.fetchall() or [])
@@ -82,6 +109,8 @@ def reset_admin_password(
             keep_id = int((keep_row or {}).get("id") or 0)
 
             if len(matches) > 1:
+                if instance_uid is not None:
+                    raise AdminResetRejected("admin_reset_identity_collision")
                 dup_ids = [int((r or {}).get("id") or 0) for r in matches[1:]]
                 dup_ids = [x for x in dup_ids if x > 0]
                 if dup_ids:
@@ -135,6 +164,10 @@ def reset_admin_password(
                 (user_id,),
             )
             row = cur.fetchone() or {}
+            if instance_uid is not None:
+                if int(row.get("id") or 0) != user_id or user_id <= 0:
+                    raise AdminResetRejected("admin_reset_write_unconfirmed")
+                conn.commit()
 
     return {
         "status": "ok",

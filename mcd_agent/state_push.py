@@ -2910,10 +2910,10 @@ class MCCStatePusher:
             transport_capabilities={"plugin": plugin_job_capability()},
         )
         if registered is not None:
-            from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+            from mcd_agent import admin_user, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
             from mcd_agent.scheduled_external_plugin import CAPABILITY
 
-            payload["agent_capabilities"] = [CAPABILITY]
+            payload["agent_capabilities"] = [CAPABILITY, admin_user.RESET_CAPABILITY]
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
                 "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered),

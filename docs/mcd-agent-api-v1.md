@@ -230,6 +230,26 @@ its local settings. Unrecognized layouts, custom Twig overrides, and paths
 outside the instance are rejected. `mcd-cli cache:twig --instance-uid <uid>`
 submits the same typed task and returns the ordinary operation receipt.
 
+### Registered administrator password reset
+
+Ordinary registered state advertises `registered-admin-password-reset-v1`
+in `agent_capabilities`. An active controller for the current registration
+may send `admin-password-reset` in the ordinary operation envelope.
+`scope` contains both `host_uid` and `instance_uid`. The latter selects an
+exact, active inventory record. `input` contains `username`, `email`,
+`first_name`, `last_name` and `password_hash`. Pass a Mautic-compatible
+bcrypt hash in the HTTPS body. Use an empty `artifact_pins` list.
+
+The existing local administrator reset runs in the request process and
+returns HTTP 200 after the database commit. The terminal receipt contains
+`result.action` (`inserted` or `updated`) and `result.user_id`. The request
+credential stays in memory during execution and the hash is stored only
+as the user's authenticator in Mautic. Receipt readback and callback use
+the ordinary operation ID. A replay returns the stored receipt, while
+different input with the same operation ID is rejected. If username and
+email select different users, the operation returns
+`admin_reset_identity_collision` before modifying either account.
+
 ### Registered Mautic plugin operations
 
 The instance-scoped operations are `plugin-install`, `plugin-update`,

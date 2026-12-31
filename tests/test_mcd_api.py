@@ -20,6 +20,8 @@ from mcd_agent.api import (
     registration_acme_hook,
     serve,
 )
+from mcd_agent import admin_user
+from mcd_agent.enrollment import EnrollmentResult
 from mcd_agent.enrollment import EnrollmentError, enroll_from_bootstrap, enroll_with_mcc, expected_api_url, expected_bootstrap_path
 from mcd_agent.models import MauticInstall
 
@@ -51,6 +53,67 @@ def _service(tmp_path: Path) -> MCDAPIService:
         },
         allow_fixture_enrollment=True,
     )
+
+
+def test_registered_admin_reset_is_instance_bound_and_keeps_secret_out_of_receipts(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    host_uid = service.identity["host_uid"]
+    unregistered, generation = service.credentials.issue_credential(
+        host_uid=host_uid, capabilities=[admin_user.RESET_OPERATION],
+    )
+    path = "/api/v1/agent/operations"
+    password_hash = "$2y$12$" + "a" * 53
+    fields = {"username": "fixture", "email": "fixture@example.test",
+              "first_name": "Test", "last_name": "User", "password_hash": password_hash}
+    body = {"schema": "mcd-agent-operation-request-v1", "operation": admin_user.RESET_OPERATION,
+            "operation_id": "reset-1", "idempotency_key": "reset-1", "run_id": "reset-1",
+            "scope": {"host_uid": host_uid, "instance_uid": "instance.fixture"},
+            "input": fields, "artifact_pins": []}
+    with pytest.raises(APIError, match="admin_reset_requires_registered_controller"):
+        service.request("POST", path, headers={"Authorization": f"Bearer {unregistered}"}, body=body)
+    token = "registered-controller-fixture"
+    service.credentials.install_registration(EnrollmentResult(
+        "registration", host_uid, service.identity["agent_id"], generation + 1,
+        "https://agent.example.test/api/v1/agent", "enrolled",
+        "https://mcc.example.test", "state-token-fixture",
+    ), token)
+    headers = {"Authorization": f"Bearer {token}"}
+    delivered = []
+    calls = []
+
+    def reset(cfg, **params):
+        assert cfg is service.cfg
+        assert params == {**fields, "root": None, "instance_uid": "instance.fixture"}
+        calls.append(True)
+        return {"action": "updated", "user": {"id": 17, "email": fields["email"]}}
+
+    def post(_registration, callback, receipt, *, timeout):
+        delivered.append((callback, dict(receipt)))
+        return True, "fixture"
+
+    monkeypatch.setattr(admin_user, "reset_admin_password", reset)
+    monkeypatch.setattr("mcd_agent.api.post_registration_message", post)
+    with pytest.raises(APIError, match="operation_schema_invalid"):
+        service.request("POST", path, headers=headers, body={**body, "scope": {"instance_uid": "instance.fixture"}})
+    with pytest.raises(APIError, match="host_binding_mismatch"):
+        service.request("POST", path, headers=headers,
+                        body={**body, "scope": {**body["scope"], "host_uid": "other-host"}})
+    with pytest.raises(APIError, match="operation_schema_invalid"):
+        service.request("POST", path, headers=headers,
+                        body={**body, "input": {**fields, "password": "unaccepted-field"}})
+    status, receipt = service.request("POST", path, headers=headers, body=body)
+    assert status == 200 and receipt["status"] == "succeeded"
+    assert receipt["result"] == {"action": "updated", "user_id": 17}
+    assert service.request("POST", path, headers=headers, body=body) == (200, receipt)
+    assert service.request("GET", "/api/v1/agent/receipts/reset-1", headers=headers) == (200, receipt)
+    with pytest.raises(APIError, match="operation_id_reuse_mismatch"):
+        service.request("POST", path, headers=headers,
+                        body={**body, "input": {**fields, "password_hash": "$2y$12$" + "b" * 53}})
+    assert calls == [True]
+    assert delivered == [("/api/v1/agent/receipts/reset-1", receipt)]
+    serialized = next((tmp_path / "receipts").glob("*.json")).read_text()
+    assert password_hash not in serialized and "password_hash" not in serialized
+    assert all(value not in serialized for value in (fields["email"], fields["first_name"], fields["last_name"]))
 
 
 def test_registered_listener_does_not_hold_wal_between_requests(tmp_path):

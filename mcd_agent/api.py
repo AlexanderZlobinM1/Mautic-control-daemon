@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib import error, request as http_request
 
 from mcd_agent import __version__
-from mcd_agent import api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
+from mcd_agent import admin_user, api_mautic_queue, api_plugin_queue, api_runtime_update, system_apt
 from mcd_agent.custom_scripts import external_component_capability_projection, run_external_component_operation
 from mcd_agent.enrollment import EnrollmentResult, _NoRedirect
 from mcd_agent.host_identity import resolve_agent_identity
@@ -64,7 +64,10 @@ _BASE_OPERATIONS = {
     "operation-support",
 }
 _CONTROLLER_OPERATIONS = {api_runtime_update.OPERATION} | system_apt.OPERATIONS.keys()
-_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | _CONTROLLER_OPERATIONS
+_CONTROLLER_INSTANCE_OPERATIONS = {admin_user.RESET_OPERATION}
+_CONTROLLER_ONLY_OPERATIONS = _CONTROLLER_OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS
+_INSTANCE_OPERATIONS = {"mautic-task"} | api_plugin_queue.OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS
+_SUPPORTED_OPERATIONS = _BASE_OPERATIONS | api_plugin_queue.OPERATIONS | _CONTROLLER_ONLY_OPERATIONS
 _QUEUED_OPERATIONS = api_plugin_queue.MUTATIONS.keys() | {"mautic-task"} | _CONTROLLER_OPERATIONS
 
 
@@ -719,7 +722,7 @@ class MCDAPIService:
         }
 
     def _capabilities(self) -> dict[str, Any]:
-        mutating = {"instances-rescan", "external-plugin"} | _QUEUED_OPERATIONS
+        mutating = {"instances-rescan", "external-plugin"} | _QUEUED_OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS
         operations_enabled = _SUPPORTED_OPERATIONS
         external = external_component_capability_projection(self.cfg, refresh=False, repair_cache=False)
         plugins = [{"identity": item["identity"], "operations": item["operations"]}
@@ -740,11 +743,13 @@ class MCDAPIService:
         plugin_operations = api_plugin_queue.capabilities(self.cfg, registration)
         api_capabilities["plugin_operations"] = plugin_operations
         operations_enabled = (operations_enabled - api_plugin_queue.OPERATIONS) | set(plugin_operations)
+        if not registration:
+            operations_enabled = operations_enabled - _CONTROLLER_INSTANCE_OPERATIONS
         if not api_capabilities["mautic_tasks"]:
             operations_enabled = operations_enabled - {"mautic-task"}
         operations = [
-            {"operation": name, "scope": ("instance" if name in api_plugin_queue.OPERATIONS
-                                         else {"operation-support": "host_or_instance", "mautic-task": "instance"}.get(name, "host")),
+            {"operation": name, "scope": ("instance" if name in _INSTANCE_OPERATIONS
+                                         else "host_or_instance" if name == "operation-support" else "host"),
              "mutates_state": name in mutating,
              **({"tasks": api_capabilities["mautic_tasks"],
                  "run_all_tasks": api_capabilities["run_all_tasks"]} if name == "mautic-task" else {})}
@@ -902,7 +907,7 @@ class MCDAPIService:
 
     def operation(self, body: Mapping[str, Any], headers: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
         operation = body.get("operation")
-        if isinstance(operation, str) and operation in _QUEUED_OPERATIONS:
+        if isinstance(operation, str) and operation in (_QUEUED_OPERATIONS | _CONTROLLER_INSTANCE_OPERATIONS):
             with self._submission_lock:
                 return self._operation(body, headers)
         if body.get("operation") == "external-plugin":
@@ -931,9 +936,11 @@ class MCDAPIService:
         operation = _as_text(request.get("operation"), field="operation", max_length=128)
         if operation not in _SUPPORTED_OPERATIONS:
             raise APIError("unsupported_operation", status=422)
-        if operation in _CONTROLLER_OPERATIONS:
-            error_code = ("runtime_update_requires_registered_controller" if operation == api_runtime_update.OPERATION
-                          else "apt_operation_requires_registered_controller")
+        if operation in _CONTROLLER_ONLY_OPERATIONS:
+            error_code = {
+                api_runtime_update.OPERATION: "runtime_update_requires_registered_controller",
+                admin_user.RESET_OPERATION: "admin_reset_requires_registered_controller",
+            }.get(operation, "apt_operation_requires_registered_controller")
             if local:
                 raise APIError(error_code, status=403)
             auth = self._auth(headers)
@@ -949,6 +956,8 @@ class MCDAPIService:
             raise APIError("idempotency_key_invalid")
         scope = _object(request.get("scope", {}), field="scope")
         if scope.keys() - {"host_uid", "instance_uid"} or (operation in system_apt.OPERATIONS and set(scope) != {"host_uid"}):
+            raise APIError("operation_schema_invalid")
+        if operation in _CONTROLLER_INSTANCE_OPERATIONS and set(scope) != {"host_uid", "instance_uid"}:
             raise APIError("operation_schema_invalid")
         scope_host = _as_text(scope.get("host_uid", self.identity["host_uid"]), field="scope.host_uid")
         if not hmac.compare_digest(scope_host, str(self.identity["host_uid"])):
@@ -978,6 +987,7 @@ class MCDAPIService:
         fields = {
             "operation-support": {"operation", "instance_uid", "expected_root", "expected_domain"},
             "mautic-task": {"task", "arguments"},
+            admin_user.RESET_OPERATION: admin_user.RESET_FIELDS,
             "external-plugin": {"identity", "action", "arguments"},
             "plugin-status": {"plugin_uid"},
             **{name: {"plugin_uid", "package_uid", "manifest_sha256", "plugin_package", "target_version", "selections"}
@@ -987,7 +997,7 @@ class MCDAPIService:
         if (operation not in api_plugin_queue.MUTATIONS and pins not in (None, [])) or value.keys() - fields.get(operation, set()):
             raise APIError("operation_schema_invalid")
         if scope.get("instance_uid") is not None:
-            if operation not in {"operation-support", "mautic-task"} | api_plugin_queue.OPERATIONS:
+            if operation not in ({"operation-support"} | _INSTANCE_OPERATIONS):
                 raise APIError("operation_schema_invalid")
             instance_uid = _as_text(scope["instance_uid"], field="scope.instance_uid")
             if value.get("instance_uid", instance_uid) != instance_uid:
@@ -996,7 +1006,7 @@ class MCDAPIService:
                 value["instance_uid"] = instance_uid
         elif "instance_uid" in value or "expected_root" in value or "expected_domain" in value:
             raise APIError("operation_schema_invalid")
-        if operation in {"mautic-task"} | api_plugin_queue.OPERATIONS and scope.get("instance_uid") is None:
+        if operation in _INSTANCE_OPERATIONS and scope.get("instance_uid") is None:
             raise APIError("operation_schema_invalid")
         if not self.credentials.claim_operation_key(auth["generation"], idempotency_key, operation_id):
             raise APIError("idempotency_key_already_claimed", status=409)
@@ -1029,6 +1039,15 @@ class MCDAPIService:
                     result = api_plugin_queue.local_status(self.cfg, receipt["instance_uid"], value)
                 except ValueError as exc:
                     raise APIError(str(exc), status=422) from exc
+            elif operation == admin_user.RESET_OPERATION:
+                try:
+                    reset = admin_user.reset_admin_password(
+                        self.cfg, root=None, instance_uid=receipt["instance_uid"],
+                        **{field: _as_text(value.get(field), field=field) for field in sorted(admin_user.RESET_FIELDS)},
+                    )
+                except admin_user.AdminResetRejected as exc:
+                    raise APIError(str(exc), status=422) from exc
+                result = {"action": reset["action"], "user_id": reset["user"]["id"]}
             else:
                 result = self._execute_typed_operation(operation, value)
             receipt.update(status="succeeded", completed_at=_utc_now(), result=result)
@@ -1145,7 +1164,7 @@ class MCDAPIService:
             if receipt.get("generation") != auth["generation"]:
                 raise APIError("receipt_not_found", status=404)
             if operation not in auth["capabilities"] and not (
-                operation in _CONTROLLER_OPERATIONS and self._is_registered_controller(auth)
+                operation in _CONTROLLER_ONLY_OPERATIONS and self._is_registered_controller(auth)
             ):
                 raise APIError("receipt_not_found", status=404)
             return 200, self.receipts.observe_queue(receipt)
