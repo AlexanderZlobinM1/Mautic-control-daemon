@@ -2994,7 +2994,12 @@ class MCCStatePusher:
             # even if an unrelated local acknowledgement or sync later fails.
             receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
             if receipt_dir.is_dir():
-                APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg).retry_pending(registered)
+                try:
+                    APIReceiptStore(
+                        receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg,
+                    ).retry_pending(registered)
+                except (OSError, sqlite3.Error) as exc:
+                    logging.warning("MCD terminal receipt retry failed (type=%s)", type(exc).__name__)
             if sending_settings:
                 settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
             if reconcile_settings:
