@@ -635,7 +635,7 @@ class APIReceiptStore:
         self.put(result)
         return result
 
-    def retry_pending(self, registration: Mapping[str, Any]) -> None:
+    def retry_pending(self, registration: Mapping[str, Any], *, state_delivered: bool = True) -> None:
         def attempted_at(path: Path) -> float:
             try:
                 return path.with_suffix(".attempt").stat().st_mtime
@@ -652,6 +652,9 @@ class APIReceiptStore:
             if (isinstance(receipt, dict) and receipt.get("generation") == registration["generation"]
                     and receipt.get("host_uid") == registration["host_uid"]):
                 try:
+                    # The APT tile consumes fresh apt_state before its terminal receipt.
+                    if not state_delivered and receipt.get("operation") in system_apt.OPERATIONS:
+                        continue
                     receipt = self.observe_queue(receipt)
                 except (OSError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
                     logging.warning("MCD terminal receipt readback failed (type=%s)", type(exc).__name__)

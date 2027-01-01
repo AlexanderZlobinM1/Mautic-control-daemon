@@ -222,7 +222,8 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
     assert reads[-1] == base
 
 
-def test_failed_composer_callback_survives_local_state_ack_failure(monkeypatch, bound_controller, tmp_path):
+@pytest.mark.parametrize("state_accepted", [False, True])
+def test_failed_composer_callback_survives_state_failure(monkeypatch, bound_controller, tmp_path, state_accepted):
     from mcd_agent import api, instance_runtime, mautic_composer_move, nginx_external, service_profiles, state_push
 
     service, cfg, headers = bound_controller
@@ -256,6 +257,8 @@ def test_failed_composer_callback_survives_local_state_ack_failure(monkeypatch, 
     def post(registration, path, payload, *, timeout):
         assert registration["state_credential"] == "fixture-state"
         events.append(path)
+        if path == "/api/v1/agent/state" and not state_accepted:
+            return False, "http_409"
         if path.endswith(operation_id):
             assert payload["status"] == "failed"
             assert payload["started_at"] and payload["completed_at"]
@@ -270,8 +273,11 @@ def test_failed_composer_callback_survives_local_state_ack_failure(monkeypatch, 
     pusher = state_push.MCCStatePusher.__new__(state_push.MCCStatePusher)
     pusher.cfg = cfg
     pusher.runtime_store = None
-    with pytest.raises(OSError, match="local plugin inventory unavailable"):
-        pusher.send({})
+    if state_accepted:
+        with pytest.raises(OSError, match="local plugin inventory unavailable"):
+            pusher.send({})
+    else:
+        assert pusher.send({}) == (False, "http_409")
     assert events == ["/api/v1/agent/state", f"/api/v1/agent/receipts/{operation_id}"]
     assert service.receipts._path(operation_id).with_suffix(".ack").exists()
     assert service.request("GET", events[-1], headers=headers)[1]["status"] == "failed"

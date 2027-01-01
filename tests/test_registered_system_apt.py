@@ -134,3 +134,24 @@ def test_fresh_state_is_published_before_the_terminal_receipt(monkeypatch, tmp_p
     assert sent[0]["status"] == "ok"
     terminal = apt_jobs.terminal_from_output(capsys.readouterr().out)
     assert terminal["operation_id"] == "test-order" and terminal["result"]["update_rc"] == 0
+
+
+def test_apt_receipt_waits_for_a_delivered_state_report(monkeypatch, tmp_path):
+    from mcd_agent import api
+
+    receipt_store = api.APIReceiptStore(tmp_path / "receipts")
+    registration = {"host_uid": "fixture-host", "generation": 5}
+    receipt = {**registration, "status": "succeeded", "operation": "apt-update", "operation_id": "apt-order"}
+    receipt_store.put(receipt)
+    calls = []
+
+    def post(_registration, path, body, *, timeout):
+        calls.append((path, body))
+        return True, "http_200"
+
+    monkeypatch.setattr(api, "post_registration_message", post)
+    receipt_store.retry_pending(registration, state_delivered=False)
+    assert calls == []
+    receipt_store.retry_pending(registration, state_delivered=True)
+    receipt_store.retry_pending(registration, state_delivered=True)
+    assert calls == [("/api/v1/agent/receipts/apt-order", receipt)]

@@ -2989,17 +2989,17 @@ class MCCStatePusher:
             delivered, message = post_registration_message(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
             )
+        # Registered terminal receipts carry their own scope and can be
+        # retried even when MCC rejects the state report.
+        receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
+        if receipt_dir.is_dir():
+            try:
+                APIReceiptStore(
+                    receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg,
+                ).retry_pending(registered, state_delivered=delivered)
+            except (OSError, sqlite3.Error) as exc:
+                logging.warning("MCD terminal receipt retry failed (type=%s)", type(exc).__name__)
         if delivered:
-            # Deliver durable operation receipts once MCC has the state report,
-            # even if an unrelated local acknowledgement or sync later fails.
-            receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
-            if receipt_dir.is_dir():
-                try:
-                    APIReceiptStore(
-                        receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg,
-                    ).retry_pending(registered)
-                except (OSError, sqlite3.Error) as exc:
-                    logging.warning("MCD terminal receipt retry failed (type=%s)", type(exc).__name__)
             if sending_settings:
                 settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
             if reconcile_settings:
