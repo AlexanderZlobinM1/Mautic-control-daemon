@@ -6,7 +6,6 @@ import argparse
 from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
-import logging
 import os
 from pathlib import Path
 import re
@@ -24,6 +23,7 @@ from mcd_agent.enrollment import _NoRedirect
 from mcd_agent.mcc_transport import mcc_request
 from mcd_agent.maintenance_mode import InstanceMaintenanceError, focused_running_observation, instance_dispatch_fence
 from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
+from mcd_agent.scenario_sync import COMPOSER_SCENARIO
 from mcd_agent.source_operation import source_operation_lease
 from mcd_mautic_queue_provider.state import HybridTaskStore
 from mcd_scheduler_core.model import COMMAND_SEPARATOR
@@ -33,6 +33,9 @@ DELETE_PLAN = "instance-delete-plan"
 DELETE = "instance-delete"
 COMPOSER = "composer-move"
 COMPOSER_PHP_CAPABILITY = "registered-composer-move-php-v1"
+COMPOSER_RECEIPT_SCHEMA = "mcc-mautic-composer-move-terminal-receipt-v1"
+_COMPOSER_INPUTS = {"instance_uid", "run_id", "expected_root", "expected_domain",
+                    "target_version", "php_minor", "skeleton_archive", "skeleton_sha256", "skeleton_size_bytes"}
 TASK_TYPE = "registered_instance_scenario"
 CAPABILITIES = {
     UPGRADE: "registered-mautic-upgrade-v1",
@@ -46,7 +49,7 @@ _DELETE_FLAGS = {"delete_files", "delete_vhost", "delete_db"}
 _DELETE_BACKUP = {"backup_contract_sha256", "backup_profile_sha256", "backup_enabled", "backup_required"}
 FIELDS = {
     UPGRADE: _BINDING | {"target_version"},
-    COMPOSER: _PLACEMENT | {"target_version", "php_minor", "skeleton_sha256", "skeleton_size_bytes", "confirm"},
+    COMPOSER: _BINDING | {"target_version", "php_minor", "skeleton_sha256", "skeleton_size_bytes", "confirm"},
     DELETE_PLAN: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP,
     DELETE: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP | {"plan_operation_id", "delete_plan_sha256", "confirm"},
 }
@@ -65,6 +68,9 @@ def _records(records, operation):
     if operation == UPGRADE:
         tokens = ("mautic-upgrade", "apply")
         required = {"instance_uid", "target", "run_id"}
+    elif operation == COMPOSER:
+        tokens = (COMPOSER_SCENARIO, "apply")
+        required = _COMPOSER_INPUTS
     else:
         tokens = ("mautic-delete", "apply")
         required = {"instance_uid", "host_address", "run_id", "operation", "expected_root", "expected_domain"}
@@ -74,7 +80,14 @@ def _records(records, operation):
         fields = rules["command"]["inputs"]
         if record["scenario_id"] != tokens[0] or rules["module"]["id"] != tokens[0]:
             continue
-        if operation != UPGRADE and not all(_forwards_input(rules, key) for key in (
+        if operation == COMPOSER and (
+            rules.get("receipt", {}).get("schema") != COMPOSER_RECEIPT_SCHEMA
+            or rules.get("execution") != {"replay_policy": "never", "operation_id": "command.inputs.run_id"}
+            or {row["name"] for row in fields["required"]} != required or fields["optional"]
+            or not all(_forwards_input(rules, key) for key in required)
+        ):
+            continue
+        if operation in {DELETE, DELETE_PLAN} and not all(_forwards_input(rules, key) for key in (
                 "expected_delete_plan_sha256", "delete_resources", "backup_contract_sha256")):
             continue
         if command_identity(rules) == tokens and required <= {
@@ -111,12 +124,9 @@ def available_operations(cfg, registration) -> list[str]:
     if not registration:
         return []
     selected = load_local_command_rules(cfg)
-    operations = [operation for operation in (UPGRADE, DELETE_PLAN, DELETE) if next(_records(selected, operation), None)]
-    if registration.get("catalog_credential"):
-        operations.append(COMPOSER)
-    elif UPGRADE in operations:
-        operations.remove(UPGRADE)
-    return operations
+    return [operation for operation in (UPGRADE, DELETE_PLAN, DELETE, COMPOSER)
+            if (operation not in {UPGRADE, COMPOSER} or registration.get("catalog_credential"))
+            and any(_records(selected, operation))]
 
 
 def command(cfg, operation_id: str, generation: int) -> list[str]:
@@ -166,7 +176,10 @@ def _read(path: Path) -> dict:
 
 def _check_input(cfg, receipt, value: dict):
     operation = receipt["operation"]
-    if set(value) != FIELDS[operation]:
+    fields = FIELDS[operation]
+    if operation == COMPOSER and "scenario_catalog_sha256" not in value:
+        fields = fields - {"scenario_catalog_sha256"}
+    if set(value) != fields:
         raise ValueError("instance_scenario_input_invalid")
     if validate_operation_id(receipt["run_id"]) != receipt["run_id"]:
         raise ValueError("instance_scenario_run_id_invalid")
@@ -188,13 +201,18 @@ def _check_input(cfg, receipt, value: dict):
             raise ValueError(preflight["reason"])
         if value["php_minor"] != preflight["php_minor"]:
             raise ValueError("composer_move_php_minor_mismatch")
-        return install
-    catalog = value["scenario_catalog_sha256"]
-    if not isinstance(catalog, str) or not _SHA.fullmatch(catalog):
+    catalog = value.get("scenario_catalog_sha256", receipt.get("scenario_catalog_sha256"))
+    if ("scenario_catalog_sha256" in value or catalog is not None) and (
+            not isinstance(catalog, str) or not _SHA.fullmatch(catalog)):
         raise ValueError("instance_scenario_catalog_pin_invalid")
-    choices = list(_records(load_local_command_rules(cfg, expected_catalog_sha256=catalog), operation))
-    if len(choices) != 1 or choices[0]["catalog_sha256"] != catalog:
+    if catalog is None and (operation != COMPOSER or receipt.get("input") is not None):
         raise ValueError("instance_scenario_catalog_pin_unavailable")
+    selected = load_local_command_rules(cfg, **({"expected_catalog_sha256": catalog} if catalog else {}))
+    choices = list(_records(selected, operation))
+    if len(choices) != 1 or (catalog is not None and choices[0]["catalog_sha256"] != catalog):
+        raise ValueError("instance_scenario_catalog_pin_unavailable")
+    if operation == COMPOSER:
+        return choices[0]
     if operation == UPGRADE:
         target = value["target_version"]
         if not isinstance(target, str) or not _VERSION.fullmatch(target):
@@ -304,14 +322,22 @@ def enqueue(cfg, receipt, value, registration) -> None:
         raise ValueError("instance_scenario_registration_changed")
     if receipt["operation"] in {UPGRADE, COMPOSER} and not registration.get("catalog_credential"):
         raise ValueError("instance_scenario_catalog_credential_unavailable")
-    _check_input(cfg, receipt, value)
     operation_id = receipt["operation_id"]
     path = _path(cfg, operation_id, "input")
     bound = {key: receipt[key] for key in ("operation_id", "operation", "run_id", "host_uid", "generation", "instance_uid")}
     job = {**bound, "input": value}
-    if not path.exists():
+    prior = _read(path) if path.exists() else None
+    if receipt["operation"] == COMPOSER:
+        replay_pin = prior.get("scenario_catalog_sha256") if prior is not None else None
+        if prior is not None and (not isinstance(replay_pin, str) or not _SHA.fullmatch(replay_pin)):
+            raise ValueError("instance_scenario_catalog_pin_unavailable")
+        record = _check_input(cfg, {**receipt, "scenario_catalog_sha256": replay_pin}, value)
+        job["scenario_catalog_sha256"] = record["catalog_sha256"]
+    else:
+        _check_input(cfg, receipt, value)
+    if prior is None:
         _write(path, job)
-    elif _read(path) != job:
+    elif prior != job:
         raise ValueError("instance_scenario_request_changed")
     with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
         store.enqueue_bound_request(
@@ -376,7 +402,7 @@ def execute(cfg, operation_id, generation, registration) -> dict:
     operation = job["operation"]
     outcome = {**{key: job[key] for key in ("operation", "operation_id", "host_uid", "instance_uid", "generation")},
                **{key: value[key] for key in ("expected_root", "expected_domain")},
-               "catalog_sha256": value.get("scenario_catalog_sha256"),
+               "catalog_sha256": value.get("scenario_catalog_sha256", job.get("scenario_catalog_sha256")),
                **{key: value[key] for key in _DELETE_FLAGS | _DELETE_BACKUP if key in value}}
     with source_operation_lease(cfg), ExitStack() as guard:
         try:
@@ -385,10 +411,10 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                     or job["operation_id"] != operation_id):
                 raise ValueError("instance_scenario_registration_changed")
             record = _check_input(cfg, job, value)
+            rules = record["rules"]
+            selected = {"instance_uid": job["instance_uid"]}
             if operation == COMPOSER:
                 from mcd_agent.api import registration_for_state
-                from mcd_agent.mautic_composer_move import move_zip_to_composer
-                from mcd_agent.state_push import push_state_now
 
                 archive = _pinned_skeleton(cfg, value, registration)
                 current = registration_for_state(cfg.state_db_path)
@@ -396,25 +422,13 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                     raise ValueError("instance_scenario_registration_changed")
                 _fence_mutation(guard, cfg, value["expected_root"])
                 record = _check_input(cfg, job, value)
-                moved = move_zip_to_composer(cfg, root=record.root, domain=record.primary_domain,
-                                             mautic_major=record.mautic_major, yes=True, skeleton_archive=archive,
-                                             registered_install=record, registration=current, registered_php_minor=value["php_minor"])
-                outcome.update(status="succeeded", composer_move={
-                    "source_root": moved["source_root"], "target_root": moved["target_root"],
-                    "skeleton_sha256": value["skeleton_sha256"], "mautic_version": value["target_version"],
-                    "php_minor": value["php_minor"],
-                })
-                _write(_path(cfg, operation_id, "result"), outcome)
-                guard.close()
-                # The durable receipt stays terminal even if state delivery is temporarily unavailable.
-                try:
-                    push_state_now(cfg)
-                except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-                    logging.warning("MCD Composer conversion state delivery failed (%s)", type(exc).__name__)
-                return outcome
-            rules = record["rules"]
-            selected = {"instance_uid": job["instance_uid"]}
-            if operation == UPGRADE:
+                rules = record["rules"]
+                selected.update(
+                    run_id=job["run_id"], expected_root=value["expected_root"], expected_domain=value["expected_domain"],
+                    target_version=value["target_version"], php_minor=value["php_minor"], skeleton_archive=str(archive),
+                    skeleton_sha256=value["skeleton_sha256"], skeleton_size_bytes=str(value["skeleton_size_bytes"]),
+                )
+            elif operation == UPGRADE:
                 selected.update(target=value["target_version"], run_id=job["run_id"])
             else:
                 selected.update(host_address=urlsplit(registration["api_url"]).hostname, run_id=job["run_id"],
@@ -451,7 +465,27 @@ def execute(cfg, operation_id, generation, registration) -> dict:
             if outcome["status"] == "succeeded":
                 if not isinstance(terminal, dict) or terminal.get("status") != "succeeded":
                     raise ValueError("instance_scenario_terminal_receipt_missing")
-                if operation == UPGRADE:
+                if operation == COMPOSER:
+                    scope = {"instance_uid": job["instance_uid"], "root": value["expected_root"],
+                             "domain": value["expected_domain"]}
+                    target_root = terminal.get("target_root")
+                    if (
+                        terminal.get("schema") != COMPOSER_RECEIPT_SCHEMA or terminal.get("run_id") != job["run_id"]
+                        or terminal.get("scope") != scope or type(terminal.get("exit_code")) is not int
+                        or terminal["exit_code"] != 0
+                        or terminal.get("final_version") != value["target_version"]
+                        or terminal.get("php_minor") != value["php_minor"]
+                        or terminal.get("skeleton_sha256") != value["skeleton_sha256"]
+                        or not isinstance(target_root, str) or not Path(target_root).is_absolute()
+                        or target_root == value["expected_root"] or ".." in Path(target_root).parts
+                    ):
+                        raise ValueError("composer_move_terminal_binding_invalid")
+                    outcome["composer_move"] = {
+                        "source_root": value["expected_root"], "target_root": target_root,
+                        "skeleton_sha256": value["skeleton_sha256"], "mautic_version": value["target_version"],
+                        "php_minor": value["php_minor"],
+                    }
+                elif operation == UPGRADE:
                     if terminal.get("final_version") != value["target_version"]:
                         raise ValueError("instance_upgrade_final_version_mismatch")
                 else:

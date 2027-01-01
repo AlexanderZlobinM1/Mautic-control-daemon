@@ -246,3 +246,34 @@ def test_registered_vhost_cold_cache_uses_exact_scoped_offer_then_runs_offline(m
     manifest_bytes = manifest.read_text()
     assert "fixture%2Bimmutable" not in manifest_bytes and "fixture-catalog" not in manifest_bytes
     assert {row["key"] for row in json.loads(manifest_bytes)["items"]} == {"other", "wire-fixture"}
+
+
+def test_scenario_cli_prepares_registered_vhost_and_applies_offline(tmp_path, monkeypatch, capsys):
+    registration = {"host_uid": "fixture", "generation": 1}
+    config = SimpleNamespace(state_db_path=str(tmp_path / "state.db"))
+    params = {"source_root": "/srv/zip", "nginx_root": "/srv/composer/docroot", "php_version": "8.3",
+              "site_available": "/etc/nginx/sites-available/fixture", "site_enabled": "/etc/nginx/sites-enabled/fixture"}
+    monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: config)
+    monkeypatch.setattr(cli, "registration_for_state", lambda path: registration)
+    calls = []
+
+    def prepare(cfg, operation, value, binding):
+        calls.append(("prepare", cfg, operation, value, binding))
+
+    def apply(operation, value, *, cfg, offline_only):
+        calls.append(("apply", cfg, operation, value, offline_only))
+        return {"active": "fixture", "backup": "fixture.bak"}
+
+    monkeypatch.setattr(cli, "prepare_registered_vhost", prepare)
+    monkeypatch.setattr(cli, "nginx_vhost_operation", apply)
+    for action, flags in (("prepare", []), ("apply", ["--offline-only"])):
+        argv = ["mcd-cli", "nginx-baseline", "composer-vhost", action, "--config", "fixture.toml",
+                "--operation-input", json.dumps(params), "--json", *flags]
+        with patch.object(sys, "argv", argv):
+            assert cli.main() == 0
+            assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+    assert calls == [
+        ("prepare", config, "write_switched_vhost", params, registration),
+        ("apply", config, "write_switched_vhost", params, True),
+    ]

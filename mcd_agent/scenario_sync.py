@@ -33,7 +33,9 @@ from mcd_agent.mcc_transport import mcc_request
 
 REGISTERED_CAPABILITY = "registered-instance-scenario-sync-v1"
 MIGRATION_SCENARIO = "mcc-instance-migration-os-wrapper"
-_REGISTERED_SCENARIOS = {"mautic-upgrade", "mautic-delete", MIGRATION_SCENARIO}
+COMPOSER_SCENARIO = "mautic-composer-move"
+REGISTERED_COMPOSER_CAPABILITY = "registered-composer-move-scenario-v1"
+_REGISTERED_SCENARIOS = {"mautic-upgrade", "mautic-delete", MIGRATION_SCENARIO, COMPOSER_SCENARIO}
 SYNC_SCHEMA = "mcc-mcd-scenario-sync-v1"
 RUNTIME_SCHEMA = "mcc-mcd-scenario-runtime-v1"
 CONTRACT_VERSION = "1.0"

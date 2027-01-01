@@ -31,6 +31,13 @@ def _rules(module, names):
     }}
 
 
+def _composer_rules():
+    active = _rules(scenarios.COMPOSER_SCENARIO, sorted(scenarios._COMPOSER_INPUTS))
+    active["rules"]["execution"] = {"replay_policy": "never", "operation_id": "command.inputs.run_id"}
+    active["rules"]["receipt"] = {"schema": scenarios.COMPOSER_RECEIPT_SCHEMA}
+    return active
+
+
 @pytest.fixture
 def bound_controller(monkeypatch, tmp_path):
     cfg = _config(tmp_path)
@@ -171,9 +178,12 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
 
 
 def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller):
-    from mcd_agent import instance_runtime, mautic_composer_move, state_push
+    from mcd_agent import instance_runtime
 
     service, cfg, headers = bound_controller
+    assert scenarios.COMPOSER not in scenarios.available_operations(cfg, service.credentials.registration())
+    active = _composer_rules()
+    monkeypatch.setattr(scenarios, "load_local_command_rules", lambda *_args, **_kwargs: [active])
     monkeypatch.setattr(instance_runtime, "composer_php_binding",
                         lambda install, **kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
     assert scenarios.COMPOSER_PHP_CAPABILITY in scenarios.capabilities(cfg, service.credentials.registration())
@@ -190,22 +200,35 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
         reads.append(req.full_url)
         return BytesIO(json.dumps(metadata).encode() if req.full_url == base else contents)
 
-    def convert(config, *, root, domain, mautic_major, yes, skeleton_archive, registered_install, registration, registered_php_minor):
-        assert config is cfg and (root, domain, mautic_major, yes) == (ROOT, DOMAIN, 7, True)
-        assert registered_install.instance_uid == DOMAIN
-        assert registered_php_minor == "8.5"
-        assert registration["catalog_credential"] == "fixture-catalog"
-        assert skeleton_archive.read_bytes() == contents
-        return {"source_root": root, "target_root": "/var/www/disposable-composer/public_html"}
+    def run_scenario(job, *, config):
+        assert config is cfg
+        assert job["command"] == {"command_id": "apply"}
+        assert job["capability"] == {"capability_id": "mautic_composer_move"}
+        assert job["scenario_catalog_sha256"] == CATALOG_SHA
+        selected = job["input"]
+        assert set(selected) == scenarios._COMPOSER_INPUTS
+        assert (selected["instance_uid"], selected["expected_root"], selected["expected_domain"]) == (DOMAIN, ROOT, DOMAIN)
+        assert selected["php_minor"] == "8.5"
+        assert Path(selected["skeleton_archive"]).read_bytes() == contents
+        return {"status": "succeeded", "terminal_receipt": {
+            "schema": scenarios.COMPOSER_RECEIPT_SCHEMA, "status": "succeeded", "exit_code": 0,
+            "run_id": selected["run_id"], "scope": {"instance_uid": DOMAIN, "root": ROOT, "domain": DOMAIN},
+            "target_root": "/var/www/disposable-composer/public_html", "final_version": "7.2.3",
+            "php_minor": "8.5", "skeleton_sha256": digest,
+        }}
 
     monkeypatch.setattr(scenarios.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
-    monkeypatch.setattr(mautic_composer_move, "move_zip_to_composer", convert)
-    monkeypatch.setattr(state_push, "push_state_now", lambda cfg: (True, "fixture"))
+    monkeypatch.setattr(scenario_command_runtime, "execute", run_scenario)
     kwargs = dict(target_version="7.2.3", php_minor="8.5", skeleton_sha256=digest, skeleton_size_bytes=len(contents), confirm=True)
     status, rejected = service.operation(
         _body(scenarios.COMPOSER, "move-wrong-php", **{**kwargs, "php_minor": "8.4"}), headers,
     )
     assert status == 422 and rejected["error_code"] == "composer_move_php_minor_mismatch"
+    assert reads == []
+    status, rejected = service.operation(
+        _body(scenarios.COMPOSER, "move-wrong-pin", **kwargs, scenario_catalog_sha256="b" * 64), headers,
+    )
+    assert status == 422 and rejected["error_code"] == "instance_scenario_catalog_pin_unavailable"
     assert reads == []
     receipt = _worker(monkeypatch, service, cfg, headers, _body(scenarios.COMPOSER, "move-1", **kwargs))
     assert receipt["status"] == "succeeded"
@@ -222,24 +245,99 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
     assert reads[-1] == base
 
 
-@pytest.mark.parametrize("state_accepted", [False, True])
-def test_failed_composer_callback_survives_state_failure(monkeypatch, bound_controller, tmp_path, state_accepted):
-    from mcd_agent import api, instance_runtime, mautic_composer_move, nginx_external, service_profiles, state_push
+def test_registered_composer_launches_verified_local_scenario(monkeypatch, bound_controller, tmp_path):
+    import sys
+
+    from mcd_agent import instance_runtime, scenario_sync, state_push
+    from test_scenario_rules import _rules as rules_fixture
 
     service, cfg, headers = bound_controller
+    bundle = scenario_sync.runtime_root(cfg) / scenarios.COMPOSER_SCENARIO / "fixture"
+    bundle.mkdir(parents=True)
+    entrypoint = bundle / "scenario.py"
+    entrypoint.write_text(f"#!{sys.executable}\n" + """
+import json
+from hashlib import sha256
+from pathlib import Path
+import sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
+assert Path(args['--skeleton-archive']).read_bytes() == b'verified input'
+assert sha256(b'verified input').hexdigest() == args['--skeleton-sha256']
+assert int(args['--skeleton-size-bytes']) == len(b'verified input')
+assert args['--php-minor'] == '8.5'
+print(json.dumps({
+    'schema': 'mcc-mautic-composer-move-terminal-receipt-v1', 'status': 'succeeded', 'exit_code': 0,
+    'run_id': args['--run-id'], 'scope': {'instance_uid': args['--instance-uid'],
+        'root': args['--expected-root'], 'domain': args['--expected-domain']},
+    'final_version': args['--target-version'], 'php_minor': args['--php-minor'],
+    'skeleton_sha256': args['--skeleton-sha256'], 'target_root': '/srv/converted', 'mutation_started': True,
+}))
+""", encoding="utf-8")
+    entry = {"path": entrypoint.name, "size": entrypoint.stat().st_size,
+             "sha256": sha256(entrypoint.read_bytes()).hexdigest(), "executable": True}
+    rules = rules_fixture()
+    rules["module"]["id"] = scenarios.COMPOSER_SCENARIO
+    rules["command"]["tokens"] = [scenarios.COMPOSER_SCENARIO, "apply"]
+    fields = [{
+        "name": name, "flag": "--" + name.replace("_", "-"),
+        "type": {"target_version": "semver", "expected_root": "path", "skeleton_archive": "path"}.get(name, "string"),
+    } for name in sorted(scenarios._COMPOSER_INPUTS)]
+    rules["command"]["inputs"].update(required=fields, optional=[])
+    rules["context"]["bindings"] = {field["name"]: f"command.inputs.{field['name']}" for field in fields}
+    rules["argv_translation"].update(executable=entry, required=[
+        {"flag": field["flag"], "type": field["type"], "from": f"context.{field['name']}", "authority": "mcd_context"}
+        for field in fields
+    ])
+    rules["execution"] = {"replay_policy": "never", "operation_id": "command.inputs.run_id"}
+    rules["receipt"]["schema"] = scenarios.COMPOSER_RECEIPT_SCHEMA
+    rules_raw = json.dumps(rules).encode()
+    (bundle / "rules.json").write_bytes(rules_raw)
+    catalog = json.dumps({"schema": "mcc-standalone-scenario-manifest-v1", "publication": {"status": "active"},
+                          "entrypoint": entry, "files": [entry]}).encode()
+    (bundle / "standalone.json").write_bytes(catalog)
+    (bundle / "manifest.json").write_text(json.dumps({
+        "schema": "mcc-mcd-scenario-manifest-v1", "id": scenarios.COMPOSER_SCENARIO, "version": "1.0.0",
+        "scenario_catalog": "standalone.json",
+        "command_rules": {"file": "rules.json", "size": len(rules_raw), "sha256": sha256(rules_raw).hexdigest()},
+    }))
+    archive = tmp_path / "verified.tar.gz"
+    archive.write_bytes(b"verified input")
+    monkeypatch.setattr(scenarios, "_pinned_skeleton", lambda *_args: archive)
+    monkeypatch.setattr(instance_runtime, "composer_php_binding",
+                        lambda *_args, **_kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
+    monkeypatch.setattr(state_push, "sync_patch_inventory_after_operation", lambda *_args, **_kwargs: {"status": "ok"})
+    receipt = _worker(monkeypatch, service, cfg, headers, _body(
+        scenarios.COMPOSER, "move-verified-cli", target_version="7.2.3", php_minor="8.5",
+        skeleton_sha256=sha256(archive.read_bytes()).hexdigest(), skeleton_size_bytes=archive.stat().st_size,
+        scenario_catalog_sha256=sha256(catalog).hexdigest(), confirm=True,
+    ))
+    assert receipt["status"] == "succeeded", receipt
+    outcome = receipt["result"]["instance_scenario"]
+    assert outcome["scenario"]["id"] == scenarios.COMPOSER_SCENARIO
+    assert outcome["composer_move"]["target_root"] == "/srv/converted"
+
+
+@pytest.mark.parametrize("state_accepted", [False, True])
+def test_failed_composer_callback_survives_state_failure(monkeypatch, bound_controller, tmp_path, state_accepted):
+    from mcd_agent import api, instance_runtime, nginx_external, service_profiles, state_push
+
+    service, cfg, headers = bound_controller
+    monkeypatch.setattr(scenarios, "load_local_command_rules", lambda *_args, **_kwargs: [_composer_rules()])
     cfg.custom_cache_dir = str(tmp_path / "custom")
     monkeypatch.setattr(instance_runtime, "composer_php_binding",
                         lambda *_args, **_kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
     monkeypatch.setattr(scenarios, "_pinned_skeleton", lambda *_args: tmp_path / "verified-skeleton.tar.gz")
     monkeypatch.setattr(service_profiles, "fetch_service_profile", lambda *_args, **_kwargs: {"status": "ok"})
 
-    def convert(config, **_kwargs):
-        nginx_external.prepare_registered_vhost(config, "write_switched_vhost", {
-            "source_root": ROOT, "nginx_root": "/fixture/composer/docroot", "php_version": "8.5",
-            "site_available": "/fixture/vhost", "site_enabled": "/fixture/active",
-        }, service.credentials.registration())
+    def run_scenario(_job, *, config):
+        with pytest.raises(nginx_external.CustomSelectedTaskError) as error:
+            nginx_external.prepare_registered_vhost(config, "write_switched_vhost", {
+                "source_root": ROOT, "nginx_root": "/fixture/composer/docroot", "php_version": "8.5",
+                "site_available": "/fixture/vhost", "site_enabled": "/fixture/active",
+            }, service.credentials.registration())
+        return {"status": "failed", "terminal_receipt": {"status": "failed", "error_code": str(error.value)}}
 
-    monkeypatch.setattr(mautic_composer_move, "move_zip_to_composer", convert)
+    monkeypatch.setattr(scenario_command_runtime, "execute", run_scenario)
     operation_id = "move-handler-missing"
     body = _body(scenarios.COMPOSER, operation_id, target_version="7.2.3", php_minor="8.5",
                  skeleton_sha256=CATALOG_SHA, skeleton_size_bytes=100, confirm=True)

@@ -2926,7 +2926,9 @@ class MCCStatePusher:
             payload["agent_capabilities"] = [CAPABILITY, admin_user.RESET_CAPABILITY,
                                              *api_instance_scenarios.capabilities(self.cfg, registered)]
             if registered.get("catalog_credential"):
-                payload["agent_capabilities"].append(scenario_sync.REGISTERED_CAPABILITY)
+                payload["agent_capabilities"].extend((
+                    scenario_sync.REGISTERED_CAPABILITY, scenario_sync.REGISTERED_COMPOSER_CAPABILITY,
+                ))
             payload["api_capabilities"] = {
                 **api_mautic_queue.capability(self.cfg),
                 "plugin_operations": api_plugin_queue.capabilities(self.cfg, registered),

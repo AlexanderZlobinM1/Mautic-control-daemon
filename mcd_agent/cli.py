@@ -170,7 +170,7 @@ from mcd_agent.mode import (
 )
 from mcd_agent.nginx_external import (
     default_stub_operation, ensure_nginx_baseline, ensure_cloudflare_real_ip,
-    cloudflare_real_ip_state, nginx_baseline_satisfied, nginx_vhost_operation,
+    cloudflare_real_ip_state, nginx_baseline_satisfied, nginx_vhost_operation, prepare_registered_vhost,
 )
 from mcd_agent.plugins import (
     plugin_filesystem_component_preflight,
@@ -2325,7 +2325,9 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
 
     nginx_baseline = sub.add_parser("nginx-baseline", help="Manage nginx host baseline and Cloudflare client IP")
     nginx_baseline.add_argument("component", choices=["default-stub", "host", "cloudflare-real-ip", "migration-vhost", "composer-vhost"])
-    nginx_baseline.add_argument("op", choices=["status", "apply"], nargs="?", default="status")
+    nginx_baseline.add_argument("op", choices=["status", "prepare", "apply"], nargs="?", default="status")
+    nginx_baseline.add_argument("--config", default=default_cfg)
+    nginx_baseline.add_argument("--offline-only", action="store_true")
     nginx_baseline.add_argument("--json", action="store_true")
     nginx_baseline.add_argument("--cache-dir")
     nginx_baseline.add_argument("--operation-input", help="Public JSON parameters for a complete vhost operation")
@@ -3347,18 +3349,34 @@ def main() -> int:
         options = {"cache_dir": args.cache_dir} if args.cache_dir else {}
         if args.component in {"migration-vhost", "composer-vhost"}:
             try:
-                if args.op != "apply" or args.no_reload or args.profile:
+                if args.op not in {"prepare", "apply"} or args.no_reload or args.profile:
+                    raise ValueError("nginx_operation_input_invalid")
+                use_registered_cache = args.op == "prepare" or args.offline_only
+                if (use_registered_cache and args.cache_dir) or (args.op == "prepare" and args.offline_only):
                     raise ValueError("nginx_operation_input_invalid")
                 try:
                     parameters = json.loads(args.operation_input or "null")
                 except ValueError:
                     raise ValueError("nginx_operation_input_invalid") from None
                 operation = "write_nginx_vhost" if args.component == "migration-vhost" else "write_switched_vhost"
-                payload = {"status": "ok", **nginx_vhost_operation(operation, parameters, **options)}
-            except (ValueError, RuntimeError) as error:
+                if use_registered_cache:
+                    cfg = load_config(args.config, allow_recover_from_mcc=False)
+                    options.update(cfg=cfg, offline_only=args.offline_only)
+                if args.op == "prepare":
+                    registration = registration_for_state(cfg.state_db_path)
+                    if not registration:
+                        raise ValueError("nginx_registered_profile_transport_unavailable")
+                    prepare_registered_vhost(cfg, operation, parameters, registration)
+                    payload = {"status": "ok"}
+                else:
+                    payload = {"status": "ok", **nginx_vhost_operation(operation, parameters, **options)}
+            except (OSError, ValueError, RuntimeError) as error:
                 payload = {"status": "error", "reason": str(error)}
             print(json.dumps(payload, ensure_ascii=True, indent=2))
             return 0 if payload.get("status") == "ok" else 1
+        if args.op == "prepare" or args.offline_only:
+            print(json.dumps({"status": "error", "reason": "nginx_operation_input_invalid"}))
+            return 1
         if args.component == "default-stub":
             payload = default_stub_operation(apply=args.op == "apply", **options)
             successful = payload.get("status") in {"ok", "drift"}
