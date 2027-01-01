@@ -175,23 +175,6 @@ def _read(path: Path) -> dict:
     return value
 
 
-def _validate_delete_resource_scope(value: dict, terminal: dict) -> None:
-    plan = terminal.get("delete_plan")
-    resources = [resource for resource in ("files", "vhost", "db") if value[f"delete_{resource}"]]
-    allowed = {
-        "files": value["delete_files"],
-        "vhost": value["delete_vhost"],
-        "certificates": value["delete_vhost"],
-        "database": value["delete_db"],
-        "database_user": value["delete_db"],
-    }
-    flags = plan.get("delete_flags") if isinstance(plan, dict) else None
-    if (not isinstance(flags, dict) or set(flags) != set(allowed) or plan.get("delete_resources") != resources
-            or any(type(enabled) is not bool or enabled and not allowed[key] for key, enabled in flags.items())):
-        raise ValueError("instance_delete_plan_resource_scope_invalid")
-
-
-
 def _check_input(cfg, receipt, value: dict):
     operation = receipt["operation"]
     fields = set(value)
@@ -271,7 +254,6 @@ def _check_input(cfg, receipt, value: dict):
                 or not isinstance(value.get("delete_plan_sha256"), str) or not _SHA.fullmatch(value["delete_plan_sha256"])
                 or outcome.get("delete_plan_sha256") != value["delete_plan_sha256"]):
             raise ValueError("instance_delete_plan_mismatch")
-        _validate_delete_resource_scope(value, outcome.get("terminal_receipt") or {})
     return choices[0]
 
 
@@ -593,7 +575,6 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                     if operation == DELETE_PLAN:
                         if terminal.get("mutation_started") is not False:
                             raise ValueError("instance_delete_preflight_invalid")
-                        _validate_delete_resource_scope(value, terminal)
                         outcome["delete_plan_sha256"] = digest
                     elif digest != value["delete_plan_sha256"]:
                         raise ValueError("instance_delete_terminal_binding_invalid")

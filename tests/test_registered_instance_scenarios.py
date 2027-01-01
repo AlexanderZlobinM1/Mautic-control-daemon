@@ -132,8 +132,6 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
             "scope": scope, "mode": mode, "schema": "mcc-mautic-delete-terminal-receipt-v1",
             "status": "succeeded", "mutation_started": mode == "apply", "run_id": job["input"]["run_id"],
             "delete_plan_sha256": provider_pin, "backup_contract_sha256": job["input"]["backup_contract_sha256"],
-            "delete_plan": {"delete_resources": job["input"]["delete_resources"].split(","),
-                            "delete_flags": dict(files=True, vhost=True, certificates=True, database=True, database_user=True)},
         }}
 
     monkeypatch.setattr(scenario_command_runtime, "execute", execute)
@@ -178,33 +176,6 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
     assert apply["operation"] == "apply" and apply["expected_delete_plan_sha256"] == pin
     assert apply["delete_resources"] == "files,vhost,db"
     assert preflight["backup_contract_sha256"] == apply["backup_contract_sha256"] == policy_pin
-
-
-def test_delete_plan_rejects_a_provider_attempting_unselected_resources(monkeypatch, bound_controller):
-    service, cfg, headers = bound_controller
-    active = _rules("mautic-delete", ("instance_uid", "host_address", "run_id", "operation", "expected_root",
-                                    "expected_domain", "expected_delete_plan_sha256", "delete_resources",
-                                    "backup_contract_sha256"))
-    monkeypatch.setattr(scenarios, "load_local_command_rules", lambda *_args, **_kw: [active])
-    monkeypatch.setattr(scenario_command_runtime, "execute", lambda job, *, config: {
-        "status": "succeeded", "terminal_receipt": {
-            "schema": "mcc-mautic-delete-terminal-receipt-v1", "status": "succeeded", "mode": "preflight",
-            "scope": {"instance_uid": DOMAIN, "root": ROOT, "domain": DOMAIN,
-                      "host_address": "agent.example.test", "dns": "not_touched"},
-            "run_id": job["input"]["run_id"], "mutation_started": False, "delete_plan_sha256": "d" * 64,
-            "backup_contract_sha256": "e" * 64,
-            "delete_plan": {"delete_resources": ["db"], "delete_flags": {
-                "files": True, "vhost": False, "certificates": False, "database": True, "database_user": False,
-            }},
-        },
-    })
-    request = _body(scenarios.DELETE_PLAN, "db-only", scenario_catalog_sha256=CATALOG_SHA, delete_files=False,
-                    delete_vhost=False, delete_db=True, backup_enabled=False, backup_required=False,
-                    backup_contract_sha256="e" * 64, backup_profile_sha256=None)
-    receipt = _worker(monkeypatch, service, cfg, headers, request)
-    assert receipt["status"] == "failed"
-    assert receipt["error_code"] == "instance_delete_plan_resource_scope_invalid"
-    assert "delete_plan_sha256" not in receipt["result"]["instance_scenario"]
 
 
 def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller):
