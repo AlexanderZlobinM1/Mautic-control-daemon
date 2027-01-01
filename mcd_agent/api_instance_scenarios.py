@@ -91,7 +91,7 @@ def capabilities(cfg, registration) -> list[str]:
     return result
 
 
-def composer_move_preflight(install, version: str) -> dict:
+def composer_move_preflight(install, version: str, *, nginx_files=None) -> dict:
     from mcd_agent.instance_runtime import composer_php_binding
 
     result = {"status": "unavailable", "root": install.root, "domain": install.primary_domain or "",
@@ -101,7 +101,7 @@ def composer_move_preflight(install, version: str) -> dict:
     if not isinstance(version, str) or not _VERSION.fullmatch(version):
         return {**result, "reason": "composer_move_source_version_unavailable"}
     try:
-        version_php, _, _ = composer_php_binding(install)
+        version_php, _, _ = composer_php_binding(install, nginx_files=nginx_files)
     except ValueError as exc:
         return {**result, "reason": str(exc)}
     return {**result, "status": "observed", "php_minor": version_php, "reason": None}

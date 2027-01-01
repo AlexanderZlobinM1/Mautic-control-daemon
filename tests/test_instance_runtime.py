@@ -525,6 +525,7 @@ def test_composer_php_binding_exact_server_and_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "NGINX_SITES_ENABLED", enabled)
     monkeypatch.setattr(runtime, "_running_shared_fpm", lambda endpoint: endpoint.endswith("php8.5-fpm.sock"))
     monkeypatch.setattr(runtime.shutil, "which", lambda binary: "/usr/bin/" + binary)
+    monkeypatch.setattr(runtime, "composer_nginx_files", lambda: {vhost: vhost.read_text()})
     vhost.write_text(site.replace("ROOT", str(source)))
     assert runtime.composer_php_binding(inst) == ("8.5", vhost, vhost)
 
@@ -535,6 +536,12 @@ def test_composer_php_binding_exact_server_and_endpoint(tmp_path, monkeypatch):
     vhost.write_text(site.replace("ROOT", str(source)).replace("8.5-fpm.sock", "8.5-fpm-mcd-custom.sock"))
     with pytest.raises(ValueError, match="composer_move_php_endpoint_unsupported"):
         runtime.composer_php_binding(inst)
+
+    vhost.write_text(site.replace("ROOT", str(source)))
+    conflicting_file = tmp_path / "conf.d.cfg"
+    conflicting_text = site.replace("ROOT", str(source)).replace("8.5-fpm.sock", "8.4-fpm.sock")
+    with pytest.raises(ValueError, match="composer_move_php_binding_ambiguous"):
+        runtime.composer_php_binding(inst, nginx_files={vhost: vhost.read_text(), conflicting_file: conflicting_text})
 
     second = site.replace("8.5-fpm.sock", "8.4-fpm.sock")
     vhost.write_text((site + second).replace("ROOT", str(source)))

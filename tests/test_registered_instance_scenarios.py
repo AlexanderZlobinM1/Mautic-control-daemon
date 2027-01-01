@@ -175,7 +175,7 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
 
     service, cfg, headers = bound_controller
     monkeypatch.setattr(instance_runtime, "composer_php_binding",
-                        lambda install: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
+                        lambda install, **kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
     assert scenarios.COMPOSER_PHP_CAPABILITY in scenarios.capabilities(cfg, service.credentials.registration())
     contents = b"disposable composer skeleton"
     digest = sha256(contents).hexdigest()

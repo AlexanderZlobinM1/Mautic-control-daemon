@@ -166,7 +166,48 @@ def _running_shared_fpm(endpoint: str) -> bool:
     return False
 
 
-def composer_php_binding(inst: MauticInstall) -> tuple[str, Path, Path]:
+def composer_nginx_files() -> dict[Path, str]:
+    """Read the configuration Nginx can load, including files outside sites-enabled."""
+    try:
+        result = _run(["nginx", "-T"], timeout_sec=10)
+        if result.returncode:
+            return {}
+        paths = re.findall(r"^# configuration file (/[^\n]+):$", result.stdout, re.MULTILINE)
+        return {Path(path).resolve(strict=True): Path(path).read_text(encoding="utf-8") for path in paths}
+    except (OSError, RuntimeError, UnicodeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def _composer_includes_preserve_routing(text: str, nginx_files: dict[Path, str]) -> bool:
+    from mcd_agent.instance_delete import _nginx_directives
+
+    allowed_includes = {
+        "fastcgi_params", "fastcgi.conf", "snippets/fastcgi-php.conf",
+        "/etc/nginx/fastcgi_params", "/etc/nginx/fastcgi.conf",
+        "/etc/nginx/snippets/fastcgi-php.conf", "/etc/letsencrypt/options-ssl-nginx.conf",
+    }
+    remaining = _nginx_directives(text, "include")
+    checked = set()
+    while remaining:
+        values = remaining.pop()
+        if len(values) != 1 or values[0] not in allowed_includes:
+            return False
+        path = (Path("/etc/nginx") / values[0]).resolve()
+        if path in checked:
+            continue
+        checked.add(path)
+        content = nginx_files.get(path)
+        if content is None or any(
+            _nginx_directives(content, name) for name in ("server_name", "root", "alias", "fastcgi_pass")
+        ):
+            return False
+        remaining.extend(_nginx_directives(content, "include"))
+    return True
+
+
+def composer_php_binding(
+    inst: MauticInstall, *, nginx_files: dict[Path, str] | None = None,
+) -> tuple[str, Path, Path]:
     """Resolve the one active, movable ZIP vhost and its shared FPM endpoint."""
     from mcd_agent.form_embed import _server_blocks
     from mcd_agent.instance_delete import _nginx_directives
@@ -174,16 +215,12 @@ def composer_php_binding(inst: MauticInstall) -> tuple[str, Path, Path]:
     domain = str(inst.primary_domain or "").lower().rstrip(".")
     root = Path(inst.root)
     matches = set()
-    allowed_includes = {
-        "fastcgi_params", "fastcgi.conf", "snippets/fastcgi-php.conf",
-        "/etc/nginx/fastcgi_params", "/etc/nginx/fastcgi.conf",
-        "/etc/nginx/snippets/fastcgi-php.conf", "/etc/letsencrypt/options-ssl-nginx.conf",
-    }
     try:
         if not domain or not root.is_absolute() or root.resolve(strict=True) != root:
             raise ValueError("composer_move_php_binding_unavailable")
-        for path in _active_nginx_files():
-            text = path.read_text(encoding="utf-8")
+        if nginx_files is None:
+            nginx_files = composer_nginx_files()
+        for path, text in nginx_files.items():
             if not any(domain in [name.lower().rstrip(".") for name in values]
                        for values in _nginx_directives(text, "server_name")):
                 continue
@@ -194,12 +231,16 @@ def composer_php_binding(inst: MauticInstall) -> tuple[str, Path, Path]:
                          for name in values}
                 roots = _nginx_directives(block, "root")
                 passes = _nginx_directives(block, "fastcgi_pass")
-                if not roots and not passes and _nginx_directives(block, "return") and not _nginx_directives(block, "include"):
+                if (
+                    not roots and not passes and _nginx_directives(block, "return")
+                    and not _nginx_directives(block, "include")
+                ):
                     continue
                 if domain not in names or not roots or any(values != [str(root)] for values in roots):
                     raise ValueError("composer_move_php_binding_ambiguous")
-                if any(len(values) != 1 or values[0] not in allowed_includes
-                       for values in _nginx_directives(block, "include")):
+                if not _composer_includes_preserve_routing(block, nginx_files):
+                    raise ValueError("composer_move_php_endpoint_unsupported")
+                if _nginx_directives(block, "alias"):
                     raise ValueError("composer_move_php_endpoint_unsupported")
                 if any(len(values) != 1 for values in passes):
                     raise ValueError("composer_move_php_endpoint_unsupported")

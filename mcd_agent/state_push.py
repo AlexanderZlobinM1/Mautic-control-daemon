@@ -2726,8 +2726,10 @@ class MCCStatePusher:
         from mcd_agent.mautic_release_authorization import runtime_capabilities as release_capabilities
         from mcd_agent.mautic_upgrade_release import READINESS_KEY, observe_database, transition_facts, transition_sources
         from mcd_agent.api_instance_scenarios import composer_move_preflight
+        from mcd_agent.instance_runtime import composer_nginx_files
         from mcd_agent.operation_support_providers import scenario_operations
         scenarios = scenario_operations(self.cfg)
+        nginx_files = None
         mcc_host_name = str(identity.get("effective_mcc_host_name") or "")
         db_observation_sources = transition_sources(scenarios) if getattr(self, "runtime_store", None) is not None else set()
         transition_placements = []
@@ -2818,7 +2820,11 @@ class MCCStatePusher:
             if registered is not None:
                 instance_payload["operation_support"] = reported_support(self.cfg, i, scenarios=scenarios)
                 if registered.get("catalog_credential") and install_type == "zip":
-                    instance_payload["composer_move_preflight"] = composer_move_preflight(i, mautic_version)
+                    if nginx_files is None:
+                        nginx_files = composer_nginx_files()
+                    instance_payload["composer_move_preflight"] = composer_move_preflight(
+                        i, mautic_version, nginx_files=nginx_files,
+                    )
             if isinstance(patch_observation, dict):
                 instance_payload["patch_inventory"] = patch_observation
             if (".".join(str(mautic_version).split(".")[:2]), install_type) in db_observation_sources:
