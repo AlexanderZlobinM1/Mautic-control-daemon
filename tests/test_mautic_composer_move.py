@@ -221,6 +221,7 @@ class ComposerMoveHelpersTest(unittest.TestCase):
 
             if registered:
                 options["skeleton_archive"] = archive
+                options["registered_php_minor"] = "8.5"
 
             def fake_download(_url, _token, output):
                 Path(output).write_bytes(archive.read_bytes())
@@ -233,7 +234,8 @@ class ComposerMoveHelpersTest(unittest.TestCase):
                 patch.object(mautic_composer_move, "COMPOSER_ROOT", base),
                 patch.object(mautic_composer_move, "_find_site", return_value=(base / "site.conf", None)),
                 patch.object(mautic_composer_move, "_preflight", return_value=[]),
-                patch("mcd_agent.discovery._parse_nginx_vhosts", return_value=[(str(source), [domain])]),
+                patch("mcd_agent.instance_runtime.composer_php_binding",
+                      return_value=("8.5", base / "site.conf", None)),
                 patch("mcd_agent.nginx_external.prepare_registered_vhost",
                       side_effect=RuntimeError("nginx_registered_selected_task_unavailable") if nginx_unavailable else None),
                 patch.object(mautic_composer_move, "_artifact_url", return_value="https://example.test/skeleton"),

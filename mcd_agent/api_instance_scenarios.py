@@ -32,6 +32,7 @@ UPGRADE = "mautic-upgrade"
 DELETE_PLAN = "instance-delete-plan"
 DELETE = "instance-delete"
 COMPOSER = "composer-move"
+COMPOSER_PHP_CAPABILITY = "registered-composer-move-php-v1"
 TASK_TYPE = "registered_instance_scenario"
 CAPABILITIES = {
     UPGRADE: "registered-mautic-upgrade-v1",
@@ -83,7 +84,27 @@ def _records(records, operation):
 
 
 def capabilities(cfg, registration) -> list[str]:
-    return [CAPABILITIES[operation] for operation in available_operations(cfg, registration)]
+    operations = available_operations(cfg, registration)
+    result = [CAPABILITIES[operation] for operation in operations]
+    if COMPOSER in operations:
+        result.append(COMPOSER_PHP_CAPABILITY)
+    return result
+
+
+def composer_move_preflight(install, version: str) -> dict:
+    from mcd_agent.instance_runtime import composer_php_binding
+
+    result = {"status": "unavailable", "root": install.root, "domain": install.primary_domain or "",
+              "mautic_version": version or "", "php_minor": None, "reason": "composer_move_source_unsupported"}
+    if install.install_type != "zip" or install.runtime != "host" or install.mautic_major not in (6, 7):
+        return result
+    if not isinstance(version, str) or not _VERSION.fullmatch(version):
+        return {**result, "reason": "composer_move_source_version_unavailable"}
+    try:
+        version_php, _, _ = composer_php_binding(install)
+    except ValueError as exc:
+        return {**result, "reason": str(exc)}
+    return {**result, "status": "observed", "php_minor": version_php, "reason": None}
 
 
 def available_operations(cfg, registration) -> list[str]:
@@ -154,16 +175,19 @@ def _check_input(cfg, receipt, value: dict):
             or install.primary_domain != value["expected_domain"] or not install.primary_domain):
         raise ValueError("instance_scenario_binding_changed")
     if operation == COMPOSER:
-        from mcd_agent.mautic_composer_move import _php_version_for_major
-
         target, digest, size = value["target_version"], value["skeleton_sha256"], value["skeleton_size_bytes"]
         if (value["confirm"] is not True or install.install_type != "zip" or install.runtime != "host"
-                or install.mautic_major not in (6, 7) or value["php_minor"] != _php_version_for_major(install.mautic_major)
+                or install.mautic_major not in (6, 7)
                 or not isinstance(target, str) or not _VERSION.fullmatch(target)
                 or target != cached_local_context(install)["source_version"]
                 or not isinstance(digest, str) or not _SHA.fullmatch(digest)
                 or type(size) is not int or size <= 0):
             raise ValueError("composer_move_binding_invalid")
+        preflight = composer_move_preflight(install, target)
+        if preflight["status"] != "observed":
+            raise ValueError(preflight["reason"])
+        if value["php_minor"] != preflight["php_minor"]:
+            raise ValueError("composer_move_php_minor_mismatch")
         return install
     catalog = value["scenario_catalog_sha256"]
     if not isinstance(catalog, str) or not _SHA.fullmatch(catalog):
@@ -374,10 +398,11 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                 record = _check_input(cfg, job, value)
                 moved = move_zip_to_composer(cfg, root=record.root, domain=record.primary_domain,
                                              mautic_major=record.mautic_major, yes=True, skeleton_archive=archive,
-                                             registered_install=record, registration=current)
+                                             registered_install=record, registration=current, registered_php_minor=value["php_minor"])
                 outcome.update(status="succeeded", composer_move={
                     "source_root": moved["source_root"], "target_root": moved["target_root"],
                     "skeleton_sha256": value["skeleton_sha256"], "mautic_version": value["target_version"],
+                    "php_minor": value["php_minor"],
                 })
                 _write(_path(cfg, operation_id, "result"), outcome)
                 guard.close()

@@ -480,12 +480,12 @@ def _preflight(plan: ComposerMovePlan) -> list[str]:
     return problems
 
 
-def _composer_target_healthcheck(plan: ComposerMovePlan) -> list[str]:
+def _composer_target_healthcheck(plan: ComposerMovePlan, *, php_binary: str = "php") -> list[str]:
     console = plan.target_root / "bin" / "console"
     if not console.exists():
         raise RuntimeError(f"Composer target console was not found: {console}")
     rc, output = _run(
-        ["sudo", "-u", "www-data", "php", str(console), "--version"],
+        ["sudo", "-u", "www-data", php_binary, str(console), "--version"],
         timeout_sec=600,
     )
     if rc != 0:
@@ -503,6 +503,7 @@ def move_zip_to_composer(
     skeleton_archive: Path | None = None,
     registered_install: MauticInstall | None = None,
     registration: dict | None = None,
+    registered_php_minor: str | None = None,
 ) -> dict[str, Any]:
     if not yes:
         raise RuntimeError("--yes is required")
@@ -513,12 +514,18 @@ def move_zip_to_composer(
         raise RuntimeError("composer_move_source_binding_changed")
     d = _domain(domain)
     image_ref = _image_ref_for_major(int(mautic_major or 0))
-    php_version = _php_version_for_major(int(mautic_major or 0))
     target_root = _target_root(d)
-    site_available, site_enabled = _find_site(d, source_root)
+    if registered_install is not None:
+        from mcd_agent.instance_runtime import composer_php_binding
+
+        php_version, site_available, site_enabled = composer_php_binding(registered_install)
+        if php_version != registered_php_minor:
+            raise RuntimeError("composer_move_php_minor_mismatch")
+    else:
+        php_version = _php_version_for_major(int(mautic_major or 0))
+        site_available, site_enabled = _find_site(d, source_root)
     instance_state = None
     if registered_install is not None:
-        from mcd_agent.discovery import _parse_nginx_vhosts
         from mcd_agent.instance_identity import read_instance_identity, read_instance_state, validate_instance_code
         from mcd_agent.instance_uid import build_domain_uid
 
@@ -539,9 +546,6 @@ def move_zip_to_composer(
                 or instance_state and (instance_state["instance_uid"] != uid or instance_state["instance_code"] != (code or "")
                                        or instance_state["primary_domain"] != d)):
             raise RuntimeError("composer_move_source_binding_changed")
-        observed = _parse_nginx_vhosts(site_available)
-        if not any(path == str(source_root) and d in domains for path, domains in observed):
-            raise RuntimeError("composer_move_vhost_binding_changed")
     plan = ComposerMovePlan(
         source_root=source_root,
         target_root=target_root,
@@ -563,6 +567,8 @@ def move_zip_to_composer(
         from mcd_agent.nginx_external import prepare_registered_vhost, switched_vhost_parameters
 
         prepare_registered_vhost(cfg, "write_switched_vhost", switched_vhost_parameters(plan), registration or {})
+        if composer_php_binding(registered_install) != (php_version, site_available, site_enabled):
+            raise RuntimeError("composer_move_php_binding_changed")
 
     target_archive: Path | None = None
     source_archive: Path | None = None
@@ -612,7 +618,9 @@ def move_zip_to_composer(
                                          ownership_confirmed=instance_state["ownership_confirmed"],
                                          cluster_id=instance_state["cluster_id"])
             print("Checking Composer target health")
-            healthcheck = _composer_target_healthcheck(plan)
+            healthcheck = _composer_target_healthcheck(
+                plan, **({"php_binary": f"php{plan.php_version}"} if registered_install is not None else {}),
+            )
             print("Migrating crontabs to Composer root")
             cron_migration = _migrate_composer_move_crontabs(plan, int(mautic_major or 0))
             print("Switching nginx vhost")

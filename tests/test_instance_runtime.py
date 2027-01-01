@@ -502,3 +502,41 @@ server {{
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_composer_php_binding_exact_server_and_endpoint(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import pytest
+    from mcd_agent import instance_runtime as runtime
+
+    source = tmp_path / "zip"
+    source.mkdir()
+    enabled = tmp_path / "enabled"
+    enabled.mkdir()
+    vhost = enabled / "fixture.conf"
+    site = """server {
+    server_name zip.fixture.test;
+    root ROOT;
+    location ~ \\.php$ { fastcgi_pass unix:/run/php/php8.5-fpm.sock; }
+}
+"""
+    inst = SimpleNamespace(root=str(source), primary_domain="zip.fixture.test")
+    monkeypatch.setattr(runtime, "NGINX_SITES_ENABLED", enabled)
+    monkeypatch.setattr(runtime, "_running_shared_fpm", lambda endpoint: endpoint.endswith("php8.5-fpm.sock"))
+    monkeypatch.setattr(runtime.shutil, "which", lambda binary: "/usr/bin/" + binary)
+    vhost.write_text(site.replace("ROOT", str(source)))
+    assert runtime.composer_php_binding(inst) == ("8.5", vhost, vhost)
+
+    vhost.write_text(site.replace("ROOT", "/var/www/wrong"))
+    with pytest.raises(ValueError, match="composer_move_php_binding_ambiguous"):
+        runtime.composer_php_binding(inst)
+
+    vhost.write_text(site.replace("ROOT", str(source)).replace("8.5-fpm.sock", "8.5-fpm-mcd-custom.sock"))
+    with pytest.raises(ValueError, match="composer_move_php_endpoint_unsupported"):
+        runtime.composer_php_binding(inst)
+
+    second = site.replace("8.5-fpm.sock", "8.4-fpm.sock")
+    vhost.write_text((site + second).replace("ROOT", str(source)))
+    with pytest.raises(ValueError, match="composer_move_php_binding_ambiguous"):
+        runtime.composer_php_binding(inst)

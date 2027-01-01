@@ -150,6 +150,81 @@ def _has_generic_fastcgi_socket(text: str) -> bool:
     return bool(_FASTCGI_GENERIC_RE.search(text))
 
 
+def _running_shared_fpm(endpoint: str) -> bool:
+    path = Path(endpoint.removeprefix("unix:"))
+    try:
+        socket = path.resolve(strict=True)
+        if socket.name != path.name or not socket.is_socket():
+            return False
+        for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+            fields = line.split(maxsplit=7)
+            if len(fields) == 8 and fields[3] == "00010000" and fields[4] == "0001":
+                if fields[7].startswith("/") and Path(fields[7]).resolve() == socket:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def composer_php_binding(inst: MauticInstall) -> tuple[str, Path, Path]:
+    """Resolve the one active, movable ZIP vhost and its shared FPM endpoint."""
+    from mcd_agent.form_embed import _server_blocks
+    from mcd_agent.instance_delete import _nginx_directives
+
+    domain = str(inst.primary_domain or "").lower().rstrip(".")
+    root = Path(inst.root)
+    matches = set()
+    allowed_includes = {
+        "fastcgi_params", "fastcgi.conf", "snippets/fastcgi-php.conf",
+        "/etc/nginx/fastcgi_params", "/etc/nginx/fastcgi.conf",
+        "/etc/nginx/snippets/fastcgi-php.conf", "/etc/letsencrypt/options-ssl-nginx.conf",
+    }
+    try:
+        if not domain or not root.is_absolute() or root.resolve(strict=True) != root:
+            raise ValueError("composer_move_php_binding_unavailable")
+        for path in _active_nginx_files():
+            text = path.read_text(encoding="utf-8")
+            if not any(domain in [name.lower().rstrip(".") for name in values]
+                       for values in _nginx_directives(text, "server_name")):
+                continue
+            endpoints = set()
+            for start, end in _server_blocks(text):
+                block = text[start:end]
+                names = {name.lower().rstrip(".") for values in _nginx_directives(block, "server_name")
+                         for name in values}
+                roots = _nginx_directives(block, "root")
+                passes = _nginx_directives(block, "fastcgi_pass")
+                if not roots and not passes and _nginx_directives(block, "return") and not _nginx_directives(block, "include"):
+                    continue
+                if domain not in names or not roots or any(values != [str(root)] for values in roots):
+                    raise ValueError("composer_move_php_binding_ambiguous")
+                if any(len(values) != 1 or values[0] not in allowed_includes
+                       for values in _nginx_directives(block, "include")):
+                    raise ValueError("composer_move_php_endpoint_unsupported")
+                if any(len(values) != 1 for values in passes):
+                    raise ValueError("composer_move_php_endpoint_unsupported")
+                endpoints.update(values[0] for values in passes)
+            for endpoint in endpoints:
+                matches.add((path, endpoint))
+        if not matches:
+            raise ValueError("composer_move_php_binding_unavailable")
+        if len(matches) != 1:
+            raise ValueError("composer_move_php_binding_ambiguous")
+        path, endpoint = matches.pop()
+        match = _FASTCGI_SHARED_RE.fullmatch(f"fastcgi_pass {endpoint};")
+        if not match:
+            raise ValueError("composer_move_php_endpoint_unsupported")
+        version = match["version"]
+        if not _running_shared_fpm(endpoint) or not shutil.which(f"php{version}"):
+            raise ValueError("composer_move_php_runtime_unavailable")
+        links = [entry for entry in NGINX_SITES_ENABLED.iterdir() if entry.resolve() == path]
+        if len(links) != 1:
+            raise ValueError("composer_move_php_binding_ambiguous")
+        return version, path, links[0]
+    except (OSError, RuntimeError, UnicodeError) as exc:
+        raise ValueError("composer_move_php_binding_unavailable") from exc
+
+
 def _single_active_shared_php_version() -> str | None:
     versions: set[str] = set()
     run_php = Path("/run/php")

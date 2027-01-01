@@ -171,14 +171,17 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
 
 
 def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller):
-    from mcd_agent import mautic_composer_move, state_push
+    from mcd_agent import instance_runtime, mautic_composer_move, state_push
 
     service, cfg, headers = bound_controller
+    monkeypatch.setattr(instance_runtime, "composer_php_binding",
+                        lambda install: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
+    assert scenarios.COMPOSER_PHP_CAPABILITY in scenarios.capabilities(cfg, service.credentials.registration())
     contents = b"disposable composer skeleton"
     digest = sha256(contents).hexdigest()
-    base = "https://mcc.example.test/api/v1/agent/mautic-skeletons/7.2.3/8.4"
+    base = "https://mcc.example.test/api/v1/agent/mautic-skeletons/7.2.3/8.5"
     metadata = dict(component_kind="composer", webroot="docroot", ready=True, mautic_version="7.2.3",
-                    build_php="8.4", runtime_php="8.4", runtime_match="exact_build_php_minor",
+                    build_php="8.5", runtime_php="8.5", runtime_match="exact_build_php_minor",
                     artifact=dict(download_url=f"{base}/artifact/{digest}", sha256=digest, size_bytes=len(contents)))
     reads = []
 
@@ -187,9 +190,10 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
         reads.append(req.full_url)
         return BytesIO(json.dumps(metadata).encode() if req.full_url == base else contents)
 
-    def convert(config, *, root, domain, mautic_major, yes, skeleton_archive, registered_install, registration):
+    def convert(config, *, root, domain, mautic_major, yes, skeleton_archive, registered_install, registration, registered_php_minor):
         assert config is cfg and (root, domain, mautic_major, yes) == (ROOT, DOMAIN, 7, True)
         assert registered_install.instance_uid == DOMAIN
+        assert registered_php_minor == "8.5"
         assert registration["catalog_credential"] == "fixture-catalog"
         assert skeleton_archive.read_bytes() == contents
         return {"source_root": root, "target_root": "/var/www/disposable-composer/public_html"}
@@ -197,9 +201,15 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
     monkeypatch.setattr(scenarios.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
     monkeypatch.setattr(mautic_composer_move, "move_zip_to_composer", convert)
     monkeypatch.setattr(state_push, "push_state_now", lambda cfg: (True, "fixture"))
-    kwargs = dict(target_version="7.2.3", php_minor="8.4", skeleton_sha256=digest, skeleton_size_bytes=len(contents), confirm=True)
+    kwargs = dict(target_version="7.2.3", php_minor="8.5", skeleton_sha256=digest, skeleton_size_bytes=len(contents), confirm=True)
+    status, rejected = service.operation(
+        _body(scenarios.COMPOSER, "move-wrong-php", **{**kwargs, "php_minor": "8.4"}), headers,
+    )
+    assert status == 422 and rejected["error_code"] == "composer_move_php_minor_mismatch"
+    assert reads == []
     receipt = _worker(monkeypatch, service, cfg, headers, _body(scenarios.COMPOSER, "move-1", **kwargs))
     assert receipt["status"] == "succeeded"
+    assert receipt["result"]["instance_scenario"]["composer_move"]["php_minor"] == "8.5"
     assert receipt["result"]["instance_scenario"]["composer_move"]["skeleton_sha256"] == digest
     assert reads == [base, f"{base}/artifact/{digest}"]
     assert scenarios._pinned_skeleton(cfg, kwargs, service.credentials.registration()).read_bytes() == contents
