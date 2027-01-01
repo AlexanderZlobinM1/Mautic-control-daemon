@@ -538,6 +538,40 @@ def test_composer_php_binding_exact_server_and_endpoint(tmp_path, monkeypatch):
         runtime.composer_php_binding(inst)
 
     vhost.write_text(site.replace("ROOT", str(source)))
+    hardening = Path("/etc/nginx/snippets/mcd-mautic-hardening.conf").resolve()
+    headers = Path("/etc/nginx/snippets/security-headers.conf").resolve()
+    fastcgi = Path("/etc/nginx/snippets/fastcgi-php.conf").resolve()
+    params = Path("/etc/nginx/fastcgi_params").resolve()
+    available = tmp_path / "fixture.conf"
+    vhost.unlink()
+    vhost.symlink_to(available)
+    redirect = """server {
+    server_name zip.fixture.test;
+    include /etc/nginx/snippets/mcd-mautic-hardening.conf;
+    return 301 https://$host$request_uri;
+}
+"""
+    app = site.replace("ROOT", str(source)).replace(
+        "fastcgi_pass unix:/run/",
+        "include /etc/nginx/snippets/security-headers.conf; "
+        "include snippets/fastcgi-php.conf; fastcgi_pass unix:/var/run/",
+    )
+    available.write_text(redirect + app)
+    nginx_files = {
+        available: available.read_text(),
+        hardening: "location ~ /\\. { deny all; }",
+        headers: "add_header X-Content-Type-Options nosniff;",
+        fastcgi: "include fastcgi_params;",
+        params: "fastcgi_param QUERY_STRING $query_string;",
+    }
+    assert runtime.composer_php_binding(inst, nginx_files=nginx_files) == ("8.5", available, vhost)
+
+    nginx_files[headers] = "root /var/www/other;"
+    with pytest.raises(ValueError, match="composer_move_php_endpoint_unsupported"):
+        runtime.composer_php_binding(inst, nginx_files=nginx_files)
+
+    vhost.unlink()
+    vhost.write_text(site.replace("ROOT", str(source)))
     conflicting_file = tmp_path / "conf.d.cfg"
     conflicting_text = site.replace("ROOT", str(source)).replace("8.5-fpm.sock", "8.4-fpm.sock")
     with pytest.raises(ValueError, match="composer_move_php_binding_ambiguous"):

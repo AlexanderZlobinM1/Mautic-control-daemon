@@ -185,6 +185,8 @@ def _composer_includes_preserve_routing(text: str, nginx_files: dict[Path, str])
         "fastcgi_params", "fastcgi.conf", "snippets/fastcgi-php.conf",
         "/etc/nginx/fastcgi_params", "/etc/nginx/fastcgi.conf",
         "/etc/nginx/snippets/fastcgi-php.conf", "/etc/letsencrypt/options-ssl-nginx.conf",
+        "snippets/mcd-mautic-hardening.conf", "snippets/security-headers.conf",
+        "/etc/nginx/snippets/mcd-mautic-hardening.conf", "/etc/nginx/snippets/security-headers.conf",
     }
     remaining = _nginx_directives(text, "include")
     checked = set()
@@ -198,7 +200,8 @@ def _composer_includes_preserve_routing(text: str, nginx_files: dict[Path, str])
         checked.add(path)
         content = nginx_files.get(path)
         if content is None or any(
-            _nginx_directives(content, name) for name in ("server_name", "root", "alias", "fastcgi_pass")
+            _nginx_directives(content, name)
+            for name in ("server_name", "root", "alias", "fastcgi_pass", "proxy_pass", "uwsgi_pass", "scgi_pass")
         ):
             return False
         remaining.extend(_nginx_directives(content, "include"))
@@ -231,15 +234,15 @@ def composer_php_binding(
                          for name in values}
                 roots = _nginx_directives(block, "root")
                 passes = _nginx_directives(block, "fastcgi_pass")
-                if (
-                    not roots and not passes and _nginx_directives(block, "return")
-                    and not _nginx_directives(block, "include")
-                ):
-                    continue
-                if domain not in names or not roots or any(values != [str(root)] for values in roots):
+                if domain not in names:
+                    # The external writer switches the selected file as a whole.
                     raise ValueError("composer_move_php_binding_ambiguous")
                 if not _composer_includes_preserve_routing(block, nginx_files):
                     raise ValueError("composer_move_php_endpoint_unsupported")
+                if not roots and not passes and _nginx_directives(block, "return"):
+                    continue
+                if not roots or any(values != [str(root)] for values in roots):
+                    raise ValueError("composer_move_php_binding_ambiguous")
                 if _nginx_directives(block, "alias"):
                     raise ValueError("composer_move_php_endpoint_unsupported")
                 if any(len(values) != 1 for values in passes):
