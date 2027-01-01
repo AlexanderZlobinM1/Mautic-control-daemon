@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -530,13 +531,16 @@ class APIReceiptStore:
         if ack.exists():
             return
         ack.with_suffix(".attempt").touch(mode=0o600)
-        delivered, _message = post_registration_message(
+        delivered, message = post_registration_message(
             registration, f"{API_PREFIX}/receipts/{operation_id}",
             receipt,
             timeout=5,
         )
         if delivered:
             ack.touch(mode=0o600)
+        else:
+            logging.warning("MCD terminal receipt delivery failed (operation_id=%s result=%s)",
+                            operation_id, message)
 
     def observe_queue(self, receipt: dict[str, Any]) -> dict[str, Any]:
         operation = receipt.get("operation")
@@ -647,7 +651,11 @@ class APIReceiptStore:
                 continue
             if (isinstance(receipt, dict) and receipt.get("generation") == registration["generation"]
                     and receipt.get("host_uid") == registration["host_uid"]):
-                receipt = self.observe_queue(receipt)
+                try:
+                    receipt = self.observe_queue(receipt)
+                except (OSError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
+                    logging.warning("MCD terminal receipt readback failed (type=%s)", type(exc).__name__)
+                    continue
                 if receipt.get("status") in {"succeeded", "failed", "cancelled", "blocked"}:
                     self.deliver(registration, receipt)
                     # Bound network work per regular push.

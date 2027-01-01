@@ -222,6 +222,61 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
     assert reads[-1] == base
 
 
+def test_failed_composer_callback_survives_local_state_ack_failure(monkeypatch, bound_controller, tmp_path):
+    from mcd_agent import api, instance_runtime, mautic_composer_move, nginx_external, service_profiles, state_push
+
+    service, cfg, headers = bound_controller
+    cfg.custom_cache_dir = str(tmp_path / "custom")
+    monkeypatch.setattr(instance_runtime, "composer_php_binding",
+                        lambda *_args, **_kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
+    monkeypatch.setattr(scenarios, "_pinned_skeleton", lambda *_args: tmp_path / "verified-skeleton.tar.gz")
+    monkeypatch.setattr(service_profiles, "fetch_service_profile", lambda *_args, **_kwargs: {"status": "ok"})
+
+    def convert(config, **_kwargs):
+        nginx_external.prepare_registered_vhost(config, "write_switched_vhost", {
+            "source_root": ROOT, "nginx_root": "/fixture/composer/docroot", "php_version": "8.5",
+            "site_available": "/fixture/vhost", "site_enabled": "/fixture/active",
+        }, service.credentials.registration())
+
+    monkeypatch.setattr(mautic_composer_move, "move_zip_to_composer", convert)
+    operation_id = "move-handler-missing"
+    body = _body(scenarios.COMPOSER, operation_id, target_version="7.2.3", php_minor="8.5",
+                 skeleton_sha256=CATALOG_SHA, skeleton_size_bytes=100, confirm=True)
+    assert service.operation(body, headers)[0] == 202
+    with closing(HybridTaskStore(cfg.state_db_path, cfg)) as store:
+        row, = store.pending_manual_requests(apt_jobs.host_task_root(cfg.state_db_path))
+        store.mark_manual_request_launched(row["id"], "fixture")
+        outcome = scenarios.execute(cfg, operation_id, 5, service.credentials.registration())
+        assert outcome["reason"] == "nginx_registered_handler_not_selected"
+        store.finish_manual_request(row["id"], "failed")
+    assert service.receipts.get(operation_id)["status"] == "accepted"
+
+    events = []
+
+    def post(registration, path, payload, *, timeout):
+        assert registration["state_credential"] == "fixture-state"
+        events.append(path)
+        if path.endswith(operation_id):
+            assert payload["status"] == "failed"
+            assert payload["started_at"] and payload["completed_at"]
+            assert payload["error_code"] == "nginx_registered_handler_not_selected"
+        return True, "http_200"
+
+    def acknowledge(*_args):
+        raise OSError("fixture: local plugin inventory unavailable")
+
+    monkeypatch.setattr(api, "post_registration_message", post)
+    monkeypatch.setattr(state_push, "_ack_plugin_inventory_sync", acknowledge)
+    pusher = state_push.MCCStatePusher.__new__(state_push.MCCStatePusher)
+    pusher.cfg = cfg
+    pusher.runtime_store = None
+    with pytest.raises(OSError, match="local plugin inventory unavailable"):
+        pusher.send({})
+    assert events == ["/api/v1/agent/state", f"/api/v1/agent/receipts/{operation_id}"]
+    assert service.receipts._path(operation_id).with_suffix(".ack").exists()
+    assert service.request("GET", events[-1], headers=headers)[1]["status"] == "failed"
+
+
 def test_upgrade_release_requests_use_registered_origin_and_catalog_credential(monkeypatch, bound_controller):
     from mcd_agent import mautic_upgrade_release
 

@@ -5,6 +5,7 @@ No OS recipes, host defaults, generators or profile formulas belong here.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from mcd_agent.custom_scripts import (
@@ -246,9 +247,24 @@ def prepare_registered_vhost(cfg: Any, operation: str, parameters: dict[str, Any
             return
     selected = fetch_service_profile(cfg, "nginx", operation=operation, operation_input=parameters,
                                      registration=registration)
-    handler = selected.get("external_handler", {})
-    if selected.get("status") != "ok" or handler.get("active") is not True:
+    if selected.get("status") != "ok":
+        reason = selected.get("reason")
+        if isinstance(reason, str) and reason in {
+            "nginx_registered_profile_transport_unavailable",
+            "nginx_registered_profile_too_large",
+            "nginx_response_input_mismatch",
+            "nginx_registered_artifact_scope_invalid",
+            "nginx_registered_artifact_pin_invalid",
+            "nginx_registered_artifact_size_mismatch",
+            "host_not_found",
+        }:
+            raise CustomSelectedTaskError(reason)
+        if isinstance(reason, str) and re.fullmatch(r"http_[1-5][0-9]{2}", reason):
+            raise CustomSelectedTaskError(f"nginx_registered_selected_task_{reason}")
         raise CustomSelectedTaskError("nginx_registered_selected_task_unavailable")
+    handler = selected.get("external_handler")
+    if not isinstance(handler, dict) or handler.get("active") is not True or handler.get("state") != "active":
+        raise CustomSelectedTaskError("nginx_registered_handler_not_selected")
 
 
 def write_nginx_vhost(*, root: Path, domains: list[str], php_version: str, cfg: Any = None,

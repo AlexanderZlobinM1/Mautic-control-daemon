@@ -2978,25 +2978,32 @@ class MCCStatePusher:
             capabilities = bound_payload.get("agent_capabilities", ())
             bound_payload = {**bound_payload, "agent_capabilities": [*capabilities, CAPABILITY]}
         receive_scenarios = scenario_sync.REGISTERED_CAPABILITY in bound_payload.get("agent_capabilities", ())
-        if reconcile_settings or receive_scenarios or (settings_push is not None and settings_push.sending):
+        sending_settings = settings_push is not None and settings_push.sending
+        reply = {}
+        if reconcile_settings or receive_scenarios or sending_settings:
             delivered, message, reply = _post_registration(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec, read_result=True,
                 **({"max_result_bytes": 512 * 1024} if reconcile_settings or receive_scenarios else {}),
             )
-            if delivered:
-                if settings_push is not None and settings_push.sending:
-                    settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
-                if reconcile_settings:
-                    settings_sync.accept(self.cfg, bound_payload, registered, reply, self.runtime_store)
-                if receive_scenarios:
-                    try:
-                        scenario_sync.accept_registered_reply(self.cfg, registered, reply)
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        logging.warning("MCD registered scenario delivery failed (%s)", type(exc).__name__)
         else:
             delivered, message = post_registration_message(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec,
             )
+        if delivered:
+            # Deliver durable operation receipts once MCC has the state report,
+            # even if an unrelated local acknowledgement or sync later fails.
+            receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
+            if receipt_dir.is_dir():
+                APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg).retry_pending(registered)
+            if sending_settings:
+                settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
+            if reconcile_settings:
+                settings_sync.accept(self.cfg, bound_payload, registered, reply, self.runtime_store)
+            if receive_scenarios:
+                try:
+                    scenario_sync.accept_registered_reply(self.cfg, registered, reply)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logging.warning("MCD registered scenario delivery failed (%s)", type(exc).__name__)
         mark_state_snapshot_push_result_mysql(
             self.cfg, payload_hash=_hash_payload(payload), delivered=delivered, message=message,
         )
@@ -3004,9 +3011,6 @@ class MCCStatePusher:
             _mark_plugin_inventory_sync_failure(self.runtime_store, message)
             return False, message
         _ack_plugin_inventory_sync(self.runtime_store, payload)
-        receipt_dir = Path(self.cfg.state_db_path).resolve().parent / "mcd-api-receipts"
-        if receipt_dir.is_dir():
-            APIReceiptStore(receipt_dir, state_db_path=self.cfg.state_db_path, cfg=self.cfg).retry_pending(registered)
         return True, message
 
 
