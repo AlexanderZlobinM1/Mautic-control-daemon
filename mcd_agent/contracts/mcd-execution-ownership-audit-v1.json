@@ -88,7 +88,6 @@
         "mcd_agent/mautic_upgrade.py",
         "mcd_agent/mautic_manual_upgrade.py",
         "mcd_agent/instance_migrate.py",
-        "mcd_agent/mautic_composer_move.py",
         "mcd_agent/mautic_prepared_restore.py",
         "mcd_agent/mautic_core_restore.py",
         "mcd_agent/mautic_patch_plan_v3.py"

@@ -45,6 +45,7 @@ def bound_controller(monkeypatch, tmp_path):
     monkeypatch.setattr(scenarios, "focused_running_observation",
                         lambda *_args: {"drained": True, "running_observation_complete": True})
     cfg.command_timeout_sec = 10
+    monkeypatch.setattr(scenarios, "_reconcile_composer_placement", lambda *_args: {"status": "ok"})
     service = MCDAPIService(cfg)
     service.credentials.install_registration(EnrollmentResult(
         "registration", "fixture-host", "fixture-agent", 5,
@@ -131,6 +132,8 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
             "scope": scope, "mode": mode, "schema": "mcc-mautic-delete-terminal-receipt-v1",
             "status": "succeeded", "mutation_started": mode == "apply", "run_id": job["input"]["run_id"],
             "delete_plan_sha256": provider_pin, "backup_contract_sha256": job["input"]["backup_contract_sha256"],
+            "delete_plan": {"delete_resources": job["input"]["delete_resources"].split(","),
+                            "delete_flags": dict(files=True, vhost=True, certificates=True, database=True, database_user=True)},
         }}
 
     monkeypatch.setattr(scenario_command_runtime, "execute", execute)
@@ -177,6 +180,33 @@ def test_registered_delete_requires_provider_to_enforce_plan_pin(monkeypatch, bo
     assert preflight["backup_contract_sha256"] == apply["backup_contract_sha256"] == policy_pin
 
 
+def test_delete_plan_rejects_a_provider_attempting_unselected_resources(monkeypatch, bound_controller):
+    service, cfg, headers = bound_controller
+    active = _rules("mautic-delete", ("instance_uid", "host_address", "run_id", "operation", "expected_root",
+                                    "expected_domain", "expected_delete_plan_sha256", "delete_resources",
+                                    "backup_contract_sha256"))
+    monkeypatch.setattr(scenarios, "load_local_command_rules", lambda *_args, **_kw: [active])
+    monkeypatch.setattr(scenario_command_runtime, "execute", lambda job, *, config: {
+        "status": "succeeded", "terminal_receipt": {
+            "schema": "mcc-mautic-delete-terminal-receipt-v1", "status": "succeeded", "mode": "preflight",
+            "scope": {"instance_uid": DOMAIN, "root": ROOT, "domain": DOMAIN,
+                      "host_address": "agent.example.test", "dns": "not_touched"},
+            "run_id": job["input"]["run_id"], "mutation_started": False, "delete_plan_sha256": "d" * 64,
+            "backup_contract_sha256": "e" * 64,
+            "delete_plan": {"delete_resources": ["db"], "delete_flags": {
+                "files": True, "vhost": False, "certificates": False, "database": True, "database_user": False,
+            }},
+        },
+    })
+    request = _body(scenarios.DELETE_PLAN, "db-only", scenario_catalog_sha256=CATALOG_SHA, delete_files=False,
+                    delete_vhost=False, delete_db=True, backup_enabled=False, backup_required=False,
+                    backup_contract_sha256="e" * 64, backup_profile_sha256=None)
+    receipt = _worker(monkeypatch, service, cfg, headers, request)
+    assert receipt["status"] == "failed"
+    assert receipt["error_code"] == "instance_delete_plan_resource_scope_invalid"
+    assert "delete_plan_sha256" not in receipt["result"]["instance_scenario"]
+
+
 def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller):
     from mcd_agent import instance_runtime
 
@@ -214,7 +244,7 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
             "schema": scenarios.COMPOSER_RECEIPT_SCHEMA, "status": "succeeded", "exit_code": 0,
             "run_id": selected["run_id"], "scope": {"instance_uid": DOMAIN, "root": ROOT, "domain": DOMAIN},
             "target_root": "/var/www/disposable-composer/public_html", "final_version": "7.2.3",
-            "php_minor": "8.5", "skeleton_sha256": digest,
+            "php_minor": "8.5", "skeleton_sha256": digest, "source_retained": True, "database_changed": False,
         }}
 
     monkeypatch.setattr(scenarios.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
@@ -235,13 +265,17 @@ def test_registered_composer_reuses_pinned_archive(monkeypatch, bound_controller
     assert receipt["result"]["instance_scenario"]["composer_move"]["php_minor"] == "8.5"
     assert receipt["result"]["instance_scenario"]["composer_move"]["skeleton_sha256"] == digest
     assert reads == [base, f"{base}/artifact/{digest}"]
-    assert scenarios._pinned_skeleton(cfg, kwargs, service.credentials.registration()).read_bytes() == contents
+    assert scenarios._selected_skeleton(cfg, kwargs, service.credentials.registration())[0].read_bytes() == contents
     assert len(reads) == 2
+    automatic = {"target_version": "7.2.3", "php_minor": "8.5"}
+    assert scenarios._selected_skeleton(cfg, automatic, service.credentials.registration())[1:] == (digest, len(contents))
+    # Resolve the current catalog pin without fetching already-verified bytes.
+    assert reads == [base, f"{base}/artifact/{digest}", base]
 
     metadata["artifact"]["download_url"] = "https://other.example.test/artifact"
     Path(cfg.state_db_path).with_name("registered-composer-skeletons").joinpath(digest + ".tar.gz").unlink()
     with pytest.raises(ValueError, match="composer_skeleton_pin_mismatch"):
-        scenarios._pinned_skeleton(cfg, kwargs, service.credentials.registration())
+        scenarios._selected_skeleton(cfg, kwargs, service.credentials.registration())
     assert reads[-1] == base
 
 
@@ -264,13 +298,15 @@ args = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
 assert Path(args['--skeleton-archive']).read_bytes() == b'verified input'
 assert sha256(b'verified input').hexdigest() == args['--skeleton-sha256']
 assert int(args['--skeleton-size-bytes']) == len(b'verified input')
-assert args['--php-minor'] == '8.5'
+assert args['--php-minor'] == '9.2'
+assert args['--target-version'] == '99.12.3'
 print(json.dumps({
     'schema': 'mcc-mautic-composer-move-terminal-receipt-v1', 'status': 'succeeded', 'exit_code': 0,
     'run_id': args['--run-id'], 'scope': {'instance_uid': args['--instance-uid'],
         'root': args['--expected-root'], 'domain': args['--expected-domain']},
     'final_version': args['--target-version'], 'php_minor': args['--php-minor'],
     'skeleton_sha256': args['--skeleton-sha256'], 'target_root': '/srv/converted', 'mutation_started': True,
+    'source_retained': True, 'database_changed': False,
 }))
 """, encoding="utf-8")
     entry = {"path": entrypoint.name, "size": entrypoint.stat().st_size,
@@ -302,19 +338,47 @@ print(json.dumps({
     }))
     archive = tmp_path / "verified.tar.gz"
     archive.write_bytes(b"verified input")
-    monkeypatch.setattr(scenarios, "_pinned_skeleton", lambda *_args: archive)
+    monkeypatch.setattr(scenarios, "_selected_skeleton", lambda *_args: (
+        archive, sha256(archive.read_bytes()).hexdigest(), archive.stat().st_size,
+    ))
     monkeypatch.setattr(instance_runtime, "composer_php_binding",
-                        lambda *_args, **_kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
+                        lambda *_args, **_kwargs: ("9.2", Path("/fixture/vhost"), Path("/fixture/active")))
+    monkeypatch.setattr(scenarios, "cached_local_context", lambda _instance: {"source_version": "99.12.3"})
     monkeypatch.setattr(state_push, "sync_patch_inventory_after_operation", lambda *_args, **_kwargs: {"status": "ok"})
     receipt = _worker(monkeypatch, service, cfg, headers, _body(
-        scenarios.COMPOSER, "move-verified-cli", target_version="7.2.3", php_minor="8.5",
-        skeleton_sha256=sha256(archive.read_bytes()).hexdigest(), skeleton_size_bytes=archive.stat().st_size,
-        scenario_catalog_sha256=sha256(catalog).hexdigest(), confirm=True,
+        scenarios.COMPOSER, "move-verified-cli", confirm=True,
     ))
     assert receipt["status"] == "succeeded", receipt
     outcome = receipt["result"]["instance_scenario"]
     assert outcome["scenario"]["id"] == scenarios.COMPOSER_SCENARIO
     assert outcome["composer_move"]["target_root"] == "/srv/converted"
+
+
+def test_composer_cli_exists_only_with_verified_rules(bound_controller, monkeypatch, capsys):
+    import sys
+
+    from mcd_agent import cli
+
+    _service, cfg, _headers = bound_controller
+    Path(cfg.config_file_path).write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: cfg)
+    monkeypatch.setattr(cli, "load_local_command_rules", lambda *args, **kwargs: [])
+    monkeypatch.setattr(sys, "argv", ["mcd-cli", "composer-move", "--config", cfg.config_file_path,
+                                    "--instance-uid", DOMAIN, "--yes", "--json"])
+    assert cli.main() == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "load_local_command_rules", lambda *args, **kwargs: [_composer_rules()])
+    calls = []
+
+    def run(config, **kwargs):
+        calls.append((config, kwargs))
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(scenarios, "run_local_composer", run)
+    assert cli.main() == 0
+    assert calls == [(cfg, {"instance_uid": DOMAIN, "root": None, "domain": None, "major": None, "confirm": True})]
+    assert json.loads(capsys.readouterr().out)["status"] == "succeeded"
 
 
 @pytest.mark.parametrize("state_accepted", [False, True])
@@ -326,7 +390,7 @@ def test_failed_composer_callback_survives_state_failure(monkeypatch, bound_cont
     cfg.custom_cache_dir = str(tmp_path / "custom")
     monkeypatch.setattr(instance_runtime, "composer_php_binding",
                         lambda *_args, **_kwargs: ("8.5", Path("/fixture/vhost"), Path("/fixture/active")))
-    monkeypatch.setattr(scenarios, "_pinned_skeleton", lambda *_args: tmp_path / "verified-skeleton.tar.gz")
+    monkeypatch.setattr(scenarios, "_selected_skeleton", lambda *_args: (tmp_path / "verified-skeleton.tar.gz", CATALOG_SHA, 100))
     monkeypatch.setattr(service_profiles, "fetch_service_profile", lambda *_args, **_kwargs: {"status": "ok"})
 
     def run_scenario(_job, *, config):

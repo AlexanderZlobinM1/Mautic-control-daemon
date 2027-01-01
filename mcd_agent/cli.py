@@ -132,7 +132,6 @@ from mcd_agent.hardware_profile import (
     recommended_profile,
     write_profile_selection,
 )
-from mcd_agent.mautic_composer_move import move_zip_to_composer
 from mcd_agent.mautic_image_install import install_from_image
 from mcd_agent.scenario_rules import capability_id, command_identity, load_local_command_rules
 from mcd_agent.scenario_command_runtime import execute as execute_scenario_command
@@ -2766,13 +2765,17 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
     mail_config_preflight.add_argument("--root", required=True)
     mail_config_preflight.add_argument("--json", action="store_true")
 
-    cmove = sub.add_parser("composer-move", help="Move a zip Mautic instance to a Composer skeleton")
-    cmove.add_argument("--config", default=default_cfg)
-    cmove.add_argument("--root", required=True)
-    cmove.add_argument("--domain", required=True)
-    cmove.add_argument("--mautic-major", type=int, required=True)
-    cmove.add_argument("--yes", action="store_true")
-    cmove.add_argument("--json", action="store_true")
+    from mcd_agent import api_instance_scenarios
+    if next(api_instance_scenarios._records(dynamic_rules or [], api_instance_scenarios.COMPOSER), None):
+        cmove = sub.add_parser("composer-move", help="Run the loaded ZIP-to-Composer scenario")
+        cmove.add_argument("--config", default=default_cfg)
+        selector = cmove.add_mutually_exclusive_group(required=True)
+        selector.add_argument("--instance-uid")
+        selector.add_argument("--root")
+        cmove.add_argument("--domain")
+        cmove.add_argument("--mautic-major", type=int)
+        cmove.add_argument("--yes", action="store_true")
+        cmove.add_argument("--json", action="store_true")
 
     hub = sub.add_parser("interactive", help="Unified interactive menu")
     hub.add_argument("--config", default=default_cfg)
@@ -3205,7 +3208,7 @@ def _build_parser(dynamic_rules: list[dict[str, object]] | None = None) -> argpa
 
     for record in dynamic_rules or []:
         rules = record.get("rules") if isinstance(record, dict) else None
-        if not isinstance(rules, dict):
+        if not isinstance(rules, dict) or record.get("scenario_id") == api_instance_scenarios.COMPOSER_SCENARIO:
             continue
         tokens = command_identity(rules)
         command_parser = sub.add_parser(tokens[0], help="Published scenario command")
@@ -4733,31 +4736,16 @@ def main() -> int:
         return 0
 
     if args.cmd == "composer-move":
-        cfg = load_config(args.config)
-        note = maybe_notify_update(cfg)
-        if note:
-            print(f"NOTICE: {note}")
-        if bool(args.json):
-            with contextlib.redirect_stdout(sys.stderr):
-                result = move_zip_to_composer(
-                    cfg,
-                    root=str(args.root),
-                    domain=str(args.domain),
-                    mautic_major=int(args.mautic_major or 0),
-                    yes=bool(args.yes),
-                )
-        else:
-            result = move_zip_to_composer(
-                cfg,
-                root=str(args.root),
-                domain=str(args.domain),
-                mautic_major=int(args.mautic_major or 0),
-                yes=bool(args.yes),
-            )
-        if bool(args.json):
-            print(json.dumps(result, ensure_ascii=True, indent=2))
-        _push_state_after_change(cfg, "composer-move", root=result.get("target_root"))
-        return 0
+        from mcd_agent.api_instance_scenarios import run_local_composer
+
+        cfg = load_config(args.config, allow_recover_from_mcc=False)
+        try:
+            outcome = run_local_composer(cfg, instance_uid=args.instance_uid, root=args.root, domain=args.domain,
+                                         major=args.mautic_major, confirm=args.yes)
+        except (OSError, ValueError, RuntimeError) as error:
+            outcome = {"status": "failed", "reason": str(error)}
+        print(json.dumps(outcome, ensure_ascii=True, indent=2 if args.json else None))
+        return 0 if outcome["status"] == "succeeded" else 1
 
     if args.cmd == "reload-config":
         cfg = load_config(args.config)

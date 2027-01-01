@@ -44,12 +44,13 @@ CAPABILITIES = {
     DELETE: "registered-instance-delete-v1",
 }
 _PLACEMENT = {"expected_root", "expected_domain"}
+_COMPOSER_PINS = {"target_version", "php_minor", "skeleton_sha256", "skeleton_size_bytes"}
 _BINDING = _PLACEMENT | {"scenario_catalog_sha256"}
 _DELETE_FLAGS = {"delete_files", "delete_vhost", "delete_db"}
 _DELETE_BACKUP = {"backup_contract_sha256", "backup_profile_sha256", "backup_enabled", "backup_required"}
 FIELDS = {
     UPGRADE: _BINDING | {"target_version"},
-    COMPOSER: _BINDING | {"target_version", "php_minor", "skeleton_sha256", "skeleton_size_bytes", "confirm"},
+    COMPOSER: _BINDING | _COMPOSER_PINS | {"confirm"},
     DELETE_PLAN: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP,
     DELETE: _BINDING | _DELETE_FLAGS | _DELETE_BACKUP | {"plan_operation_id", "delete_plan_sha256", "confirm"},
 }
@@ -109,7 +110,7 @@ def composer_move_preflight(install, version: str, *, nginx_files=None) -> dict:
 
     result = {"status": "unavailable", "root": install.root, "domain": install.primary_domain or "",
               "mautic_version": version or "", "php_minor": None, "reason": "composer_move_source_unsupported"}
-    if install.install_type != "zip" or install.runtime != "host" or install.mautic_major not in (6, 7):
+    if install.install_type != "zip" or install.runtime != "host":
         return result
     if not isinstance(version, str) or not _VERSION.fullmatch(version):
         return {**result, "reason": "composer_move_source_version_unavailable"}
@@ -174,12 +175,31 @@ def _read(path: Path) -> dict:
     return value
 
 
+def _validate_delete_resource_scope(value: dict, terminal: dict) -> None:
+    plan = terminal.get("delete_plan")
+    resources = [resource for resource in ("files", "vhost", "db") if value[f"delete_{resource}"]]
+    allowed = {
+        "files": value["delete_files"],
+        "vhost": value["delete_vhost"],
+        "certificates": value["delete_vhost"],
+        "database": value["delete_db"],
+        "database_user": value["delete_db"],
+    }
+    flags = plan.get("delete_flags") if isinstance(plan, dict) else None
+    if (not isinstance(flags, dict) or set(flags) != set(allowed) or plan.get("delete_resources") != resources
+            or any(type(enabled) is not bool or enabled and not allowed[key] for key, enabled in flags.items())):
+        raise ValueError("instance_delete_plan_resource_scope_invalid")
+
+
+
 def _check_input(cfg, receipt, value: dict):
     operation = receipt["operation"]
-    fields = FIELDS[operation]
-    if operation == COMPOSER and "scenario_catalog_sha256" not in value:
-        fields = fields - {"scenario_catalog_sha256"}
-    if set(value) != fields:
+    fields = set(value)
+    if operation == COMPOSER:
+        pins = fields & _COMPOSER_PINS
+        if fields - FIELDS[operation] or not (_PLACEMENT | {"confirm"}) <= fields or (pins and pins != _COMPOSER_PINS):
+            raise ValueError("instance_scenario_input_invalid")
+    elif fields != FIELDS[operation]:
         raise ValueError("instance_scenario_input_invalid")
     if validate_operation_id(receipt["run_id"]) != receipt["run_id"]:
         raise ValueError("instance_scenario_run_id_invalid")
@@ -188,19 +208,19 @@ def _check_input(cfg, receipt, value: dict):
             or install.primary_domain != value["expected_domain"] or not install.primary_domain):
         raise ValueError("instance_scenario_binding_changed")
     if operation == COMPOSER:
-        target, digest, size = value["target_version"], value["skeleton_sha256"], value["skeleton_size_bytes"]
-        if (value["confirm"] is not True or install.install_type != "zip" or install.runtime != "host"
-                or install.mautic_major not in (6, 7)
-                or not isinstance(target, str) or not _VERSION.fullmatch(target)
-                or target != cached_local_context(install)["source_version"]
-                or not isinstance(digest, str) or not _SHA.fullmatch(digest)
-                or type(size) is not int or size <= 0):
+        if value["confirm"] is not True:
             raise ValueError("composer_move_binding_invalid")
+        target = cached_local_context(install)["source_version"]
         preflight = composer_move_preflight(install, target)
         if preflight["status"] != "observed":
             raise ValueError(preflight["reason"])
-        if value["php_minor"] != preflight["php_minor"]:
-            raise ValueError("composer_move_php_minor_mismatch")
+        if pins:
+            digest, size = value["skeleton_sha256"], value["skeleton_size_bytes"]
+            if (value["target_version"] != target or not isinstance(digest, str) or not _SHA.fullmatch(digest)
+                    or type(size) is not int or size <= 0):
+                raise ValueError("composer_move_binding_invalid")
+            if value["php_minor"] != preflight["php_minor"]:
+                raise ValueError("composer_move_php_minor_mismatch")
     catalog = value.get("scenario_catalog_sha256", receipt.get("scenario_catalog_sha256"))
     if ("scenario_catalog_sha256" in value or catalog is not None) and (
             not isinstance(catalog, str) or not _SHA.fullmatch(catalog)):
@@ -212,7 +232,7 @@ def _check_input(cfg, receipt, value: dict):
     if len(choices) != 1 or (catalog is not None and choices[0]["catalog_sha256"] != catalog):
         raise ValueError("instance_scenario_catalog_pin_unavailable")
     if operation == COMPOSER:
-        return choices[0]
+        return {**choices[0], "composer_source": {"target_version": target, "php_minor": preflight["php_minor"]}}
     if operation == UPGRADE:
         target = value["target_version"]
         if not isinstance(target, str) or not _VERSION.fullmatch(target):
@@ -251,35 +271,41 @@ def _check_input(cfg, receipt, value: dict):
                 or not isinstance(value.get("delete_plan_sha256"), str) or not _SHA.fullmatch(value["delete_plan_sha256"])
                 or outcome.get("delete_plan_sha256") != value["delete_plan_sha256"]):
             raise ValueError("instance_delete_plan_mismatch")
+        _validate_delete_resource_scope(value, outcome.get("terminal_receipt") or {})
     return choices[0]
 
 
-def _pinned_skeleton(cfg, value, registration) -> Path:
+def _composer_archive_matches(artifact: Path, digest: str, size: int) -> bool:
+    try:
+        with os.fdopen(os.open(artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            entry = os.fstat(file.fileno())
+            if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_size != size:
+                return False
+            checksum = sha256()
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                checksum.update(chunk)
+            return checksum.hexdigest() == digest
+    except FileNotFoundError:
+        return False
+
+
+def _selected_skeleton(cfg, value, registration) -> tuple[Path, str, int]:
     origin = registration["mcc_origin"]
     parsed = urlsplit(origin)
     credential = registration.get("catalog_credential")
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
             or parsed.path or parsed.query or parsed.fragment or not credential):
         raise ValueError("composer_skeleton_registration_invalid")
-    digest, size = value["skeleton_sha256"], value["skeleton_size_bytes"]
+    digest, size = value.get("skeleton_sha256"), value.get("skeleton_size_bytes")
     target, php_minor = value["target_version"], value["php_minor"]
     base = origin + f"/api/v1/agent/mautic-skeletons/{target}/{php_minor}"
-    archive_url = f"{base}/artifact/{digest}"
     directory = Path(cfg.state_db_path).resolve().parent / "registered-composer-skeletons"
     _ensure_private_directory(directory)
-    artifact = directory / (digest + ".tar.gz")
-    try:
-        with os.fdopen(os.open(artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-            entry = os.fstat(file.fileno())
-            if (stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid()
-                    and entry.st_size == size):
-                checksum = sha256()
-                for chunk in iter(lambda: file.read(1024 * 1024), b""):
-                    checksum.update(chunk)
-                if checksum.hexdigest() == digest:
-                    return artifact
-    except FileNotFoundError:
-        pass
+
+    if digest is not None:
+        artifact = directory / (digest + ".tar.gz")
+        if _composer_archive_matches(artifact, digest, size):
+            return artifact, digest, size
     headers = {"Authorization": f"Bearer {credential}"}
     opener = request.build_opener(_NoRedirect())
     with opener.open(mcc_request(base, headers=headers), timeout=15) as response:
@@ -289,13 +315,21 @@ def _pinned_skeleton(cfg, value, registration) -> Path:
     metadata = json.loads(raw)
     if not isinstance(metadata, dict) or not isinstance(metadata.get("artifact"), dict):
         raise ValueError("composer_skeleton_metadata_invalid")
-    pin = metadata.get("artifact", {})
+    pin = metadata["artifact"]
+    offered_digest, offered_size = pin.get("sha256"), pin.get("size_bytes")
+    if not isinstance(offered_digest, str) or not _SHA.fullmatch(offered_digest) or type(offered_size) is not int or offered_size <= 0:
+        raise ValueError("composer_skeleton_metadata_invalid")
+    archive_url = f"{base}/artifact/{offered_digest}"
     if (metadata.get("component_kind") != "composer" or metadata.get("webroot") != "docroot"
             or metadata.get("ready") is not True or metadata.get("mautic_version") != target
             or metadata.get("build_php") != php_minor or metadata.get("runtime_php") != php_minor
-            or metadata.get("runtime_match") != "exact_build_php_minor"
-            or pin.get("download_url") != archive_url or pin.get("sha256") != digest or pin.get("size_bytes") != size):
+            or metadata.get("runtime_match") != "exact_build_php_minor" or pin.get("download_url") != archive_url
+            or digest is not None and (offered_digest != digest or offered_size != size)):
         raise ValueError("composer_skeleton_pin_mismatch")
+    digest, size = offered_digest, offered_size
+    artifact = directory / (digest + ".tar.gz")
+    if _composer_archive_matches(artifact, digest, size):
+        return artifact, digest, size
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=".skeleton-")
     try:
         with os.fdopen(fd, "wb") as file, opener.open(mcc_request(archive_url, headers=headers), timeout=120) as response:
@@ -313,10 +347,10 @@ def _pinned_skeleton(cfg, value, registration) -> Path:
         os.replace(temporary, artifact)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return artifact
+    return artifact, digest, size
 
 
-def enqueue(cfg, receipt, value, registration) -> None:
+def _prepare_job(cfg, receipt, value, registration) -> None:
     if (not registration or receipt["generation"] != registration["generation"]
             or receipt["host_uid"] != registration["host_uid"]):
         raise ValueError("instance_scenario_registration_changed")
@@ -339,12 +373,43 @@ def enqueue(cfg, receipt, value, registration) -> None:
         _write(path, job)
     elif prior != job:
         raise ValueError("instance_scenario_request_changed")
+
+
+def enqueue(cfg, receipt, value, registration) -> None:
+    _prepare_job(cfg, receipt, value, registration)
+    operation_id = receipt["operation_id"]
     with closing(HybridTaskStore(cfg.state_db_path, cfg, migrate=False)) as store:
         store.enqueue_bound_request(
             root=host_task_root(cfg.state_db_path), task_type=TASK_TYPE, entity_id=None,
             command_str=COMMAND_SEPARATOR.join(command(cfg, operation_id, receipt["generation"])),
             timeout_sec=6 * 60 * 60, subject_id=receipt["instance_uid"], request_key=request_key(receipt),
         )
+
+
+def run_local_composer(cfg, *, instance_uid=None, root=None, domain=None, major=None, confirm=False) -> dict:
+    from uuid import uuid4
+
+    from mcd_agent.api import registration_for_state
+
+    if not confirm:
+        raise ValueError("composer_move_confirmation_required")
+    if bool(instance_uid) == bool(root):
+        raise ValueError("instance_scenario_binding_changed")
+    install = load_cached_install(cfg, instance_uid=instance_uid, root=root)
+    if (root is not None and root != install.root or domain is not None and domain != install.primary_domain
+            or major is not None and major != install.mautic_major or not install.instance_uid):
+        raise ValueError("instance_scenario_binding_changed")
+    registration = registration_for_state(cfg.state_db_path)
+    if not registration:
+        raise ValueError("instance_scenario_registration_changed")
+    operation_id = str(uuid4())
+    receipt = {"operation_id": operation_id, "run_id": operation_id, "operation": COMPOSER,
+               "instance_uid": install.instance_uid, "host_uid": registration["host_uid"],
+               "generation": registration["generation"]}
+    _prepare_job(cfg, receipt, {"expected_root": install.root, "expected_domain": install.primary_domain,
+                                "confirm": True}, registration)
+    return execute(cfg, operation_id, registration["generation"], registration)
+
 
 
 def result(cfg, receipt) -> dict | None:
@@ -386,6 +451,26 @@ def _fence_mutation(guard: ExitStack, cfg, root: str) -> None:
         raise InstanceMaintenanceError("instance_scenario_instance_busy")
 
 
+def _reconcile_composer_placement(cfg, uid: str, domain: str, target_root: str) -> dict:
+    from mcd_agent.inventory import InstanceInventory
+    from mcd_agent.state_push import push_state_now
+
+    try:
+        with InstanceInventory(cfg.state_db_path) as inventory:
+            inventory.rescan(cfg)
+            if not any(install.instance_uid == uid and install.root == target_root
+                       and install.primary_domain == domain and install.install_type == "composer"
+                       for install in inventory.list_instances()):
+                return {"status": "pending", "reason": "composer_move_target_inventory_pending"}
+        ok, _message = push_state_now(cfg)
+        if not ok:
+            return {"status": "pending", "reason": "composer_move_state_delivery_pending"}
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return {"status": "pending", "reason": "composer_move_target_reconciliation_pending"}
+    return {"status": "ok"}
+
+
+
 def execute(cfg, operation_id, generation, registration) -> dict:
     from mcd_agent.scenario_command_runtime import execute as run_scenario
 
@@ -416,17 +501,20 @@ def execute(cfg, operation_id, generation, registration) -> dict:
             if operation == COMPOSER:
                 from mcd_agent.api import registration_for_state
 
-                archive = _pinned_skeleton(cfg, value, registration)
+                source = record["composer_source"]
+                archive, skeleton_sha256, skeleton_size = _selected_skeleton(cfg, {**value, **source}, registration)
                 current = registration_for_state(cfg.state_db_path)
                 if not current or any(current.get(key) != registration.get(key) for key in ("generation", "host_uid", "agent_id")):
                     raise ValueError("instance_scenario_registration_changed")
                 _fence_mutation(guard, cfg, value["expected_root"])
                 record = _check_input(cfg, job, value)
+                if record["composer_source"] != source:
+                    raise ValueError("composer_move_source_binding_changed")
                 rules = record["rules"]
                 selected.update(
                     run_id=job["run_id"], expected_root=value["expected_root"], expected_domain=value["expected_domain"],
-                    target_version=value["target_version"], php_minor=value["php_minor"], skeleton_archive=str(archive),
-                    skeleton_sha256=value["skeleton_sha256"], skeleton_size_bytes=str(value["skeleton_size_bytes"]),
+                    **source, skeleton_archive=str(archive),
+                    skeleton_sha256=skeleton_sha256, skeleton_size_bytes=str(skeleton_size),
                 )
             elif operation == UPGRADE:
                 selected.update(target=value["target_version"], run_id=job["run_id"])
@@ -473,17 +561,18 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                         terminal.get("schema") != COMPOSER_RECEIPT_SCHEMA or terminal.get("run_id") != job["run_id"]
                         or terminal.get("scope") != scope or type(terminal.get("exit_code")) is not int
                         or terminal["exit_code"] != 0
-                        or terminal.get("final_version") != value["target_version"]
-                        or terminal.get("php_minor") != value["php_minor"]
-                        or terminal.get("skeleton_sha256") != value["skeleton_sha256"]
+                        or terminal.get("source_retained") is not True or terminal.get("database_changed") is not False
+                        or terminal.get("final_version") != selected["target_version"]
+                        or terminal.get("php_minor") != selected["php_minor"]
+                        or terminal.get("skeleton_sha256") != selected["skeleton_sha256"]
                         or not isinstance(target_root, str) or not Path(target_root).is_absolute()
                         or target_root == value["expected_root"] or ".." in Path(target_root).parts
                     ):
                         raise ValueError("composer_move_terminal_binding_invalid")
                     outcome["composer_move"] = {
                         "source_root": value["expected_root"], "target_root": target_root,
-                        "skeleton_sha256": value["skeleton_sha256"], "mautic_version": value["target_version"],
-                        "php_minor": value["php_minor"],
+                        "skeleton_sha256": selected["skeleton_sha256"], "mautic_version": selected["target_version"],
+                        "php_minor": selected["php_minor"],
                     }
                 elif operation == UPGRADE:
                     if terminal.get("final_version") != value["target_version"]:
@@ -504,6 +593,7 @@ def execute(cfg, operation_id, generation, registration) -> dict:
                     if operation == DELETE_PLAN:
                         if terminal.get("mutation_started") is not False:
                             raise ValueError("instance_delete_preflight_invalid")
+                        _validate_delete_resource_scope(value, terminal)
                         outcome["delete_plan_sha256"] = digest
                     elif digest != value["delete_plan_sha256"]:
                         raise ValueError("instance_delete_terminal_binding_invalid")
@@ -517,6 +607,14 @@ def execute(cfg, operation_id, generation, registration) -> dict:
             reason = reason or response.get("reason")
             if isinstance(reason, str) and _REASON.fullmatch(reason):
                 outcome["reason"] = reason
+            if outcome.get("composer_move"):
+                # Persist the measured result before inventory/state work.
+                outcome["reconciliation"] = {"status": "pending", "reason": "composer_move_target_reconciliation_pending"}
+                _write(_path(cfg, operation_id, "result"), outcome)
+                guard.close()
+                outcome["reconciliation"] = _reconcile_composer_placement(
+                    cfg, job["instance_uid"], value["expected_domain"], outcome["composer_move"]["target_root"],
+                )
         except InstanceMaintenanceError as exc:
             reason = str(exc)
             outcome.update(status="blocked", reason=reason if _REASON.fullmatch(reason) else "instance_scenario_admission_blocked")

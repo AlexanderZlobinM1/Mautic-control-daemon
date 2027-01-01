@@ -571,7 +571,7 @@ def _update_holds(config: Any) -> list[str]:
         not isinstance(item, str) or not _NAME_RE.fullmatch(item) for item in values
     ):
         raise ScenarioSyncError("scenario_update_holds_invalid")
-    return sorted(set(values))
+    return sorted(set(values) - {COMPOSER_SCENARIO})
 
 
 def _validate_registered_offer(family: str, rows: list[dict], registration: dict) -> None:
