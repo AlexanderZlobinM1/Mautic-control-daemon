@@ -2948,6 +2948,10 @@ class MCCStatePusher:
             payload["signals_collected_at_ts"] = int(self.latest_signals_ts or 0)
         if isinstance(profile_event, dict) and profile_event:
             payload["profile_event"] = profile_event
+        from mcd_agent.registered_host_config_sync import peer_negotiated
+
+        if peer_negotiated(self.cfg):
+            payload["config_state"].pop("toml", None)
         self._store_state_snapshot(payload, now_ts)
         return payload
 
@@ -2961,6 +2965,7 @@ class MCCStatePusher:
         runtime_users: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
         from mcd_agent.api import APIReceiptStore, _post_registration, post_registration_message, registration_for_state
+        from mcd_agent import registered_host_config_sync
 
         registered = registration_for_state(getattr(self.cfg, "state_db_path", None), next_sequence=True)
         if registered is None:
@@ -2969,6 +2974,15 @@ class MCCStatePusher:
             **payload,
             **{name: registered[name] for name in ("host_uid", "agent_id", "generation", "sequence")},
         }
+        config_sync = registered_host_config_sync.prepare(self.cfg, registered)
+        if config_sync:
+            capabilities = bound_payload.get("agent_capabilities", ())
+            bound_payload["agent_capabilities"] = [*capabilities, registered_host_config_sync.CAPABILITY]
+            bound_payload["host_config_sync"] = config_sync
+        if registered_host_config_sync.negotiated(self.cfg, registered):
+            legacy = bound_payload.get("config_state")
+            if isinstance(legacy, dict):
+                bound_payload["config_state"] = {key: value for key, value in legacy.items() if key != "toml"}
         if settings_push is not None:
             bound_payload = settings_push.prepare(
                 self.cfg, bound_payload, registered, self.runtime_store, runtime_users or {},
@@ -2982,10 +2996,16 @@ class MCCStatePusher:
         receive_scenarios = scenario_sync.REGISTERED_CAPABILITY in bound_payload.get("agent_capabilities", ())
         sending_settings = settings_push is not None and settings_push.sending
         reply = {}
-        if reconcile_settings or receive_scenarios or sending_settings:
+        if config_sync and "toml" in config_sync:
+            # Keep telemetry valid when a large unrelated state report shares the envelope.
+            from mcd_agent.api import DEFAULT_MAX_BODY_BYTES, _canonical_json
+
+            if len(_canonical_json(bound_payload).encode("utf-8")) > DEFAULT_MAX_BODY_BYTES:
+                config_sync.pop("toml")
+        if reconcile_settings or receive_scenarios or sending_settings or config_sync:
             delivered, message, reply = _post_registration(
                 registered, "/api/v1/agent/state", bound_payload, timeout=timeout_sec, read_result=True,
-                **({"max_result_bytes": 512 * 1024} if reconcile_settings or receive_scenarios else {}),
+                **({"max_result_bytes": 512 * 1024} if reconcile_settings or receive_scenarios or config_sync else {}),
             )
         else:
             delivered, message = post_registration_message(
@@ -3002,6 +3022,8 @@ class MCCStatePusher:
             except (OSError, sqlite3.Error) as exc:
                 logging.warning("MCD terminal receipt retry failed (type=%s)", type(exc).__name__)
         if delivered:
+            if config_sync:
+                registered_host_config_sync.accept(self.cfg, registered, config_sync, reply)
             if sending_settings:
                 settings_push.acknowledge(registered["sequence"], reply, self.runtime_store)
             if reconcile_settings:

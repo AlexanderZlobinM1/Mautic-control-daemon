@@ -17,6 +17,7 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 from mcd_agent.fs_permissions import default_guard_paths, normalize_guard_paths
 from mcd_agent.instance_size import INSTANCE_SIZE_REFRESH_SEC
+from mcd_agent.registered_host_config_sync import lock_config_writer, safe_legacy_token
 
 try:
     import tomllib  # type: ignore[attr-defined]
@@ -1534,9 +1535,18 @@ def _without_invalid_runtime_values(data: dict[str, Any], path: Path) -> dict[st
     return {**data, "runtime": {key: value for key, value in runtime.items() if key not in invalid}}
 
 
-def _load_toml_with_includes(path: str) -> dict[str, Any]:
+def _load_toml_with_includes(path: str, *, override: tuple[Path, str] | None = None) -> dict[str, Any]:
+    def load(candidate: Path) -> dict[str, Any]:
+        if override is not None and candidate.resolve() == override[0].resolve():
+            value = tomllib.loads(override[1])
+            runtime = value.get("runtime")
+            if isinstance(runtime, dict):
+                _validate_required_runtime_values(runtime)
+            return value
+        return _without_invalid_runtime_values(tomllib.loads(candidate.read_text(encoding="utf-8")), candidate)
+
     cfg_path = Path(path)
-    root = _without_invalid_runtime_values(tomllib.loads(cfg_path.read_text(encoding="utf-8")), cfg_path)
+    root = load(cfg_path)
     include = root.get("include", {})
     files_raw = include.get("files", []) if isinstance(include, dict) else []
     files = _normalize_list(files_raw)
@@ -1550,7 +1560,7 @@ def _load_toml_with_includes(path: str) -> dict[str, Any]:
             p = (cfg_path.parent / p).resolve()
         if not p.exists():
             continue
-        child = _without_invalid_runtime_values(tomllib.loads(p.read_text(encoding="utf-8")), p)
+        child = load(p)
         merged = _deep_merge(merged, child)
     return merged
 
@@ -1670,6 +1680,7 @@ def _upsert_section_values_text(text: str, section_name: str, updates: dict[str,
 
 
 
+@lock_config_writer
 def upsert_section_values(config_path: str, section_name: str, updates: dict[str, object]) -> tuple[str, bool]:
     """Upsert the existing mutable config section, preserving stable bytes."""
     p = _resolve_mutable_config_path(config_path)
@@ -1684,6 +1695,7 @@ def upsert_section_values(config_path: str, section_name: str, updates: dict[str
     return str(p), True
 
 
+@lock_config_writer
 def persist_profile_runtime_values(config_path: str, profile_name: str, updates: dict[str, object],
                                    removals: set[str]) -> tuple[str, bool]:
     """Commit a prevalidated profile/ref pair in one mutable-config replacement."""
@@ -1713,6 +1725,7 @@ def persist_profile_runtime_values(config_path: str, profile_name: str, updates:
     return str(p), True
 
 
+@lock_config_writer
 def persist_recovery_runtime_values(config_path: str, updates: dict[str, object]) -> tuple[str, bool]:
     """Atomically fill recovered fields without rewriting unrelated settings."""
     import os
@@ -1756,6 +1769,7 @@ def persist_profile_authority(config_path: str, profile_name: str) -> tuple[str,
     return upsert_section_values(config_path, "profile", {"name": selected})
 
 
+@lock_config_writer
 def remove_runtime_values(config_path: str, keys: set[str]) -> tuple[str, bool]:
     path = _resolve_mutable_config_path(config_path)
     if not path.exists() or not keys:
@@ -2875,8 +2889,8 @@ def _record_config_history(cfg: AgentConfig) -> None:
         return
 
 
-def _load_config_inner(path: str) -> AgentConfig:
-    data = _load_toml_with_includes(path)
+def _load_config_inner(path: str, *, validate_override: tuple[Path, str, AgentConfig] | None = None) -> AgentConfig:
+    data = _load_toml_with_includes(path, override=validate_override[:2] if validate_override else None)
     # Read transport/cache metadata only. Required data is ready before the
     # first profile application; this does not register or run the daemon.
     from mcd_agent.custom_scripts import standalone_custom_cache_config
@@ -2892,12 +2906,29 @@ def _load_config_inner(path: str) -> AgentConfig:
     cache_config.custom_manifest_path = custom_data.get("manifest_path", "/mauticctl/custom/manifest.json")
     cache_config.plugins_repo_base_url = plugins_data.get("repo_base_url", "") or ""
     cache_config.mcc_url = mcc_data.get("url") or None
-    cache_config.mcc_token = mcc_data.get("token") or None
     raw_runtime = data.get("runtime", {})
-    universal_ref = resolve_universal_workload_reference(
-        runtime_settings=raw_runtime if isinstance(raw_runtime, dict) else {}, config=cache_config,
-        runtime_dir=DEFAULT_RUNTIME_ARTIFACT_DIR)
-    raw_text = Path(path).read_text(encoding="utf-8")
+    legacy_token = mcc_data.get("token") or None
+    if not validate_override:
+        state_path = raw_runtime.get("state_db_path") if isinstance(raw_runtime, dict) else None
+        legacy_token = safe_legacy_token(path, state_path or "/opt/mcd/var/mcd-state.db", cache_config.mcc_url, legacy_token)
+    cache_config.mcc_token = legacy_token
+    if validate_override:
+        from mcd_agent.universal_workload import load_universal_workload_resource, selected_universal_resource
+
+        universal_ref = validate_override[2].universal_workload_resource_ref
+        if isinstance(raw_runtime, dict) and "universal_workload_resource_ref" in raw_runtime:
+            universal_ref = raw_runtime["universal_workload_resource_ref"]
+            if isinstance(universal_ref, str):
+                universal_ref = json.loads(universal_ref) if universal_ref.strip() else None
+            if universal_ref:
+                selected = selected_universal_resource(universal_ref)
+                load_universal_workload_resource(cache_config, selected, offline_only=True)
+    else:
+        universal_ref = resolve_universal_workload_reference(
+            runtime_settings=raw_runtime if isinstance(raw_runtime, dict) else {}, config=cache_config,
+            runtime_dir=DEFAULT_RUNTIME_ARTIFACT_DIR)
+    raw_text = (validate_override[1] if validate_override and Path(path).resolve() == validate_override[0].resolve()
+                else Path(path).read_text(encoding="utf-8"))
     cfg_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     config_sec = data.get("config", {})
     schema_version = CURRENT_CONFIG_SCHEMA_VERSION
@@ -3632,7 +3663,7 @@ def _load_config_inner(path: str) -> AgentConfig:
         cmd_cache_warm_template=str(commands.get("cache_warm_template", "cache:warmup")),
         agent_id=agent_id,
         mcc_url=str(mcc.get("url")) if mcc.get("url") else None,
-        mcc_token=str(mcc.get("token")) if mcc.get("token") else None,
+        mcc_token=str(legacy_token) if legacy_token else None,
         mcc_push_enabled=bool(mcc.get("push_enabled", True)),
         mcc_push_interval_sec=int(mcc.get("push_interval_sec", 300)),
         mcc_push_on_change=bool(mcc.get("push_on_change", False)),
@@ -3997,7 +4028,8 @@ def _load_config_inner(path: str) -> AgentConfig:
     else:
         customized = _is_runtime_customized_against_profile(profiled, merged)
     merged = replace(merged, config_customized=customized)
-    _record_config_history(merged)
+    if not validate_override:
+        _record_config_history(merged)
     return merged
 
 
